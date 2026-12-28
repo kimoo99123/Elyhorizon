@@ -22,8 +22,9 @@ almost nothing but type. What we take from it is its restraint rather than its c
 2. **Lists, not cards.** Content is a numbered list: a small mono index on the left (`01`,
    `02`…), the name large, a mono detail on the right, and a 1 px rule between rows. Versions,
    settings, worlds, servers, release notes and the parity table are all this one component.
-3. **One accent, used once.** Neutrals do the work. The violet marks the single main action on a
-   screen (Play, Download), focus, links and progress; selection is shown in ink, not in colour.
+3. **One accent, used once.** Neutrals do the work. Shared Horizon screens use violet; the
+   KING CLIENT launcher defaults to gold. Each marks the single main action on a screen (Play,
+   Download), focus, links and progress; selection is shown in ink, not in colour.
 4. **Space instead of borders.** Generous margins (64 px on wide screens, 16 px on phones), no
    shadows, no gradients, no outlines around groups. A surface tint appears only under the
    pointer or behind something that must stand apart (a console, a dialog).
@@ -37,6 +38,8 @@ almost nothing but type. What we take from it is its restraint rather than its c
 ### Colour
 
 Cool, slightly blue neutrals in two appearances with the same restraint, and Horizon's violet.
+The KING CLIENT launcher uses its own charcoal-and-gold default palette; the shared game and
+website tokens remain unchanged.
 Every text colour passes WCAG AA (4.5:1) on every background it is used on; the tests in
 `horizon-theme` check each pair in both palettes.
 
@@ -118,7 +121,7 @@ Geist (400, 500, 600) and Geist Mono (400), bundled under the SIL Open Font Lice
   written in mono beside the label, not on the track.
 - **Segmented control / tabs**: a `plate_soft` pill; the selected segment is an `ink` pill with
   `page` text that slides over `move`.
-- **Navigation**: text only. Launcher: a top bar with the mark and "Horizon" on the left and
+- **Navigation**: text only. Launcher: a top bar with the mark and "KING CLIENT" on the left and
   the pages on the right, `label` size, `muted`, the current one `ink` on a soft pill. Game
   menus keep their sidebar layout (it suits a controller), but as a plain column of text items
   under the mark, with no panel tint and no border: the current one `ink` on a soft pill that

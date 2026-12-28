@@ -18,7 +18,7 @@ pub struct Effects {
 
 impl Default for Effects {
     fn default() -> Self {
-        Self::ALL
+        Self::CALM
     }
 }
 
@@ -85,7 +85,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn flags_switch_alone_and_missing_ones_stay_on() {
+    fn flags_switch_alone_and_missing_ones_use_quiet_defaults() {
         let mut e = Effects::ALL;
         e.set(Flag::Gradients, false);
         assert!(e.get(Flag::Glow) && !e.get(Flag::Gradients) && e.get(Flag::Sheen));
@@ -94,9 +94,10 @@ mod tests {
             read,
             Effects {
                 glow: false,
-                ..Effects::ALL
+                ..Effects::CALM
             }
         );
+        assert_eq!(Effects::default(), Effects::CALM);
         for (flag, _, _) in Effects::LIST {
             assert!(Effects::ALL.get(flag) && !Effects::CALM.get(flag));
         }

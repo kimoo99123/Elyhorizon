@@ -1,7 +1,6 @@
-//! The launcher's view of Horizon's design tokens (`crates/horizon-theme`, described in
-//! `docs/design-system.md`): the night look (`horizon_theme::night`, a night sky or a dawn with
-//! Horizon's violet) in Bricolage Grotesque, with Geist Mono for paths and codes (all bundled, SIL
-//! Open Font License). Screens not rebuilt yet draw the Blocks parts in the night's colours.
+//! The launcher's view of its design tokens (`crates/horizon-theme`, described in
+//! `docs/design-system.md`): KING CLIENT defaults to charcoal, gold and a blocky night landscape.
+//! Screens not rebuilt yet draw the Blocks parts in the selected palette's colours.
 use gpui::{rgb, Hsla, WindowAppearance};
 use horizon_launcher::backend::{Appearance, Settings};
 use horizon_launcher::themes::{self, Accent};
@@ -143,13 +142,21 @@ pub fn pinned_dark(choice: Appearance) -> Option<bool> {
 }
 
 /// The look Settings ask for: the accent and launcher theme, at the player's Glass and Blur. A
-/// theme is one look: Horizon's own is the night (an old light appearance became Taiga when the
-/// settings were read).
+/// theme is one look: KING CLIENT's default is its charcoal-and-gold night.
 pub fn from_settings(settings: &Settings, system: WindowAppearance) -> Theme {
-    let mut theme = Theme::for_appearance(Appearance::Dark, settings.accent, system);
-    if let Some(picked) = themes::theme(settings.theme.as_deref()) {
-        theme = theme.with_launcher_theme(picked);
-    }
+    let mut theme = if let Some(picked) = themes::theme(settings.theme.as_deref()) {
+        Theme::for_appearance(Appearance::Dark, settings.accent, system).with_launcher_theme(picked)
+    } else {
+        let mut king = Theme::from(
+            settings.accent.apply(themes::KING_CLIENT_NIGHT.blocks()),
+            themes::KING_CLIENT_NIGHT,
+            settings.accent,
+        )
+        .glass(settings.accent);
+        king.scene = false;
+        king.look.own_sky = true;
+        king
+    };
     // Performance mode keeps a painted sky's colours and drops what drifts over it.
     // Its plates go solid too: no blurred copy of the sky to sample.
     if settings.performance() {
@@ -348,6 +355,22 @@ mod tests {
         assert_eq!(theme.night.page, 0x2e3440);
         assert_eq!(theme.night.accent, 0x88c0d0);
         assert_eq!(theme.accent_choice.rgb(), 0x88c0d0);
+    }
+
+    #[test]
+    fn default_theme_uses_king_client_charcoal_and_gold() {
+        let theme = from_settings(&Settings::default(), WindowAppearance::Dark);
+        assert!(theme.glass);
+        assert!(theme.dark);
+        assert!(!theme.scene);
+        assert!(theme.look.own_sky);
+        assert_eq!(theme.night.page, 0x101112);
+        assert_eq!(theme.accent_choice, Accent::GOLD);
+        assert_eq!(theme.night.art.mood, horizon_theme::night::Mood::Plain);
+        assert!(
+            tokens::contrast(theme.look.on_accent, theme.look.accent) >= 4.5,
+            "gold action label contrast"
+        );
     }
 
     /// Every theme keeps Horizon's glass pages (so no page changes how it works) in its one

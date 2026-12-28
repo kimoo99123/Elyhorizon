@@ -133,8 +133,8 @@ impl Launcher {
             )
     }
 
-    /// The edition switch over the rail, in the top bar where Horizon's mark was: Horizon's mark
-    /// and the grass block on a segmented control whose lit pill slides to the selected
+    /// The edition switch over the rail, beside KING CLIENT's mark: the mark and grass block on
+    /// a segmented control whose lit pill slides to the selected
     /// instance's edition. An instance's edition is chosen when it is made, so the other side
     /// goes to an instance of that edition ([`Self::switch_edition`]).
     pub(super) fn edition_switch(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {

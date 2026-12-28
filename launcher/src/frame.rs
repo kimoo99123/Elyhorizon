@@ -992,8 +992,8 @@ impl Launcher {
     pub(super) fn glass_topbar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let compact = self.window_width < crate::glass_home::COMPACT;
-        // Near the window's smallest width (960) the page tabs need all the room: the player is
-        // only a face and Sign in only its logo, each with a tooltip.
+        // Near the window's smallest width (960) the page tabs need all the room: the account
+        // control is only an icon and Sign in only its logo, each with a tooltip.
         let tight = self.window_width < 1000.;
         let mark = div()
             .flex()
@@ -1023,11 +1023,10 @@ impl Launcher {
         let strip = self.nav_strip.render(tabs, &t, performance, window);
 
         let (name, how) = self.who_plays();
-        let face = self.accounts.selected().map(|a| a.uuid.clone());
         let open = self.account_menu;
-        // Signed out, the chip is only the face: the Sign in with Microsoft button beside it
+        // Signed out, the chip is only the account icon: the Sign in with Microsoft button beside it
         // says it once, and the page tabs keep their room.
-        let signed_in = face.is_some() && !tight;
+        let signed_in = self.accounts.selected().is_some() && !tight;
         let chip =
             div()
                 .id("account")
@@ -1044,10 +1043,14 @@ impl Launcher {
                 .when(!open, |d| d.hover(|s| s.bg(white(0.09))))
                 .cursor_pointer()
                 .child(
-                    div().size(px(26.)).rounded(px(7.)).overflow_hidden().child(
-                        self.profile_heads
-                            .draw(face.as_deref(), 26., self.scale, &t),
-                    ),
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(26.))
+                        .rounded(px(7.))
+                        .bg(white(0.06))
+                        .child(ui::icon("user", 16., white(ink::SOFT))),
                 )
                 .children(signed_in.then(|| {
                     div()
@@ -1241,15 +1244,13 @@ impl Launcher {
                         .child(
                             div()
                                 .relative()
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .size(px(30.))
                                 .rounded(px(8.))
-                                .overflow_hidden()
-                                .child(self.profile_heads.draw(
-                                    Some(who.as_str()),
-                                    30.,
-                                    self.scale,
-                                    &t,
-                                )),
+                                .bg(white(0.06))
+                                .child(ui::icon("user", 18., white(ink::SOFT))),
                         )
                         .child(
                             div()

@@ -636,7 +636,7 @@ impl Launcher {
         (rows, n)
     }
 
-    /// The Microsoft accounts signed in here: each one's head, name and state, Play as,
+    /// The Microsoft accounts signed in here: each one's name and state, Play as,
     /// Refresh and Sign out.
     pub(crate) fn microsoft_rows(&mut self, cx: &mut Context<Self>) -> (Div, usize) {
         let t = self.theme;
@@ -732,7 +732,14 @@ impl Launcher {
             });
             n += 1;
             rows = rows.child(account_row(
-                Some(self.profile_heads.draw(Some(&a.uuid), 32., self.scale, &t)),
+                Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(32.))
+                        .child(blocks::icon("user", 18., t.ink_soft)),
+                ),
                 a.name.clone(),
                 Some(
                     div()

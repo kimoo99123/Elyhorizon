@@ -106,9 +106,9 @@ impl Launcher {
         let current = themes::theme(self.settings.theme.as_deref()).map(|th| th.id);
         let mut options: Vec<(Option<&'static str>, &'static str, &'static str, Night)> = vec![(
             None,
-            "Horizon",
-            themes::HORIZON_DESCRIPTION,
-            theme::night::NIGHT,
+            "KING CLIENT",
+            themes::KING_CLIENT_DESCRIPTION,
+            themes::KING_CLIENT_NIGHT,
         )];
         options.extend(themes::THEMES.iter().map(|th| {
             let night = th.palette.copied().unwrap_or(Night {
@@ -328,7 +328,7 @@ impl Launcher {
             Some(
                 div()
                     .child(tr(
-                        "Horizon's violet by default. Every colour keeps text as easy to read.",
+                        "KING CLIENT gold by default. Every colour keeps text as easy to read.",
                     ))
                     .into_any_element(),
             ),
@@ -345,7 +345,7 @@ impl Launcher {
         )
     }
 
-    /// The glass look's accent row (the mockup's): its seven swatches, the any-colour swatch
+    /// The glass look's accent row: its named swatches, the any-colour swatch
     /// (a click shows the hue strip under them, the browser's colour picker in the mockup) and
     /// the hex field, which takes the colour as soon as it is one.
     pub(super) fn glass_accent_row(&mut self, cx: &mut Context<Self>) -> Div {
@@ -400,7 +400,7 @@ impl Launcher {
                         cx.notify();
                     })),
             )
-            .child(self.field(Field::AccentHex, "#6b4bff", 96., cx).ml(px(4.)));
+            .child(self.field(Field::AccentHex, "#d4af37", 96., cx).ml(px(4.)));
         let wide = self.window_width >= crate::glass_home::WIDE;
         let control = div()
             .flex()

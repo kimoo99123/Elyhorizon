@@ -64,6 +64,9 @@ fn colours_go_to_hsl_and_back() {
     assert_eq!(Accent::parse("purple"), Some(Accent::VIOLET));
     assert_eq!(Accent::parse("chartreuse"), None);
     assert_eq!(serde_json::to_string(&Accent::AMBER).unwrap(), "\"amber\"");
+    assert_eq!(Accent::parse("gold"), Some(Accent::GOLD));
+    assert_eq!(Accent::GOLD.rgb(), 0xd4af37);
+    assert_eq!(Accent::default(), Accent::GOLD);
 }
 
 #[test]
@@ -202,7 +205,7 @@ fn a_typed_colour_is_worn_as_is_and_survives_settings_json() {
 #[test]
 fn each_theme_brings_back_its_own_accent() {
     let mut kept = std::collections::BTreeMap::new();
-    assert_eq!(starting_accent(None, &kept), Accent::VIOLET);
+    assert_eq!(starting_accent(None, &kept), Accent::GOLD);
     assert_eq!(starting_accent(Some("sunrise"), &kept).rgb(), 0xc2366f);
     kept.insert("sunrise".to_string(), Accent::TEAL);
     kept.insert(HORIZON.to_string(), Accent::PINK);

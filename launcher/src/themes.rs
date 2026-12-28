@@ -1,11 +1,9 @@
 //! The player's own look, on top of Dark, Light or System: an accent colour and a picture behind
 //! Home.
 //!
-//! An accent is a hue, and the player may pick any of them; seven hues have names, as shortcuts.
-//! Horizon's violet is the default. Another hue turns the violet tokens (`horizon_theme::Blocks`'
-//! accent and the main action's face, bevel and lip) to it, keeping their saturation and
-//! lightness, then darkens or lightens each just enough to read as well as the violet does: white
-//! on the face at 4.5:1, the accent at 3:1 on every background.
+//! An accent is a hue, and the player may pick any of them; named hues are shortcuts. KING
+//! CLIENT's gold is the default. Another hue turns the shared palette's accent and main action
+//! face to it, keeping contrast readable on every background.
 use horizon_theme::night::{Land, Mood, Night, SkyArt};
 use horizon_theme::{contrast, Blocks};
 use std::path::{Path, PathBuf};
@@ -13,7 +11,7 @@ use std::path::{Path, PathBuf};
 /// An accent: a hue in degrees, or none for Horizon's violet, whose tokens are the palette's own
 /// and stay untouched; and for a colour typed as hex, that colour (the glass look wears it as
 /// is, the light look takes its hue).
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Accent {
     hue: Option<f32>,
@@ -512,8 +510,47 @@ pub const TAIGA: Theme = Theme {
     look: Look::Painted,
 };
 
-/// Horizon's own theme's line in Settings.
-pub const HORIZON_DESCRIPTION: &str = "The pixel sunset";
+/// KING CLIENT's default palette: charcoal panels, a restrained gold accent and a blocky
+/// landscape in the sky.
+pub const KING_CLIENT_NIGHT: Night = Night {
+    sky: [0x08090c, 0x0d0f12, 0x131619, 0x1b1d1f, 0x292824, 0x393326],
+    page: 0x101112,
+    side: 0x0b0c0d,
+    card: 0x181a1c,
+    card_alpha: 0.88,
+    card_hi: 0x232527,
+    card_hi_alpha: 0.92,
+    stroke: 0xd4af37,
+    stroke_alpha: 0.10,
+    rule_alpha: 0.09,
+    ink: 0xf4f1e7,
+    ink_soft: 0xd5d1c5,
+    muted: 0xa7a391,
+    accent: 0xd4af37,
+    accent_hi: 0xf0cd62,
+    on_accent: 0x17130a,
+    success: 0x78c78c,
+    warn: 0xf0b85c,
+    danger: 0xe98273,
+    dark: true,
+    art: SkyArt {
+        sun: [0xf8e3aa, 0xd4af37, 0x9d7629],
+        far: 0x32322a,
+        near: 0x161715,
+        cloud: [0x252621, 0x33342a, 0x444034],
+        lit: [0x444034, 0x5a4d32, 0x827044],
+        shade: 0x1b1b16,
+        star: 0xf4f1e7,
+        mood: Mood::Plain,
+        land: Land::Blocks {
+            grass: [0x424635, 0x565a3d],
+            leaves: 0x2d3b28,
+        },
+    },
+};
+
+/// KING CLIENT's own theme's line in Settings.
+pub const KING_CLIENT_DESCRIPTION: &str = "Charcoal and gold over a blocky landscape";
 
 /// The launcher themes past Horizon's own sky: the featured families first, then the older ones.
 pub const THEMES: [Theme; 10] = [
@@ -537,15 +574,15 @@ pub fn accent_key(id: Option<&str>) -> &str {
     theme(id).map_or(HORIZON, |t| t.id)
 }
 
-/// The accent a theme starts with: the one last picked under it, else its own (violet for
-/// Horizon's).
+/// The accent a theme starts with: the one last picked under it, else its own (gold for KING
+/// CLIENT).
 pub fn starting_accent(
     id: Option<&str>,
     kept: &std::collections::BTreeMap<String, Accent>,
 ) -> Accent {
     kept.get(accent_key(id))
         .copied()
-        .unwrap_or_else(|| theme(id).map_or(Accent::VIOLET, |t| t.accent.accent()))
+        .unwrap_or_else(|| theme(id).map_or(Accent::GOLD, |t| t.accent.accent()))
 }
 
 /// The theme named `id` (`Settings::theme`); None for Horizon's own sky or a name this launcher
@@ -555,12 +592,14 @@ pub fn theme(id: Option<&str>) -> Option<&'static Theme> {
 }
 
 /// The glass look's colour for each of [`Accent::ALL`]: the mockup's swatches.
-pub const SWATCHES: [u32; 7] = [
-    0x6b4bff, 0x2563eb, 0x0f766e, 0x15803d, 0xc2410c, 0xdc2626, 0xbe185d,
+pub const SWATCHES: [u32; 8] = [
+    0x6b4bff, 0x2563eb, 0x0f766e, 0x15803d, 0xc2410c, 0xdc2626, 0xbe185d, 0xd4af37,
 ];
 
 /// [`Accent::ALL`]'s names, in its order.
-const NAMES: [&str; 7] = ["violet", "blue", "teal", "green", "amber", "red", "pink"];
+const NAMES: [&str; 8] = [
+    "violet", "blue", "teal", "green", "amber", "red", "pink", "gold",
+];
 
 impl Accent {
     pub const VIOLET: Accent = Accent {
@@ -591,8 +630,12 @@ impl Accent {
         hue: Some(322.),
         rgb: None,
     };
+    pub const GOLD: Accent = Accent {
+        hue: Some(46.),
+        rgb: None,
+    };
 
-    pub const ALL: [Accent; 7] = [
+    pub const ALL: [Accent; 8] = [
         Self::VIOLET,
         Self::BLUE,
         Self::TEAL,
@@ -600,6 +643,7 @@ impl Accent {
         Self::AMBER,
         Self::RED,
         Self::PINK,
+        Self::GOLD,
     ];
 
     /// Any hue the player picks.
@@ -715,6 +759,12 @@ impl Accent {
         let reads = |c: u32| grounds.iter().all(|&g| contrast(c, g) >= 3.2);
         p.accent = fit(turn(p.accent), reads, if p.dark { 1. } else { -1. });
         p
+    }
+}
+
+impl Default for Accent {
+    fn default() -> Self {
+        Self::GOLD
     }
 }
 

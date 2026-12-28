@@ -1,5 +1,5 @@
-//! Settings' Account card in the glass look, as the mockup's: who plays now (a big head, the
-//! name, how), and the Microsoft card beside it with its white Sign in with Microsoft button.
+//! Settings' Account card in the glass look: who plays now (the name and how), and the Microsoft
+//! card beside it with its Sign in with Microsoft button.
 //!
 //! Not in the mockup, kept in its patterns: the Microsoft accounts already signed in (in the
 //! Microsoft card, with Play as, Refresh and Sign out), the sign-in's code, progress and problems.
@@ -36,10 +36,8 @@ impl Launcher {
 
     /// The player now.
     fn glass_who_plays(&self) -> Div {
-        let t = self.theme;
-        let (uuid, name, status) = match self.accounts.selected() {
+        let (name, status) = match self.accounts.selected() {
             Some(a) => (
-                Some(a.uuid.clone()),
                 a.name.clone(),
                 (
                     Tone::Live,
@@ -51,53 +49,57 @@ impl Launcher {
                 ),
             ),
             None => (
-                None,
                 tr("Sign in with Microsoft").to_string(),
                 (Tone::Off, tr(account::NEEDS_OWNER)),
             ),
         };
-        let head = div()
+        let account_icon = div()
             .flex_none()
             .size(px(56.))
+            .flex()
+            .items_center()
+            .justify_center()
             .rounded(px(14.))
-            .overflow_hidden()
+            .bg(white(0.06))
+            .child(ui::icon("user", 28., white(ink::SOFT)));
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .child(account_icon)
             .child(
-                self.profile_heads
-                    .draw(uuid.as_deref(), 56., self.scale, &t),
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .font_family(horizon_theme::glass::DISPLAY_FONT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            // A compact summary: the top bar and the account rows name the
+                            // player too, so this is no page headline.
+                            .text_size(px(22.))
+                            .line_height(px(28.))
+                            .text_color(white(ink::FULL))
+                            .truncate()
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(8.))
+                            .child(ui::dot(status.0).mt(px(7.)))
+                            .child(
+                                ui::text(14., FontWeight::NORMAL, 0.65)
+                                    .flex_1()
+                                    .min_w_0()
+                                    .line_height(px(21.))
+                                    .child(status.1),
+                            ),
+                    ),
             );
-        let header = div().flex().items_center().gap(px(16.)).child(head).child(
-            div()
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .font_family(horizon_theme::glass::DISPLAY_FONT)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        // A compact summary: the top bar and the account rows name the
-                        // player too, so this is no page headline.
-                        .text_size(px(22.))
-                        .line_height(px(28.))
-                        .text_color(white(ink::FULL))
-                        .truncate()
-                        .child(name),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .gap(px(8.))
-                        .child(ui::dot(status.0).mt(px(7.)))
-                        .child(
-                            ui::text(14., FontWeight::NORMAL, 0.65)
-                                .flex_1()
-                                .min_w_0()
-                                .line_height(px(21.))
-                                .child(status.1),
-                        ),
-                ),
-        );
 
         div().flex().flex_col().child(header)
     }

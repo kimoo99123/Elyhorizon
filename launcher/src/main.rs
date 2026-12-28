@@ -712,8 +712,8 @@ fn page_after_startup(page: Page, data_folder_failed: bool) -> Page {
 fn menus() -> Vec<Menu> {
     vec![
         Menu {
-            name: "Horizon Launcher".into(),
-            items: vec![MenuItem::action(tr("Quit Horizon Launcher"), Quit)],
+            name: tr("KING CLIENT").into(),
+            items: vec![MenuItem::action(tr("Quit KING CLIENT"), Quit)],
             disabled: false,
         },
         Menu {
@@ -1129,11 +1129,12 @@ mod tests {
 
     #[test]
     fn the_app_menu_has_quit() {
+        use horizon_launcher::i18n::tr;
         let menus = super::menus();
-        assert_eq!(menus[0].name, "Horizon Launcher");
+        assert_eq!(menus[0].name, tr("KING CLIENT"));
         assert!(matches!(
             &menus[0].items[0],
-            gpui::MenuItem::Action { name, .. } if name == "Quit Horizon Launcher"
+            gpui::MenuItem::Action { name, .. } if name == tr("Quit KING CLIENT")
         ));
     }
 

@@ -113,8 +113,12 @@ impl Launcher {
                     .cursor_pointer()
                     .hover(move |s| s.bg(t.plate_soft))
                     .child(
-                        self.profile_heads
-                            .draw(Some(who.as_str()), 24., self.scale, &t),
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(24.))
+                            .child(blocks::icon("user", 16., t.ink_soft)),
                     )
                     .child(
                         div()

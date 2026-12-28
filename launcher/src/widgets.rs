@@ -183,35 +183,30 @@ pub(crate) fn version_tag(tag: &str) -> Div {
         )
 }
 
-/// Horizon's mark: two stems, their reflection below, and the horizon across in the accent.
+/// KING CLIENT's pixel crown mark.
 pub(crate) fn mark(size: f32, t: &Theme) -> Div {
     let u = size / 16.;
-    let stem = |x: f32, y: f32, color: Hsla| {
+    let block = |x: f32, y: f32, w: f32, h: f32, color: Hsla| {
         div()
             .absolute()
             .left(px(x * u))
             .top(px(y * u))
-            .w(px(2. * u))
-            .h(px(4. * u))
+            .w(px(w * u))
+            .h(px(h * u))
             .bg(color)
     };
     div()
         .relative()
         .flex_none()
         .size(px(size))
-        .child(stem(4., 3., t.ink))
-        .child(stem(10., 3., t.ink))
-        .child(stem(4., 8., t.ink.opacity(0.36)))
-        .child(stem(10., 8., t.ink.opacity(0.36)))
-        .child(
-            div()
-                .absolute()
-                .left(px(u))
-                .top(px(7. * u))
-                .w(px(14. * u))
-                .h(px(u))
-                .bg(t.accent),
-        )
+        .child(block(1.5, 3.5, 3., 3.5, t.accent))
+        .child(block(6.5, 1.5, 3., 5.5, t.accent))
+        .child(block(11.5, 3.5, 3., 3.5, t.accent))
+        .child(block(2., 5.5, 12., 5., t.accent))
+        .child(block(3., 8., 2., 2., t.page))
+        .child(block(7., 8., 2., 2., t.page))
+        .child(block(11., 8., 2., 2., t.page))
+        .child(block(3., 11., 10., 2., t.ink))
 }
 
 /// The last thing the player did was press Tab: focused controls show a ring (a click focuses them

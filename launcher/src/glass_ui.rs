@@ -23,7 +23,7 @@ thread_local! {
     /// The light appearance: the glass look's white ink and fills turn to [`INK`].
     static LIGHT: Cell<bool> = const { Cell::new(false) };
     /// The player's flourishes ([`effects`]).
-    static EFFECTS: Cell<Effects> = const { Cell::new(Effects::ALL) };
+    static EFFECTS: Cell<Effects> = const { Cell::new(Effects::CALM) };
     /// How many [`hover_back`] layers this frame has built so far: the next one's name.
     static BACKS: Cell<usize> = const { Cell::new(0) };
     /// Each [`hover_back`] layer's pointer: on or off, and since when.
