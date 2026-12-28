@@ -1508,8 +1508,10 @@ struct Game<'a> {
     narrator_toast: Option<horizon_client::toasts::SystemToast>,
     /// The open screen's narration (`Screen`'s narration state and timing).
     narration: horizon_client::screen_narrator::ScreenNarrator,
-    /// Where the options screen returns: true = title, false = pause menu.
+    /// Whether closing options returns to the title instead of its caller.
     options_from_title: bool,
+    /// The PvP dashboard was opened from gameplay and should return there on close.
+    options_return_to_game: bool,
     dragging: bool,
     /// `ClientAvatarState`: walked distance and view bob.
     avatar: horizon_client::camera::AvatarBob,
@@ -11697,6 +11699,7 @@ impl<'a> Game<'a> {
             narrator_toast: None,
             narration: Default::default(),
             options_from_title: false,
+            options_return_to_game: false,
             dragging: false,
             avatar: Default::default(),
             flash: 0,

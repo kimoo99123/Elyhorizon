@@ -118,7 +118,7 @@ impl Game<'_> {
         let b = HudBatch::new(size, self.settings.gui_scale_inputs());
         (b.width, b.height)
     }
-    /// Open the options screens (OptionsScreen) from the title or pause menu.
+    /// Open an options page from the title, a menu, or gameplay.
     pub(super) fn open_options(&mut self, from_title: bool) {
         self.open_options_at(from_title, Page::Main);
     }
@@ -128,6 +128,7 @@ impl Game<'_> {
         self.keys.clear();
         self.set_screen(Screen::Options);
         self.options_from_title = from_title;
+        self.options_return_to_game = false;
         let minecart_improvements = self.minecart_improvements();
         // Restore fullbright when leaving another server.
         self.hold_fullbright();
@@ -425,12 +426,12 @@ impl Game<'_> {
                 Event::Close if self.ui.options.resource_error.is_some() => {}
                 Event::Close => {
                     self.settings.save(&Self::options_path());
-                    let to_game = self.options_from_title;
+                    let to_game = self.options_from_title || self.options_return_to_game;
                     let back = if let Some(screen) = self.panel.recipes_settings_return.take() {
                         screen
                     } else if std::mem::take(&mut self.options_to_world_options) {
                         Screen::WorldOptions
-                    } else if self.options_from_title {
+                    } else if to_game {
                         Screen::Playing
                     } else {
                         Screen::Paused
@@ -439,6 +440,8 @@ impl Game<'_> {
                     if to_game {
                         self.capture(true);
                     }
+                    self.options_return_to_game = false;
+                    self.ui.options.set_client_dashboard(false);
                     self.dragging = false;
                     // Closed from calibration (horizon-ctl, a lost window): out of it.
                     self.show_calibration((0.0, 0.0));

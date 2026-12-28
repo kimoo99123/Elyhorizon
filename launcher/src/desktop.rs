@@ -99,9 +99,9 @@ pub fn launcher_entry(exe: &Path) -> String {
     format!(
         "[Desktop Entry]\n\
          Type=Application\n\
-         Name=Horizon\n\
+         Name=KING CLIENT\n\
          GenericName=Game launcher\n\
-         Comment=Install, prepare and play Horizon, Minecraft: Java Edition {minecraft} rewritten in Rust\n\
+         Comment=Install and play KING CLIENT for Minecraft: Java Edition {minecraft}\n\
          Exec={}\n\
          TryExec={}\n\
          Icon=horizon\n\
@@ -221,7 +221,7 @@ fn unquote_exec_first_word(exec: &str) -> Option<String> {
     (!program.is_empty()).then_some(program)
 }
 
-/// Whether a Horizon-generated `.desktop` entry has a broken `Exec` `argv[0]` containing `%`
+/// Whether a launcher-generated `.desktop` entry has a broken `Exec` `argv[0]` containing `%`
 /// (either unescaped `%20` or `%%20` which GLib rejects before field-code expansion).
 fn has_broken_percent_exec(entry: &str) -> bool {
     let mut in_main = false;
@@ -237,7 +237,7 @@ fn has_broken_percent_exec(entry: &str) -> bool {
             }
         }
     }
-    name == Some("Horizon")
+    matches!(name, Some("Horizon" | "KING CLIENT"))
         && exec.is_some_and(|e| {
             !e.starts_with(PERCENT_EXEC_PREFIX)
                 && unquote_exec_first_word(e).is_some_and(|argv0| argv0.contains('%'))
@@ -330,8 +330,7 @@ mod tests {
             Some("/home/u/Downloads/Horizon%20Launcher.AppImage")
         );
 
-        // An old Horizon entry with a valid TryExec but broken % Exec is flagged for repair,
-        // whereas a custom third-party entry is left alone.
+        // Branded and legacy entries are repaired; custom third-party entries are left alone.
         let data = std::env::temp_dir().join(format!(
             "horizon-desktop-percent-repair-{}",
             std::process::id()
@@ -343,11 +342,14 @@ mod tests {
         fs::write(&target_bin, b"").unwrap();
         let target_unix = target_bin.to_string_lossy().replace('\\', "/");
         let broken_entry = format!(
-            "[Desktop Entry]\nName=Horizon\nExec=\"{}\"\nTryExec={target_unix}\n",
+            "[Desktop Entry]\nName=KING CLIENT\nExec=\"{}\"\nTryExec={target_unix}\n",
             target_unix.replace('%', "%%"),
         );
         fs::write(apps.join(LAUNCHER_ENTRY), broken_entry).unwrap();
         assert!(needs_repair_in(&data, None));
+        assert!(has_broken_percent_exec(&format!(
+            "[Desktop Entry]\nName=Horizon\nExec=\"{target_unix}\"\n"
+        )));
 
         let custom_entry = format!(
             "[Desktop Entry]\nName=My Custom Launcher\nExec=\"/opt/other\"\nTryExec={target_unix}\n",
@@ -395,7 +397,7 @@ mod tests {
         // Only the main group counts: an action's Exec is not the launcher.
         let action = "[Desktop Action play]\nExec=/a\n[Desktop Entry]\nExec=/b --x\n";
         assert_eq!(entry_target(action).as_deref(), Some("/b"));
-        assert_eq!(entry_target("[Desktop Entry]\nName=Horizon\n"), None);
+        assert_eq!(entry_target("[Desktop Entry]\nName=KING CLIENT\n"), None);
         assert_eq!(entry_target("[Desktop Entry]\nExec=\nTryExec=\n"), None);
     }
 
@@ -428,7 +430,7 @@ mod tests {
         fs::remove_file(&installed).unwrap();
         assert!(needs_repair_in(&data, path));
         // An entry that starts nothing is broken too.
-        fs::write(&entry, "[Desktop Entry]\nName=Horizon\n").unwrap();
+        fs::write(&entry, "[Desktop Entry]\nName=KING CLIENT\n").unwrap();
         assert!(needs_repair_in(&data, path));
         let _ = fs::remove_dir_all(&root);
     }

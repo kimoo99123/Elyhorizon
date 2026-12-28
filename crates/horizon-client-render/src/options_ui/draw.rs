@@ -126,7 +126,7 @@ impl OptionsUi {
                 _ => unreachable!(),
             }
         } else {
-            if page == Page::Pvp {
+            if page == Page::Pvp && !self.client_dashboard {
                 self.wide_extras = wide_extras(s, |t| atlas.font.width(t));
             }
             let layout = self.built_layout(s, w, h);
@@ -135,6 +135,14 @@ impl OptionsUi {
             ui::menu_background(batch, atlas, 0.0, 0.0, w, h, in_world);
             if bottom > top {
                 ui::list_background(batch, atlas, top, bottom, in_world);
+            }
+            if page == Page::Pvp && self.client_dashboard {
+                let rail_width = (w * 0.34).clamp(110.0, 148.0);
+                crate::graphics_style::panel(
+                    batch,
+                    atlas,
+                    [10.0, top, rail_width, (bottom - top).max(0.0)],
+                );
             }
             FrameDraw::Standard(layout)
         };

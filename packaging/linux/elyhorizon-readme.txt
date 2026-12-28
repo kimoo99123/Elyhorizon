@@ -1,11 +1,11 @@
-Elyhorizon for Linux x86_64
+KING CLIENT for Linux x86_64
 
-Recommended: download the Elyhorizon AppImage, make it executable, and run it:
-  chmod +x Elyhorizon-<version>-linux-x86_64.AppImage
-  ./Elyhorizon-<version>-linux-x86_64.AppImage
+Recommended: download the KING CLIENT AppImage, make it executable, and run it:
+  chmod +x KingClient-<version>-linux-x86_64.AppImage
+  ./KingClient-<version>-linux-x86_64.AppImage
 
 If FUSE is unavailable, add --appimage-extract-and-run to the launch command.
-The AppImage includes both the launcher and its matching Horizon client.
+The AppImage includes both the launcher and its matching KING CLIENT game client.
 
 For the tar.gz archive, extract the entire folder and run ./horizon-launcher.
 Keep horizon-launcher and horizon-client together. The archive uses your system

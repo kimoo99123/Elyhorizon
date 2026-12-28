@@ -19,7 +19,7 @@ callbacks do not add or select an account. Microsoft sign-in is unchanged.
    it into a public client. Create a Desktop registration instead.
 3. In your GitHub repository, open **Settings → Secrets and variables → Actions → Variables**.
    Add `HORIZON_ELY_CLIENT_ID` with that public Desktop ID.
-4. Run the Elyhorizon release workflow. It validates the live registration before
+4. Run the KING CLIENT release workflow. It validates the live registration before
    building, compiles the public ID into the launcher and tests the installed EXE
    after removing the build environment and using an empty launcher home.
 
@@ -71,7 +71,7 @@ perform that check with their registered Desktop ID and a real test account.
 ### Local verification on 2026-11-07
 
 With public Desktop ID `elyherizondesktop`, the live preflight passed. A locally
-compiled installer containing the rebuilt launcher and Horizon client was installed
+compiled installer containing the rebuilt launcher and KING CLIENT game client was installed
 under an isolated test application ID and fresh data homes. With all runtime
 `HORIZON_ELY_*` variables removed, the installed EXE reported the embedded public
 ID, completed real browser sign-in and the loopback callback, selected the profile,
@@ -110,7 +110,7 @@ without Ely support cannot read an Ely session. Updated Horizon refuses a bad
 session handoff instead of silently starting with a generated offline name.
 
 To build and publish the Windows launcher and matching client from your fork,
-use the [Elyhorizon GitHub Actions release workflow](elyhorizon-releases.md).
+use the [KING CLIENT GitHub Actions release workflow](elyhorizon-releases.md).
 
 ## Accounts, servers and CLI
 
@@ -149,7 +149,7 @@ Actions Variable `HORIZON_ELY_CLIENT_ID`. On 2026-11-08 the provider rejected th
 with HTTP 401 `invalid_client`; this is distinct from the older spelling used in the historical
 verification above. No fallback to another application's ID or secret is performed.
 
-A callback now receives **Login successful! Returning to Elyhorizon...** only after token exchange,
+A callback now receives **Login successful! Returning to KING CLIENT...** only after token exchange,
 profile validation, expected-account checks and account persistence succeed. The GUI restores its
 existing window once for the completed Ely login. Windows uses `ShowWindowAsync`,
 `SetForegroundWindow` and taskbar attention without input simulation; macOS/Linux use the window

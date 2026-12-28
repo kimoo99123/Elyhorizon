@@ -19,7 +19,7 @@ for binary in "$launcher" "$client"; do
 done
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-app=$stage/Elyhorizon.app
+app="$stage/KING CLIENT.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$launcher" "$app/Contents/MacOS/horizon-launcher"
 cp "$client" "$app/Contents/MacOS/horizon-client"
@@ -31,7 +31,7 @@ import plistlib
 import sys
 with open(sys.argv[1], 'rb') as source:
     info = plistlib.load(source)
-info.update(CFBundleName='Elyhorizon', CFBundleDisplayName='Elyhorizon',
+info.update(CFBundleName='KING CLIENT', CFBundleDisplayName='KING CLIENT',
             CFBundleIdentifier='dev.elyhorizon.launcher',
             CFBundleVersion=sys.argv[3].split('-')[0],
             CFBundleShortVersionString=sys.argv[3].split('-')[0],
@@ -48,9 +48,9 @@ codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
 "$app/Contents/MacOS/horizon-launcher" --version
 "$app/Contents/MacOS/horizon-client" --help > /dev/null
-base=Elyhorizon-$version-macos-$arch
+base=KingClient-$version-macos-$arch
 ditto -c -k --norsrc --noextattr --noqtn --keepParent "$app" "$out/$base.zip"
 ln -s /Applications "$stage/Applications"
-hdiutil create -volname Elyhorizon -srcfolder "$stage" -format UDZO -ov "$out/$base.dmg"
+hdiutil create -volname "KING CLIENT" -srcfolder "$stage" -format UDZO -ov "$out/$base.dmg"
 hdiutil verify "$out/$base.dmg"
 echo "Packaged $out/$base.zip and $out/$base.dmg (ad hoc signed, not notarized)"

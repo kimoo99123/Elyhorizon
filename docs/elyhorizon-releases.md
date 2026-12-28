@@ -1,4 +1,4 @@
-# Elyhorizon releases on GitHub
+# KING CLIENT releases on GitHub
 
 `.github/workflows/elyhorizon-release.yml` builds Windows x64, Linux x86_64 and macOS arm64/x64 on GitHub-hosted
 runners. It does not require the upstream project's self-hosted runners, signing
@@ -8,11 +8,11 @@ environment, or a personal access token. The release job uses GitHub's automatic
 ## Publish from Actions
 
 1. Push the workflow and source changes to your repository's default branch.
-2. Open **Actions → Elyhorizon release → Run workflow**.
+2. Open **Actions → KING CLIENT release → Run workflow**.
 3. Choose the branch and enter a new version, for example `0.2.1`.
 4. Leave **publish** enabled to create a release, or disable it to build only.
 
-Alternatively, push a tag such as `elyhorizon-v0.2.1`. That automatically builds
+Alternatively, push a tag such as `king-client-v0.2.1`. That automatically builds
 and publishes that commit. Versions containing a suffix, such as `0.2.1-beta.1`,
 become prereleases. Releases are not marked as the repository's latest, so they
 do not replace the upstream game channel. Existing tags must point to the exact
@@ -22,25 +22,26 @@ after a draft is created, complete that draft from GitHub's Releases page.
 If Actions are disabled on the fork, enable them in the Actions tab first.
 Repository or organization policies must permit workflows to write release
 contents. No additional PAT or Ely.by secret needs to be added for this workflow.
-These launchers do not offer automatic replacement from the upstream launcher
-feed. Run newer Elyhorizon installers from this repository's Releases page.
+KING CLIENT builds do not accept upstream launcher updates. Automatic self-updates
+remain unavailable until a signed KING CLIENT release feed is configured; install
+new versions from this repository's Releases page in the meantime.
 
 ## Download
 
 The workflow runs launcher and authentication tests, builds both executables
 for each platform (static Windows C runtime, checked DLL imports) and uploads:
 
-- `Elyhorizon-<version>-windows-x64-setup.exe` (installer)
-- `Elyhorizon-<version>-windows-x64.zip` (portable alternative)
-- `Elyhorizon-<version>-linux-x86_64.AppImage`
-- `Elyhorizon-<version>-linux-x86_64.flatpak`
-- `Elyhorizon-<version>-linux-x86_64.tar.gz`
-- `Elyhorizon-<version>-macos-arm64.dmg` and `.zip`
-- `Elyhorizon-<version>-macos-x64.dmg` and `.zip`
+- `KingClient-<version>-windows-x64-setup.exe` (installer)
+- `KingClient-<version>-windows-x64.zip` (portable alternative)
+- `KingClient-<version>-linux-x86_64.AppImage`
+- `KingClient-<version>-linux-x86_64.flatpak`
+- `KingClient-<version>-linux-x86_64.tar.gz`
+- `KingClient-<version>-macos-arm64.dmg` and `.zip`
+- `KingClient-<version>-macos-x64.dmg` and `.zip`
 - `SHA256SUMS` (all platforms)
 
-The installer installs both the launcher and matching Horizon client under
-`%LOCALAPPDATA%\Programs\Elyhorizon`, creates a Start menu shortcut and optionally
+The installer installs both the launcher and matching KING CLIENT game client under
+`%LOCALAPPDATA%\Programs\KING CLIENT`, creates a Start menu shortcut and optionally
 a desktop shortcut. It has English and Russian setup languages, needs no admin
 access, and provides an entry in Windows Installed Apps for uninstallation.
 Updates use the same application ID and install location. Uninstallation removes
@@ -48,9 +49,9 @@ installed program files and shortcuts; saved worlds and account data are kept.
 The workflow compiles it with the GitHub runner's Inno Setup 6, then installs and
 uninstalls it in a temporary folder and checks both executable hashes before publishing.
 
-The ZIP contains the launcher, matching Horizon client, license notices and setup
-instructions. Keep both executables together to use Ely.by support in Horizon.
-Build-only runs expose the same files in the `elyhorizon-windows-x64` artifact.
+The ZIP contains the launcher, matching KING CLIENT game client, license notices and setup
+instructions. Keep both executables together to use Ely.by support. Build-only runs
+expose the same files in the `king-client-windows-x64` artifact.
 Minecraft jars, assets, prepared resources and OAuth secrets are not packaged.
 
 ## Linux distribution compatibility
@@ -67,7 +68,7 @@ matching client. The workflow tests the archive after extraction, checks embedde
 Ely.by configuration in both packages without runtime variables, and compares the
 AppImage's client with the original after applying the same ELF run path change.
 The AppImage can use `--appimage-extract-and-run` without FUSE. Linux artifacts are
-uploaded as `elyhorizon-linux-x86_64`; publication waits for all platform jobs and
+uploaded as `king-client-linux-x86_64`; publication waits for all platform jobs and
 merges their checksums into one `SHA256SUMS` file.
 
 A second smoke check runs the actual AppImage in a fresh `archlinux:base`
@@ -83,7 +84,7 @@ Install it from the Linux artifact or release:
 
 ```sh
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-flatpak install --user ./Elyhorizon-<version>-linux-x86_64.flatpak
+flatpak install --user ./KingClient-<version>-linux-x86_64.flatpak
 flatpak run io.github.kkerneldev.Elyhorizon
 ```
 
@@ -93,7 +94,8 @@ are kept in the app's sandbox. The launcher does not automatically import a host
 configuration inside Flatpak; interactive browser sign-in and gameplay are
 separate manual checks.
 
-The GitHub bundle is a direct download. Listing Elyhorizon in stores with Flathub
+The Flatpak app ID remains `io.github.kkerneldev.Elyhorizon` for install compatibility.
+The GitHub bundle is a direct download. Listing KING CLIENT in stores with Flathub
 enabled requires a separate submission to Flathub.
 
 ## macOS packaging and verification
@@ -106,7 +108,7 @@ verification. GPUI uses runtime Metal shaders, so a separate Metal compiler
 download is not required.
 
 `packaging/macos/elyhorizon.sh` checks both Mach-O architectures, creates
-`Elyhorizon.app` with the launcher and matching client in `Contents/MacOS`, adds
+`KING CLIENT.app` with the launcher and matching client in `Contents/MacOS`, adds
 licenses and the icon, then signs nested binaries and the bundle ad hoc. It emits
 a ZIP and a DMG with an Applications link. The workflow mounts the DMG read-only,
 copies the app into a temporary installation folder, verifies signatures and

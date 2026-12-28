@@ -1590,6 +1590,47 @@ pub enum Page {
     /// (vanilla's `minecraft:audio/background_music` pools).
     Music,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DashboardSection {
+    Crosshair,
+    Outline,
+    Hit,
+    Hud,
+    Items,
+    Visual,
+    View,
+    Chat,
+    Combat,
+}
+impl DashboardSection {
+    pub(crate) const ALL: [Self; 9] = [
+        Self::Crosshair,
+        Self::Outline,
+        Self::Hit,
+        Self::Hud,
+        Self::Items,
+        Self::Visual,
+        Self::View,
+        Self::Chat,
+        Self::Combat,
+    ];
+
+    fn header_key(self) -> &'static str {
+        match self {
+            Self::Crosshair => "horizon.pvp.header.crosshair",
+            Self::Outline => "horizon.pvp.header.outline",
+            Self::Hit => "horizon.pvp.header.hit",
+            Self::Hud => "horizon.pvp.header.hud",
+            Self::Items => "horizon.pvp.header.items",
+            Self::Visual => "horizon.pvp.header.visual",
+            Self::View => "horizon.pvp.header.view",
+            Self::Chat => "horizon.pvp.header.chat",
+            Self::Combat => "horizon.pvp.header.combat",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Act {
     None,
@@ -1602,6 +1643,7 @@ pub(crate) enum Act {
     ResetKeys,
     /// PvP & HUD's PvP preset (`pvp::apply_preset`).
     PvpPreset,
+    PvpSection(DashboardSection),
     /// PvP & HUD's Edit HUD button.
     HudEditor,
     /// A native mod's key (mod, key) waits for a key; a button of its page.
@@ -1884,6 +1926,8 @@ pub struct OptionsUi {
     /// (`update_pack_infos`) differs from the settings'.
     pack_reselected: bool,
     pub in_world: bool,
+    client_dashboard: bool,
+    dashboard_section: DashboardSection,
     /// AccessibilityOptionsScreen: the loaded world's experimental feature.
     pub minecart_improvements: bool,
     /// Scroll the selected language into the middle on the next layout.
@@ -1995,6 +2039,8 @@ impl Default for OptionsUi {
             pack_focus: Instant::now(),
             pack_reselected: false,
             in_world: false,
+            client_dashboard: false,
+            dashboard_section: DashboardSection::Combat,
             minecart_improvements: false,
             center_language: false,
             output: crate::gfx::EffectiveOutput::NONE,
@@ -2447,6 +2493,8 @@ impl OptionsUi {
     pub fn open_at(&mut self, in_world: bool, page: Page) {
         self.discard_draw();
         self.stack.clear();
+        self.client_dashboard = false;
+        self.dashboard_section = DashboardSection::Combat;
         self.data_pack_dir = None;
         self.focus = None;
         self.focus_from_keyboard = false;
@@ -2455,6 +2503,14 @@ impl OptionsUi {
         self.in_world = in_world;
         self.selected_key = None;
         self.pending_mod_key = None;
+    }
+    pub fn set_client_dashboard(&mut self, open: bool) {
+        self.client_dashboard = open;
+        if open {
+            self.dashboard_section = DashboardSection::Combat;
+            self.scroll = 0.0;
+        }
+        self.relayout();
     }
     fn push(&mut self, page: Page) {
         self.relayout();
@@ -2822,8 +2878,19 @@ impl OptionsUi {
                 let edit = button(0.0, 0.0, 150.0, tr("horizon.pvp.editor"), Act::HudEditor);
                 let edit = if self.in_world { edit } else { inactive(edit) };
                 let mut rows = vec![Row::Buttons(preset, Some(edit))];
+                let selected = self
+                    .client_dashboard
+                    .then_some(self.dashboard_section.header_key());
                 let mut section = Vec::new();
                 let flush = |rows: &mut Vec<Row>, section: &mut Vec<crate::extras::Item>| {
+                    if self.client_dashboard {
+                        rows.extend(
+                            section
+                                .drain(..)
+                                .map(|item| Row::Buttons(extra(item, 310.0), None)),
+                        );
+                        return;
+                    }
                     let mut half = None;
                     for item in section.drain(..) {
                         if self.wide_extras.contains(&item) {
@@ -2837,13 +2904,18 @@ impl OptionsUi {
                     }
                     rows.extend(half.map(|h| Row::Buttons(extra(h, 150.0), None)));
                 };
+                let mut include_section = selected.is_none();
                 for row in pvp_rows() {
                     match row {
                         Err(header) => {
                             flush(&mut rows, &mut section);
-                            rows.push(Row::Header(header));
+                            include_section = selected.map_or(true, |key| key == header);
+                            if selected.is_none() {
+                                rows.push(Row::Header(header));
+                            }
                         }
-                        Ok(item) => section.push(item),
+                        Ok(item) if include_section => section.push(item),
+                        Ok(_) => {}
                     }
                 }
                 flush(&mut rows, &mut section);
@@ -3589,6 +3661,11 @@ impl OptionsUi {
                         Act::PvpPreset => {
                             crate::pvp::apply_preset(s);
                             events.push(Event::Changed);
+                        }
+                        Act::PvpSection(section) => {
+                            self.dashboard_section = *section;
+                            self.scroll = 0.0;
+                            self.relayout();
                         }
                         Act::HudEditor => events.push(Event::HudEditor),
                         Act::AccessibilityHelp => events.push(Event::AccessibilityHelp),
@@ -4642,6 +4719,11 @@ impl OptionsUi {
                         Act::PvpPreset => {
                             crate::pvp::apply_preset(s);
                             events.push(Event::Changed);
+                        }
+                        Act::PvpSection(section) => {
+                            self.dashboard_section = section;
+                            self.scroll = 0.0;
+                            self.relayout();
                         }
                         Act::HudEditor => events.push(Event::HudEditor),
                         Act::AccessibilityHelp => events.push(Event::AccessibilityHelp),
@@ -7766,6 +7848,48 @@ mod tests {
             // Short ones keep vanilla's two to a row.
             assert!(buttons.iter().any(|b| b.w == 150.0));
         }
+    }
+
+    #[test]
+    fn client_dashboard_filters_pvp_controls_by_section() {
+        let settings = Settings::default();
+        let mut ui = OptionsUi::default();
+        ui.open_at(true, Page::Pvp);
+        ui.set_client_dashboard(true);
+
+        let sections: Vec<_> = DashboardSection::ALL
+            .into_iter()
+            .map(|section| {
+                ui.dashboard_section = section;
+                let rows = ui.list_rows(&settings);
+                let controls: std::collections::BTreeSet<_> = rows
+                    .iter()
+                    .flat_map(|row| match row {
+                        Row::Buttons(
+                            Widget {
+                                kind:
+                                    WKind::Button {
+                                        act: Act::Extra(item),
+                                        ..
+                                    },
+                                ..
+                            },
+                            _,
+                        ) => vec![format!("{item:?}")],
+                        _ => Vec::new(),
+                    })
+                    .collect();
+                assert!(!controls.is_empty(), "empty dashboard section: {section:?}");
+                assert!(
+                    rows.iter().all(|row| !matches!(row, Row::Header(_))),
+                    "dashboard section includes an inline header: {section:?}"
+                );
+                controls
+            })
+            .collect();
+
+        let unique: std::collections::BTreeSet<_> = sections.iter().collect();
+        assert_eq!(unique.len(), DashboardSection::ALL.len());
     }
 
     /// Every setting a player reaches, from the Options screen through every button that opens

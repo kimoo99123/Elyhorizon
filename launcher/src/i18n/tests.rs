@@ -270,8 +270,6 @@ fn chinese_translations_are_complete() {
         "Esc",
         "Horizon",
         "KING CLIENT",
-        "Elyhorizon",
-        "ELYHorizon",
         "Iris",
         "Java Edition",
         "MangoHud",

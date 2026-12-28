@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
-Name=Horizon
+Name=KING CLIENT
 GenericName=Game launcher
-Comment=Install, prepare and play Horizon, Minecraft: Java Edition 26.3 rewritten in Rust
+Comment=Install and play KING CLIENT for Minecraft: Java Edition
 Exec=horizon-launcher
 Icon=horizon
 Terminal=false

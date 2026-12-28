@@ -90,7 +90,20 @@ impl OptionsUi {
         let mut out = Vec::new();
         let mut rows = ListRows::default();
         let page = self.page();
-        let cx = (w / 2.0).floor();
+        let dashboard = page == Page::Pvp && self.client_dashboard;
+        let rail_width = (w * 0.34).clamp(110.0, 148.0);
+        let content_left = if dashboard {
+            10.0 + rail_width + 14.0
+        } else {
+            0.0
+        };
+        let content_right = if dashboard { w - 12.0 } else { w };
+        let content_width = (content_right - content_left).max(0.0);
+        let cx = if dashboard {
+            ((content_left + content_right) / 2.0).floor()
+        } else {
+            (w / 2.0).floor()
+        };
         if matches!(
             page,
             Page::Video | Page::Controls | Page::KeyBinds | Page::ModBrowser
@@ -561,13 +574,13 @@ impl OptionsUi {
                     top = 38.0;
                 }
                 out.push(Widget {
-                    x: 0.0,
+                    x: if dashboard { content_left } else { 0.0 },
                     y: if matches!(page, Page::Video | Page::Controls | Page::ModBrowser) {
                         4.0
                     } else {
                         12.0
                     },
-                    w,
+                    w: if dashboard { content_width } else { w },
                     h: 9.0,
                     kind: WKind::Text {
                         text: tr(Self::title(page)),
@@ -577,6 +590,26 @@ impl OptionsUi {
                     list: false,
                     row: 0,
                 });
+                if dashboard {
+                    for (i, section) in DashboardSection::ALL.into_iter().enumerate() {
+                        let title = tr(section.header_key());
+                        let label = if section == self.dashboard_section {
+                            Text::literal(format!("> {}", title.plain()))
+                                .with_color(crate::graphics_style::accent())
+                        } else {
+                            title
+                        };
+                        let mut tab = button(
+                            10.0,
+                            top + 4.0 + i as f32 * 19.0,
+                            rail_width,
+                            label,
+                            Act::PvpSection(section),
+                        );
+                        tab.h = 18.0;
+                        out.push(tab);
+                    }
+                }
                 let list_start = out.len();
                 let mut y = top + 2.0 - self.scroll;
                 for row in self.list_rows(s) {
@@ -617,14 +650,28 @@ impl OptionsUi {
                             }
                             y += 25.0;
                         }
-                        Row::Buttons(mut a, b) => {
-                            a.x = cx - 155.0;
+                        Row::Buttons(mut a, mut b) => {
+                            if dashboard {
+                                let gap = if b.is_some() { 5.0 } else { 0.0 };
+                                let count = if b.is_some() { 2.0 } else { 1.0 };
+                                let width = (content_width - gap) / count;
+                                a.x = content_left;
+                                a.w = width;
+                                if let Some(button) = &mut b {
+                                    button.x = content_left + width + gap;
+                                    button.w = width;
+                                }
+                            } else {
+                                a.x = cx - 155.0;
+                            }
                             a.y = y + 2.0;
                             out.push(a);
-                            if let Some(mut b) = b {
-                                b.x = cx + 5.0;
-                                b.y = y + 2.0;
-                                out.push(b);
+                            if let Some(mut button) = b {
+                                if !dashboard {
+                                    button.x = cx + 5.0;
+                                }
+                                button.y = y + 2.0;
+                                out.push(button);
                             }
                             y += 25.0;
                         }
@@ -639,7 +686,16 @@ impl OptionsUi {
                     }
                     _ => None,
                 };
-                if let Some((label, act)) = folder {
+                if dashboard {
+                    let width = content_width.min(200.0);
+                    out.push(button(
+                        cx - width / 2.0,
+                        h - 27.0,
+                        width,
+                        tr("gui.done"),
+                        Act::Done,
+                    ));
+                } else if let Some((label, act)) = folder {
                     out.push(button(cx - 154.0, h - 27.0, 150.0, tr(label), act));
                     out.push(button(cx + 4.0, h - 27.0, 150.0, tr("gui.done"), Act::Done));
                 } else {

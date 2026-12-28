@@ -40,4 +40,4 @@ dbus-run-session -- flatpak run --filesystem="$work" --filesystem="$flatpak_user
   --user --verbose --disable-rofiles-fuse \
   --arch=x86_64 --default-branch=stable --repo=repo build "$app.yml"
 flatpak build-bundle --arch=x86_64 --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
-  repo "$out/Elyhorizon-$version-linux-x86_64.flatpak" "$app" stable
+  repo "$out/KingClient-$version-linux-x86_64.flatpak" "$app" stable

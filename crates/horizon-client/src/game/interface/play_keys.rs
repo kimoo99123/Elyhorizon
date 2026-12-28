@@ -29,6 +29,21 @@ impl Game<'_> {
             }
             return Ok(());
         }
+        #[cfg(feature = "horizon-extras")]
+        if raw == KeyCode::ShiftRight {
+            if self.screen == Screen::Playing && self.title.is_none() {
+                self.open_options_at(false, horizon_client::options_ui::Page::Pvp);
+                self.ui.options.set_client_dashboard(true);
+                self.options_return_to_game = true;
+                self.capture(false);
+                return Ok(());
+            }
+            if self.screen == Screen::Options && self.options_return_to_game {
+                let events = self.ui.options.back(&mut self.settings);
+                self.handle_option_events(events)?;
+                return Ok(());
+            }
+        }
         if self.sort_key_press(key)
             || horizon_client::keybinds::key_name(key)
                 .is_some_and(|name| self.hud_editor_key_press(name))
@@ -345,6 +360,31 @@ impl Game<'_> {
         self.player_on_equip("offhand", old_off, offhand.as_ref());
         self.player_on_equip("mainhand", old_main, main.as_ref());
         self.using = None;
+    }
+}
+
+#[cfg(all(test, feature = "horizon-extras"))]
+mod client_dashboard_key_tests {
+    use super::*;
+    use crate::game::native_entity_refs::tests::with_client_game;
+    use horizon_client::options_ui::Page;
+
+    #[test]
+    fn right_shift_opens_and_closes_dashboard() {
+        with_client_game(|game| {
+            game.title = None;
+            game.set_screen(Screen::Playing);
+            game.key_pressed(KeyCode::ShiftRight, KeyCode::ShiftRight)
+                .unwrap();
+            assert_eq!(game.screen, Screen::Options);
+            assert_eq!(game.ui.options.page(), Page::Pvp);
+            assert!(game.options_return_to_game);
+
+            game.key_pressed(KeyCode::ShiftRight, KeyCode::ShiftRight)
+                .unwrap();
+            assert_eq!(game.screen, Screen::Playing);
+            assert!(!game.options_return_to_game);
+        });
     }
 }
 

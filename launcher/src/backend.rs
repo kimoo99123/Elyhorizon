@@ -33,6 +33,8 @@ pub const VERSION: &str = version_or(option_env!("HORIZON_LAUNCHER_VERSION"));
 pub const LAUNCHER_TAG_PREFIX: &str = "launcher@";
 /// The launcher tags from before 0.2 (`launcher-v0.16.0`).
 pub const OLD_LAUNCHER_TAG_PREFIX: &str = "launcher-v";
+/// KING CLIENT release tags. They are considered only for KING CLIENT builds.
+pub const KING_CLIENT_TAG_PREFIX: &str = "king-client-v";
 
 const fn version_or(injected: Option<&'static str>) -> &'static str {
     match injected {
@@ -568,10 +570,11 @@ pub fn is_game_tag(tag: &str) -> bool {
         .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
 }
 
-/// The launcher version in a `launcher@X.Y.Z` (or `launcher-vX.Y.Z`) tag, or None for any other tag.
+/// The launcher version in a launcher or KING CLIENT release tag, or None for any other tag.
 pub fn launcher_version(tag: &str) -> Option<&str> {
     tag.strip_prefix(LAUNCHER_TAG_PREFIX)
         .or_else(|| tag.strip_prefix(OLD_LAUNCHER_TAG_PREFIX))
+        .or_else(|| tag.strip_prefix(KING_CLIENT_TAG_PREFIX))
         .or_else(|| tag.strip_prefix("elyhorizon-v"))
         .filter(|v| v.starts_with(|c: char| c.is_ascii_digit()))
 }
@@ -600,7 +603,7 @@ fn own_tag_of(tag: Option<&str>, injected: Option<&str>) -> String {
 /// Where a tag or version stands among Horizon's releases (docs/versioning.md): the tags from
 /// before 0.2 (`vYYYY.MM.DD[.N]`, `launcher-vX.Y.Z`) and bare versions first, compared number by
 /// number with missing parts as zero and anything after a `-` ignored, as launchers always did;
-/// then the 0.2 tags (`vX.Y.Z`, `launcher@X.Y.Z`) in semver's order, a pre-release
+/// then the 0.2 tags (`vX.Y.Z`, `launcher@X.Y.Z`, `king-client-vX.Y.Z`) in semver's order, a pre-release
 /// (`v0.3.0-rc.1`) before its release.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ReleaseOrder {
@@ -631,12 +634,14 @@ pub fn release_order(tag: &str) -> ReleaseOrder {
     }
     let semver = tag
         .strip_prefix(LAUNCHER_TAG_PREFIX)
+        .or_else(|| tag.strip_prefix(KING_CLIENT_TAG_PREFIX))
         .or_else(|| tag.strip_prefix('v'))
         .and_then(semver_order);
     semver.unwrap_or_else(|| {
         let v = tag
             .strip_prefix(OLD_LAUNCHER_TAG_PREFIX)
             .or_else(|| tag.strip_prefix(LAUNCHER_TAG_PREFIX))
+            .or_else(|| tag.strip_prefix(KING_CLIENT_TAG_PREFIX))
             .unwrap_or(tag);
         let v = v.strip_prefix('v').unwrap_or(v);
         let mut parts: Vec<u64> = v
@@ -691,10 +696,8 @@ pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     release_order(a).cmp(&release_order(b))
 }
 
-/// Orders two launcher versions or tags (`0.2.80`, `0.2.80-rc.1`, `launcher@0.2.80`) the one way
-/// every launcher check uses: release selection, the minimum (`min_launcher`), the installer's
-/// "already this version or newer" and failure reports. A prerelease comes before its release; a
-/// bare version is read as the 0.2 line's tag.
+/// Orders launcher versions and tags using the same rule for release selection, minimums and
+/// installer handoff. A prerelease comes before its release; a bare version is the 0.2 line.
 pub fn compare_launcher_versions(a: &str, b: &str) -> std::cmp::Ordering {
     let tag = |v: &str| {
         if v.starts_with(|c: char| c.is_ascii_digit()) {
@@ -858,13 +861,12 @@ pub fn installable_updates(releases: &[Release]) -> Vec<Release> {
 /// How often a launcher left open looks for new releases: they come out several times a day.
 pub const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
-/// The community, sponsor and website links and the official server's address, from
+/// The community and website links and the official server's address, from
 /// `launcher/links.json` on main, so they can change without a launcher release. An empty address
 /// hides its button (an empty `official_server`: no official server offered).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Links {
     pub discord: String,
-    pub sponsor: String,
     pub website: String,
     /// A roadmap page (empty: no button).
     pub roadmap: String,
@@ -905,7 +907,6 @@ impl Links {
         if let Ok(serde_json::Value::Object(map)) = serde_json::from_str(text) {
             for (key, slot) in [
                 ("discord", &mut links.discord),
-                ("sponsor", &mut links.sponsor),
                 ("website", &mut links.website),
                 ("roadmap", &mut links.roadmap),
                 ("docs", &mut links.docs),
@@ -3863,8 +3864,14 @@ pub fn launcher_update(releases: &[Release]) -> Option<Release> {
 }
 
 fn launcher_update_from(releases: &[Release], own: &str) -> Option<Release> {
-    // Elyhorizon bundles its own game and account support. The upstream update
-    // feed must not replace that launcher with a different distribution.
+    if own.starts_with(KING_CLIENT_TAG_PREFIX) {
+        return releases
+            .iter()
+            .find(|r| r.asset.is_some() && r.tag.starts_with(KING_CLIENT_TAG_PREFIX))
+            .filter(|r| compare_launcher_versions(&r.tag, own).is_gt())
+            .cloned();
+    }
+    // Legacy Elyhorizon builds never update into the upstream Horizon distribution.
     if own.starts_with("elyhorizon-v") {
         return None;
     }
@@ -7191,7 +7198,7 @@ pub fn {f}("
     }
 
     #[test]
-    fn an_elyhorizon_release_keeps_its_distribution_when_upstream_updates() {
+    fn king_client_updates_only_from_king_client_releases() {
         let upstream = Release {
             tag: "launcher@99.0.0".into(),
             name: String::new(),
@@ -7202,8 +7209,35 @@ pub fn {f}("
             prerelease: false,
             nightly: None,
         };
+        let king_client = Release {
+            tag: "king-client-v0.2.2".into(),
+            name: String::new(),
+            body: String::new(),
+            date: String::new(),
+            time: String::new(),
+            asset: Some(("https://example.com/king-client.zip".into(), 1)),
+            prerelease: false,
+            nightly: None,
+        };
+        assert_eq!(launcher_version("king-client-v0.2.1"), Some("0.2.1"));
+        assert!(launcher_update_from(&[upstream.clone()], "king-client-v0.2.1").is_none());
+        assert_eq!(
+            launcher_update_from(&[upstream, king_client], "king-client-v0.2.1")
+                .map(|release| release.tag),
+            Some("king-client-v0.2.2".to_string())
+        );
         assert_eq!(launcher_version("elyhorizon-v0.2.1"), Some("0.2.1"));
-        assert!(launcher_update_from(&[upstream], "elyhorizon-v0.2.1").is_none());
+        let legacy = Release {
+            tag: "launcher@99.0.0".into(),
+            name: String::new(),
+            body: String::new(),
+            date: String::new(),
+            time: String::new(),
+            asset: Some(("https://example.com/launcher.zip".into(), 1)),
+            prerelease: false,
+            nightly: None,
+        };
+        assert!(launcher_update_from(&[legacy], "elyhorizon-v0.2.1").is_none());
     }
 
     /// The update path to 0.2 (docs/versioning.md): launchers from before it take the last
@@ -8071,7 +8105,6 @@ pub fn {f}("
     fn links_fall_back_to_the_built_in_ones() {
         let defaults = Links::default();
         assert_eq!(defaults.discord, "https://discord.gg/playhorizon");
-        assert_eq!(defaults.sponsor, "https://opencollective.com/horizonrust");
         assert_eq!(defaults.website, "https://playhorizon.dev");
         assert_eq!(
             Links::parse(r#"{"roadmap":"https://example.org/tasks","docs":" "}"#),
@@ -8113,7 +8146,7 @@ pub fn {f}("
         ] {
             assert_eq!(
                 Links::parse(&format!(
-                    r#"{{"discord": "{bad}", "sponsor": "{bad}", "website": "{bad}", "roadmap": "{bad}", "docs": "{bad}"}}"#
+                    r#"{{"discord": "{bad}", "website": "{bad}", "roadmap": "{bad}", "docs": "{bad}"}}"#
                 )),
                 defaults
             );
@@ -8127,10 +8160,9 @@ pub fn {f}("
             }
         );
         assert_eq!(
-            Links::parse(r#"{"discord": "", "sponsor": " "}"#),
+            Links::parse(r#"{"discord": ""}"#),
             Links {
                 discord: String::new(),
-                sponsor: String::new(),
                 ..defaults.clone()
             }
         );
