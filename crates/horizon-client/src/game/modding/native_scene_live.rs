@@ -413,6 +413,7 @@ impl Game<'_> {
                         corners: q.each_ref().map(|v| Vec3::from_array(v.pos)),
                         uv: q.each_ref().map(|v| v.uv),
                         color: q[0].color,
+                        light: None,
                         normal: Vec3::Z,
                         cull: false,
                     });
@@ -542,7 +543,7 @@ impl Game<'_> {
             facts,
             collision: self.collision,
             biomes: world_biomes!(self),
-            registry: self.pack.assets.registry,
+            registry: &self.pack.assets.registry,
             raining_at: &|_| false,
             height_no_leaves: &|_| i32::MIN,
             firefly_bush_sounds: false,
@@ -602,6 +603,8 @@ fn pose(mob: &mut Mob, e: &mod_api::SceneEntity, clock: SceneClock) {
     (mob.body_yaw, mob.previous_body_yaw) = (e.yaw, e.yaw);
     (mob.head_yaw, mob.previous_head_yaw) = (e.head_yaw, e.head_yaw);
     (mob.head_pitch, mob.previous_head_pitch) = (e.head_pitch, e.head_pitch);
+    // A copy of the local player carries a mod's shown pitch; the scene's own wins.
+    mob.extra.shown_head_pitch = [None; 2];
     mob.age = clock.tick as u32;
 }
 
@@ -617,6 +620,7 @@ fn entity_quads(verts: &[Vertex], quads: &mut Vec<SceneQuad>) {
             corners,
             uv: q.each_ref().map(|v| v.uv),
             color: shaded(q[0].color, face_shade(normal)),
+            light: None,
             normal,
             cull: normal != Vec3::ZERO,
         });

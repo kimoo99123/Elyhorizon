@@ -133,7 +133,7 @@ fn runtime(home: PathBuf, source: Source) -> Option<Runtime> {
     found.java().is_file().then_some(found)
 }
 
-/// Mojang's runtimes Horizon downloaded.
+/// Mojang's runtimes KNG Client downloaded.
 pub fn runtimes_dir() -> PathBuf {
     backend::data_dir().join("minecraft").join("runtime")
 }
@@ -194,9 +194,19 @@ fn parent_homes(parents: &[PathBuf]) -> Vec<PathBuf> {
 
 fn homes_from_path(path: &OsStr) -> Vec<PathBuf> {
     std::env::split_paths(path)
-        .filter(|dir| dir.file_name().is_some_and(|n| n == "bin"))
-        .filter_map(|dir| fs::canonicalize(dir.join(java_program())).ok())
-        .filter_map(|java| Some(java.parent()?.parent()?.to_path_buf()))
+        .filter_map(|dir| {
+            let java = fs::canonicalize(dir.join(java_program())).ok()?;
+            let bin = java.parent()?;
+            let name = bin.file_name()?;
+            let resolved_bin =
+                name == "bin" || (cfg!(windows) && name.eq_ignore_ascii_case(OsStr::new("bin")));
+            // Keep direct bin entries accepted as before, even if java links
+            // to a program elsewhere under the resolved Java home.
+            if !resolved_bin && !dir.file_name().is_some_and(|n| n == "bin") {
+                return None;
+            }
+            Some(bin.parent()?.to_path_buf())
+        })
         .collect()
 }
 

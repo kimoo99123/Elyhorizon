@@ -8,6 +8,8 @@ use std::{ops::Range, sync::Mutex};
 
 use wgpu::util::DeviceExt;
 
+use super::upload_cache::UploadCache;
+
 /// A sky vertex: a position and what it belongs to (`SKY`...).
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -94,9 +96,9 @@ pub fn inputs() -> horizon_shaders::GbuffersInputs {
         declarations,
         body,
         attributes: vec![
-            ("vaPosition".into(), "hz_Vertex.xyz".into()),
-            ("vaColor".into(), "hz_Color".into()),
-            ("vaNormal".into(), "hz_Normal".into()),
+            ("vaPosition", "vec3", "hz_Vertex.xyz"),
+            ("vaColor", "vec4", "hz_Color"),
+            ("vaNormal", "vec3", "hz_Normal"),
         ],
         // Tested at the far plane: the sky shows only where nothing else drew, and it writes no
         // depth. Its fragments read their own depth, as in Iris.
@@ -108,6 +110,8 @@ pub fn inputs() -> horizon_shaders::GbuffersInputs {
         paged_maps: false,
         water_mask: false,
         water_patches: false,
+        part_clip: None,
+        const_draw_stage: None,
     }
 }
 
@@ -126,10 +130,10 @@ pub fn celestial_inputs() -> horizon_shaders::GbuffersInputs {
              hz_Normal = vec3(0.0, 0.0, 1.0);\n"
             .into(),
         attributes: vec![
-            ("vaPosition".into(), "hz_Vertex.xyz".into()),
-            ("vaUV0".into(), "hz_v_uv".into()),
-            ("vaColor".into(), "hz_Color".into()),
-            ("vaNormal".into(), "hz_Normal".into()),
+            ("vaPosition", "vec3", "hz_Vertex.xyz"),
+            ("vaUV0", "vec2", "hz_v_uv"),
+            ("vaColor", "vec4", "hz_Color"),
+            ("vaNormal", "vec3", "hz_Normal"),
         ],
         after: String::new(),
         alpha_test: None,
@@ -139,6 +143,8 @@ pub fn celestial_inputs() -> horizon_shaders::GbuffersInputs {
         paged_maps: false,
         water_mask: false,
         water_patches: false,
+        part_clip: None,
+        const_draw_stage: None,
     }
 }
 
@@ -226,7 +232,9 @@ fn fan(out: &mut Vec<Vertex>) {
 pub(super) struct PackSky {
     vertices: wgpu::Buffer,
     celestial: wgpu::Buffer,
+    celestial_upload: UploadCache,
     uniform: wgpu::Buffer,
+    uniform_upload: UploadCache,
     pub layout: wgpu::BindGroupLayout,
     group: wgpu::BindGroup,
     celestial_scratch: Mutex<Vec<Celestial>>,
@@ -306,7 +314,9 @@ impl PackSky {
         Self {
             vertices,
             celestial,
+            celestial_upload: UploadCache::new(),
             uniform,
+            uniform_upload: UploadCache::new(),
             layout,
             group,
             celestial_scratch: Mutex::new(Vec::new()),
@@ -336,7 +346,7 @@ impl PackSky {
     /// and stars turn with it (7.1). In the End under the dragon fight's fog, only the End's fan,
     /// in the fog colour (`fogColor`), as stage SKY.
     pub fn prepare(
-        &self,
+        &mut self,
         queue: &wgpu::Queue,
         frame: &super::Frame,
         tilt: f32,
@@ -365,7 +375,10 @@ impl PackSky {
                 frame.detail_distance,
             ],
         };
-        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
+        let uniform = bytemuck::bytes_of(&uniform);
+        if self.uniform_upload.changed(uniform) {
+            queue.write_buffer(&self.uniform, 0, uniform);
+        }
         // The sun's quad, then the moon's (Game::celestial_geometry), as triangles.
         let quads = frame
             .celestial
@@ -388,7 +401,10 @@ impl PackSky {
                     color: v.color,
                 }),
         );
-        queue.write_buffer(&self.celestial, 0, bytemuck::cast_slice(&triangles));
+        let triangles = bytemuck::cast_slice(&triangles);
+        if self.celestial_upload.changed(triangles) {
+            queue.write_buffer(&self.celestial, 0, triangles);
+        }
         parts(self.ranges.clone(), frame, quads.len(), visibility)
     }
 
@@ -421,11 +437,34 @@ pub(super) fn parts(
         return vec![part("SKY", false, fan)];
     }
     let mut parts = vec![part("SKY", false, sky)];
-    if frame.sky.sunrise_color[3] > 0.001 {
+    if frame.sky.sunrise_color[3] > 0.001
+        && (frame.end_sky || !frame.celestial_visibility.hide_sunrise)
+    {
         parts.push(part("SUNSET", false, sunset));
     }
-    for (i, stage) in ["SUN", "MOON"].into_iter().enumerate().take(quads) {
-        parts.push(part(stage, true, i as u32 * 6..i as u32 * 6 + 6));
+    for (i, quad) in frame
+        .celestial
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .take(quads)
+        .enumerate()
+    {
+        // The moon is the low-tier quad; identify it by the vertex, since the sun sprite may be absent.
+        let stage = if (quad[0].layer >> 16) & 0xff == u32::from(crate::mesher::LOW) {
+            "MOON"
+        } else {
+            "SUN"
+        };
+        let hidden = !frame.end_sky
+            && match stage {
+                "SUN" => frame.celestial_visibility.hide_sun,
+                "MOON" => frame.celestial_visibility.hide_moon,
+                _ => false,
+            };
+        if !hidden {
+            parts.push(part(stage, true, i as u32 * 6..i as u32 * 6 + 6));
+        }
     }
     if frame.stars.is_some() {
         parts.push(part("STARS", false, stars));

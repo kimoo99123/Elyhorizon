@@ -1,5 +1,6 @@
 //! Original offscreen inputs exercise the production blit and post-processing output.
 use super::*;
+use crate::gfx::pack_uniforms::initial_history_tests::frame;
 use crate::{gfx::Frame, hud::HudBatch};
 use std::io::{Cursor, Write};
 use wgpu::TextureFormat as T;
@@ -55,14 +56,16 @@ fn a_pack_without_final_reads_the_replaced_world_colour() {
 #[test]
 fn a_scaled_picture_fills_the_whole_window() {
     let _gpu = crate::gfx::test_gpu::lock();
-    let instance = crate::gfx::test_gpu::instance();
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+    let Some(adapter) = crate::gfx::test_gpu::adapter() else {
         return;
     };
-    let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_limits: adapter.limits(),
-        ..Default::default()
-    })) else {
+    let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        },
+    ) else {
         return;
     };
     eprintln!("scaled picture adapter: {:?}", adapter.get_info());
@@ -109,14 +112,16 @@ fn a_scaled_picture_fills_the_whole_window() {
 }
 
 fn replacement(change: Change, final_shader: bool) {
-    let instance = crate::gfx::test_gpu::instance();
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+    let Some(adapter) = crate::gfx::test_gpu::adapter() else {
         return;
     };
-    let Ok((device, queue)) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        required_limits: adapter.limits(),
-        ..Default::default()
-    })) else {
+    let Some((device, queue)) = crate::gfx::test_gpu::request_device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            required_limits: adapter.limits(),
+            ..Default::default()
+        },
+    ) else {
         return;
     };
     eprintln!("world-target adapter: {:?}", adapter.get_info());
@@ -205,6 +210,7 @@ fn texture(device: &wgpu::Device, [width, height]: [u32; 2], format: T) -> wgpu:
                 | wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         })
         .create_view(&Default::default())
 }
@@ -318,7 +324,6 @@ fn pack_with(
     post
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -350,7 +355,7 @@ fn render(
         size,
         window,
         &[],
-        &mut |_, _, _, _| {},
+        &mut |_, _, _, _, _| {},
     );
     encoder.copy_texture_to_buffer(
         screen.texture().as_image_copy(),
@@ -379,89 +384,4 @@ fn render(
                 .copied()
         })
         .collect()
-}
-
-fn frame(hud: &HudBatch) -> Frame<'_> {
-    Frame {
-        eye: glam::DVec3::ZERO,
-        eye_rotation: [0.0; 2],
-        first_person: true,
-        shadow_scene_revision: (0, 0),
-        shadow_cache: false,
-        water_plane: None,
-        weather: &[],
-        weather_time: crate::weather::Time::new(0, 0.0),
-        camera: glam::DVec3::new(0.5, 100.0, 0.5),
-        yaw: 0.0,
-        pitch: 10.0,
-        fov_degrees: 85.0,
-        bob: glam::Mat4::IDENTITY,
-        spin: glam::Mat4::IDENTITY,
-        sky: crate::environment::Sky::default(),
-        distance: 12.0,
-        detail_distance: 12.0,
-        depth_far: 1000.0,
-        underwater: false,
-        cave_culling: false,
-        title: true,
-        gui_only: false,
-        sky_blocked: false,
-        skybox: false,
-        end_sky: false,
-        end_sky_sprite: None,
-        boss_world_fog: false,
-        environment_fog: None,
-        water_fog: [0.0; 3],
-        fog: None,
-        dark_disc: false,
-        outline: Vec::new(),
-        outline_after_terrain: false,
-        outline_high_contrast: false,
-        pvp: Default::default(),
-        debug_lines: &[],
-        debug_lines_on_top: &[],
-        debug_crosshair: &[],
-        hud,
-        glint_alpha: 0.75,
-        glint_ticks: 0.0,
-        nether_lighting: false,
-        entities: &[],
-        static_block_entities: &[],
-        visible_static_block_entity_sections: &[],
-        static_block_entity_stats: crate::block_entity_render::StaticCacheFrameStats::default(),
-        entity_motion: &[],
-        entity_motion_posed: &[],
-        colored_lights: &[],
-        emissive_layers: &[],
-        shadow_only: &[],
-        entity_spans: &[],
-        skin: None,
-        glowing: &[],
-        dynamic_lights: &[],
-        clouds: None,
-        lightning: Default::default(),
-        additive: &[],
-        see_through: &[],
-        world_primitives: Default::default(),
-        celestial: &[],
-        stars: None,
-        hand: &[],
-        hand_items: &[],
-        hand_fov_degrees: 70.0,
-        screen: &[],
-        pack: Default::default(),
-        border: None,
-        game_time: 0.0,
-        shader_game_time: 0.0,
-        end_portal_sprites: [[0.0; 4]; 2],
-        crumbling_sprite: [0.0; 4],
-        ticks: 0,
-        darkness: (0.0, 0.0),
-        night_vision: 0.0,
-        block_flicker: 0.0,
-        boss_darken: 0.0,
-        menu_blur: None,
-        chunk_fade: 0.0,
-        post_effects: crate::post_chain::Request::none(),
-    }
 }

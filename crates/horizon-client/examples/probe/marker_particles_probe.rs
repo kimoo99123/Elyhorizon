@@ -65,20 +65,20 @@ fn column_offset(x: i32, z: i32) -> [f64; 3] {
 
 pub fn main() -> Result<()> {
     let args: Vec<String> = crate::args().collect();
-    let root = Path::new(".local/horizon-client/26.3");
+    let root = Path::new(".local/horizon-client/26.4.1");
     let assets = Assets::load(root)?;
-    let facts = BlockFacts::load(root, assets.registry)?;
+    let facts = BlockFacts::load(root, &assets.registry)?;
     let biomes = Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
         root.to_path_buf(),
     ))?;
-    let collision = collisions::load(root, assets.registry)?;
+    let collision = collisions::load(root, &assets.registry)?;
     let defaults = horizon_world::item_defaults::read(root)?;
     let items = horizon_client::items::Items::tags_only(
         root,
         &horizon_world::loot::PackOverlay::NONE,
         &defaults,
     )?;
-    let tables = AnimateTables::load(root, assets.registry)?;
+    let tables = AnimateTables::load(root, &assets.registry)?;
     let enchant_power = horizon_client::animate_tick::EnchantPower::default();
     enchant_power.rebuild(
         assets.registry.len(),
@@ -169,7 +169,7 @@ pub fn main() -> Result<()> {
                 facts: &facts,
                 collision: &collision,
                 biomes: &biomes,
-                registry: assets.registry,
+                registry: &assets.registry,
                 raining_at: &|_| false,
                 height_no_leaves: &|_| 0,
                 firefly_bush_sounds: false,
@@ -189,7 +189,7 @@ pub fn main() -> Result<()> {
             engine.requested = Some(Vec::new());
             engine.camera = [0.5, 64.5, 0.5];
             engine.seed_randoms(case["seed"].as_i64().ok_or("seed")?, 0, 0);
-            animate_tick(&tables, &mut engine, &ctx, [0, 64, 0]);
+            animate_tick(&tables, &mut engine, &ctx, [0, 64, 0], None);
             writeln!(out, "== {index} tick")?;
             for (name, p, volume, pitch, _) in &engine.sounds {
                 write!(out, "sound {name}")?;
@@ -219,7 +219,7 @@ pub fn main() -> Result<()> {
                 facts: &facts,
                 collision: &collision,
                 biomes: &biomes,
-                registry: assets.registry,
+                registry: &assets.registry,
                 raining_at: &|_| false,
                 height_no_leaves: &|_| 0,
                 firefly_bush_sounds: false,
@@ -291,7 +291,7 @@ pub fn main() -> Result<()> {
             facts: &facts,
             collision: &collision,
             biomes: &biomes,
-            registry: assets.registry,
+            registry: &assets.registry,
             raining_at: &|_| false,
             height_no_leaves: &|_| 0,
             firefly_bush_sounds: false,
@@ -305,7 +305,7 @@ pub fn main() -> Result<()> {
         };
         engine.seed_randoms(1057, 0, 0);
         engine.requested = Some(Vec::new());
-        animate_tick(&tables, &mut engine, &ctx, [0, 64, 0]);
+        animate_tick(&tables, &mut engine, &ctx, [0, 64, 0], None);
         for (options, p, v) in engine.requested.take().ok_or("requests")? {
             assert_eq!(options.ty, ParticleType::BlockMarker);
             assert_eq!(v, [0.0; 3]);

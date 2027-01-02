@@ -2,25 +2,30 @@
 use super::*;
 
 const MAX_ASYNC_CHUNK_WRITES: usize = 512;
+/// Soft ceiling on total queued chunk submissions (checked before admitting the
+/// next batch, matching `MAX_ASYNC_CHUNK_WRITES`) so hot chunks never stall the
+/// tick thread on autosave bursts while slow disks still apply backpressure.
+const MAX_QUEUED_CHUNK_WRITES: usize = MAX_ASYNC_CHUNK_WRITES * 4;
 
 impl SaveDir {
     pub(super) fn encoding_for_save_later(
         &self,
         chunks: &[Arc<Chunk>],
-        registry: &'static BlockRegistry,
+        registry: &BlockRegistry,
         biomes: &Arc<Biomes>,
     ) -> Result<Arc<Encoding>> {
         biomes.ensure_saveable()?;
         if !chunks.is_empty() && self.active_chunk_writes() >= MAX_ASYNC_CHUNK_WRITES {
-            self.wait_for_chunk_writes_below(MAX_ASYNC_CHUNK_WRITES)?;
+            self.wait_for_chunk_writes_below(MAX_ASYNC_CHUNK_WRITES, MAX_QUEUED_CHUNK_WRITES)?;
         }
         Ok(Arc::new(Encoding {
-            registry,
+            registry: registry.clone(),
             biomes: biomes.clone(),
             tables: self.tables.get().cloned(),
             shape: self.shape,
             section_palettes: Some(Arc::clone(&self.section_palettes)),
             block_entities: Some(Arc::clone(&self.block_entities)),
+            provenance: self.provenance_on(),
         }))
     }
 }
@@ -120,6 +125,37 @@ mod tests {
         assert_eq!(save.active_chunk_writes(), 0);
 
         drop(save);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Whoever erases a level's files waits for `closed`: the save's own count is gone while its writer still writes.
+    #[test]
+    fn a_save_is_closed_only_once_its_writer_is_done() {
+        let dir = std::env::temp_dir().join(format!("horizon-save-closed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let save = Arc::new(SaveDir::new(dir.clone(), LevelShape::OVERWORLD));
+        let region = cached_region(
+            &save.regions,
+            (0, 0),
+            &save.region_path("region", 0, 0),
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let writing = region.lock().unwrap();
+        save.write_records("region", vec![((0, 0), None)], false)
+            .unwrap();
+
+        let (closed, owners) = (save.closed(), Arc::downgrade(&save));
+        let last = std::thread::spawn(move || drop(save));
+        while owners.strong_count() > 0 {
+            std::thread::yield_now();
+        }
+        assert!(closed.strong_count() > 0, "its write is still queued");
+
+        drop(writing);
+        last.join().unwrap();
+        assert_eq!(closed.strong_count(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }

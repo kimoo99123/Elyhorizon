@@ -13,9 +13,9 @@ use std::sync::{Arc, PoisonError, RwLock};
 pub(in crate::game) type BlockTags = HashMap<String, HashSet<BlockKey>>;
 
 /// The published index, the registry it converts against and the block tags.
-type Published = (Arc<Index>, &'static BlockRegistry, Arc<BlockTags>);
+type Published = (Arc<Index>, BlockRegistry, Arc<BlockTags>);
 
-static INDEX: RwLock<Option<Published>> = RwLock::new(None);
+static INDEX: RwLock<Option<Arc<Published>>> = RwLock::new(None);
 
 /// Held by each test that publishes: the published tables are process-wide.
 #[cfg(test)]
@@ -26,25 +26,34 @@ pub(in crate::game) static PUBLISHING: std::sync::Mutex<()> = std::sync::Mutex::
 pub(in crate::game) fn publish(
     parts: Option<&mod_api::Parts>,
     index: &Arc<Index>,
-    registry: &'static BlockRegistry,
+    registry: &BlockRegistry,
     tags: Arc<BlockTags>,
 ) {
-    *INDEX.write().unwrap_or_else(PoisonError::into_inner) = Some((index.clone(), registry, tags));
+    let published = Arc::new((index.clone(), registry.clone(), tags));
+    let previous = INDEX
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .replace(published);
+    drop(previous);
     mod_api::__private::publish_worldgen_parts(parts.cloned());
 }
 
 /// The index the server published last; None before a server published one.
 pub(in crate::game) fn index() -> Option<Arc<Index>> {
-    published().map(|(index, _, _)| index)
+    INDEX
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map(|p| p.0.clone())
 }
 
-fn published() -> Option<Published> {
+fn published() -> Option<Arc<Published>> {
     INDEX.read().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 /// Runs `f` with the server's worldgen context as a mod reads it: its registries, settings,
-/// `state_with_property` and `block_in_tag`, which answer None before the server published its
-/// index and tags. None before a server published its context.
+/// `state_with_property`, `state_property` and `block_in_tag`, which answer None before the
+/// server published its index and tags. None before a server published its context.
 pub(in crate::game) fn with_host<R>(
     f: impl FnOnce(&mod_api::OwningWorldgen<'_>) -> R,
 ) -> Option<R> {
@@ -53,10 +62,15 @@ pub(in crate::game) fn with_host<R>(
     let registries = |name: &str| context.registry(name);
     let setting = |mod_id: &str, key: &str| context.setting(mod_id, key);
     let state_with_property = |state: mod_api::BlockState, key: &str, value: &str| {
-        let (index, registry, _) = published.as_ref()?;
+        let (index, registry, _) = published.as_deref()?;
         let engine = index.to_engine(state).ok()?;
         let set = super::native_hooks::with_property(registry, engine, key, value)?;
         index.to_api(set).ok()
+    };
+    let state_property = |state: mod_api::BlockState, key: &str| {
+        let (index, registry, _) = published.as_deref()?;
+        let engine = index.to_engine(state).ok()?;
+        super::native_hooks::state_property(registry, engine, key).map(str::to_owned)
     };
     let block_in_tag = |block: BlockKey, tag: &str| block_in_tag(block, tag);
     Some(f(&mod_api::OwningWorldgen::new(
@@ -64,6 +78,7 @@ pub(in crate::game) fn with_host<R>(
         &setting,
         &state_with_property,
     )
+    .with_state_property(&state_property)
     .with_block_in_tag(&block_in_tag)))
 }
 
@@ -71,7 +86,8 @@ pub(in crate::game) fn with_host<R>(
 /// `block` is in `tag` (a tag without a namespace is vanilla's). An unknown tag is false; None
 /// before a server published its tags.
 pub(in crate::game) fn block_in_tag(block: BlockKey, tag: &str) -> Option<bool> {
-    let (_, _, tags) = published()?;
+    let published = published()?;
+    let tags = &published.2;
     let tag = horizon_client::command::args::normalized(tag);
     Some(
         tags.get(tag.as_ref())

@@ -75,6 +75,10 @@ fn options(case: &Value) -> Option<ParticleOptions> {
             scale,
             ..ParticleOptions::simple(ty)
         },
+        // The oracle builds `BubbleColumnUpParticleOptions.HALF_POP` and
+        // `WaterCurrentDownParticleOptions.DEFAULT`, both 0.5.
+        ParticleType::BubbleColumnUp => ParticleOptions::bubble_column_up(0.5),
+        ParticleType::CurrentDown => ParticleOptions::current_down(0.5),
         ParticleType::SculkCharge => ParticleOptions::sculk_charge(scale),
         ParticleType::Geyser | ParticleType::GeyserPlume => {
             ParticleOptions::geyser(ty, o["water_blocks"].as_i64()? as i32)
@@ -152,8 +156,8 @@ pub fn main() -> Result<()> {
     let args: Vec<String> = crate::args().collect();
     let root = &Path::new(".local/horizon-client").join(horizon_core::VANILLA_VERSION);
     let assets = Assets::load(root)?;
-    let facts = BlockFacts::load(root, assets.registry)?;
-    let collision = collisions::load(root, assets.registry)?;
+    let facts = BlockFacts::load(root, &assets.registry)?;
+    let collision = collisions::load(root, &assets.registry)?;
     let worlds = [
         world(&assets, &facts, false, false)?,
         world(&assets, &facts, true, false)?,

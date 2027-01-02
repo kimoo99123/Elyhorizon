@@ -7,7 +7,7 @@
 //! models draw, each posed and tinted, and the game draws them as it draws any item model, with
 //! the special model's `base` display transforms, particle and GUI light.
 use crate::wire::{Reader, Wire, WireError, Writer};
-use crate::{ClientHost, ItemStack, Tag};
+use crate::{ClientHost, ItemDisplayContext, ItemStack, Tag};
 use std::{collections::BTreeMap, sync::Arc};
 
 /// A per-layer item display transform (rotation in degrees, translation in blocks, scale),
@@ -60,21 +60,80 @@ impl SpecialModelContext {
     pub const FRAME: Self = Self::Frame;
 }
 
-/// One resource model a special model renderer draws.
+/// One quad of a [`SpecialModelPart::quads`] part. Change the fields of a [`new`](Self::new) one
+/// to tint it or make it glow.
+#[derive(Clone, Debug, PartialEq, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub struct SpecialModelQuad {
+    /// The corners, in blocks from the model's corner, counter-clockwise seen from the side that
+    /// shows.
+    pub positions: [[f32; 3]; 4],
+    /// Where each corner is in the sprite, 0 to 1 across it.
+    pub uv: [[f32; 2]; 4],
+    /// A sprite of the block or item atlas (`minecraft:block/bricks`). One no pack has draws the
+    /// missing texture.
+    pub sprite: String,
+    /// Which of the part's `tints` colours it; `None` draws it untinted.
+    pub tint_index: Option<u32>,
+    /// The least block light it is drawn with, 0 to 15.
+    pub light_emission: u8,
+    /// Blends it even when its sprite is opaque.
+    pub force_translucent: bool,
+}
+
+impl SpecialModelQuad {
+    /// A quad with no tint and no light of its own, blended when its sprite is.
+    pub fn new(positions: [[f32; 3]; 4], uv: [[f32; 2]; 4], sprite: impl Into<String>) -> Self {
+        Self {
+            positions,
+            uv,
+            sprite: sprite.into(),
+            tint_index: None,
+            light_emission: 0,
+            force_translucent: false,
+        }
+    }
+}
+
+/// What a [`SpecialModelPart`] draws: a resource model of the packs or a nested item stack.
+// exhaustive: a closed set of special model part contents matched without a wildcard
+#[derive(Clone, Debug, PartialEq, horizon_mod_api_macros::Wire)]
+pub enum SpecialPartContent {
+    /// A model file of the packs (`mymod:item/skillet_pan`).
+    Model(String),
+    /// A nested item stack, resolved through the item model resolver at draw time under
+    /// `display` (using the inner item's own models, tints, foil, and display transform).
+    Stack {
+        /// The item stack to draw.
+        stack: ItemStack,
+        /// The display context the inner item resolves under.
+        display: ItemDisplayContext,
+    },
+}
+
+/// One resource model, nested item stack or list of quads a special model renderer draws.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, horizon_mod_api_macros::Wire)]
+#[wire(before = 3, previous = crate::published_events::SpecialModelPart)]
 pub struct SpecialModelPart {
-    /// The model's id (`mymod:item/skillet_pan`), a model file of the packs.
-    pub model: String,
+    /// What this part draws, unless it has `quads`: a resource model of the packs or a nested item
+    /// stack.
+    pub content: SpecialPartContent,
     /// Where it is drawn: a row-major 3×4 affine transform in the special model's space, in
     /// blocks with the origin at the model's corner (a model element's coordinates over 16).
+    /// For a [`SpecialPartContent::Stack`] part, this places the inner item's centre.
     pub transform: [f32; 12],
     /// ARGB per tint index, as an item model's `tints`: a quad with a tint index past them, or
-    /// none, draws white.
+    /// none, draws white. Not used for a [`SpecialPartContent::Stack`] part (the inner item uses
+    /// its own tints).
     pub tints: Vec<u32>,
     /// Optional per-layer item display transform; when `None`, inherits the special model's
     /// `base` display transform for the active display context.
     pub item_transform: Option<ItemModelTransform>,
+    /// Geometry the renderer made itself, drawn instead of `content`: for an item whose shape or
+    /// textures come from its stack ([`Self::from_quads`]).
+    #[wire(since = 7, absent = None)]
+    pub quads: Option<Vec<SpecialModelQuad>>,
 }
 
 impl SpecialModelPart {
@@ -84,10 +143,31 @@ impl SpecialModelPart {
     /// `model` where the special model is, untinted.
     pub fn new(model: impl Into<String>) -> Self {
         Self {
-            model: model.into(),
+            content: SpecialPartContent::Model(model.into()),
             transform: Self::IDENTITY,
             tints: Vec::new(),
             item_transform: None,
+            quads: None,
+        }
+    }
+
+    /// A nested item `stack` resolved under `display` at draw time, centred at the special
+    /// model's origin until posed by [`Self::with_transform`] or [`Self::translated`].
+    pub fn stack(stack: ItemStack, display: ItemDisplayContext) -> Self {
+        Self {
+            content: SpecialPartContent::Stack { stack, display },
+            transform: Self::IDENTITY,
+            tints: Vec::new(),
+            item_transform: None,
+            quads: None,
+        }
+    }
+
+    /// The renderer's own `quads` where the special model is. `content` names no model.
+    pub fn from_quads(quads: Vec<SpecialModelQuad>) -> Self {
+        Self {
+            quads: Some(quads),
+            ..Self::new("")
         }
     }
 
@@ -171,10 +251,16 @@ impl ItemModelLayer {
     }
 }
 
+/// Model-only conversion. A nested stack or quads cannot be represented by an item model layer and
+/// become an empty model name; inspect `content` first to preserve nested items.
 impl From<SpecialModelPart> for ItemModelLayer {
     fn from(part: SpecialModelPart) -> Self {
+        let model = match part.content {
+            SpecialPartContent::Model(model) => model,
+            SpecialPartContent::Stack { .. } => String::new(),
+        };
         Self {
-            model: part.model,
+            model,
             transform: part.transform,
             tints: part.tints,
             item_transform: part.item_transform,
@@ -184,6 +270,14 @@ impl From<SpecialModelPart> for ItemModelLayer {
 
 /// The most parts one answer of a special model renderer may have: more refuse it.
 pub const MAX_SPECIAL_MODEL_PARTS: usize = 256;
+
+/// The most quads the [`SpecialModelPart::quads`] of one answer may have together, and those of
+/// all the answers in one top-level item draw (nested stacks): more refuse the answer whole.
+pub const MAX_SPECIAL_MODEL_QUADS: usize = 16_384;
+
+/// The most nested item stack parts expanded across one top-level item draw: more refuse the
+/// answer whole.
+pub const MAX_NESTED_STACK_PARTS: usize = 64;
 
 /// A mod's special model renderer: vanilla's `SpecialModelRenderer`, held by the game for every
 /// special model of the type it is registered for. Models of a type share one renderer, so what
@@ -197,13 +291,17 @@ pub trait SpecialModelRenderer: Send + Sync + 'static {
     /// many frames draw it. Every display context (a hand, a screen, the ground, a frame, a head)
     /// draws the same answer, under the `base` model's display transforms. Diverges: vanilla's
     /// renderer submits geometry; Horizon's answers resource models, so geometry stays in the
-    /// packs.
+    /// packs, or quads where no model file can hold it.
     ///
     /// An `Err`, a panic, a wasm call that is refused or traps, more than
-    /// [`MAX_SPECIAL_MODEL_PARTS`] parts, and a transform that isn't finite all refuse the answer
+    /// [`MAX_SPECIAL_MODEL_PARTS`] parts or [`MAX_SPECIAL_MODEL_QUADS`] quads, and a transform or
+    /// quad that isn't finite all refuse the answer
     /// whole: the special model draws the missing model, the error is logged once with the type,
     /// and the renderer is asked no more until resources reload. A part naming a model no pack
-    /// has refuses the answer too, logged once for the model.
+    /// has refuses the answer too, logged once for the model. A nested stack part that cycles back
+    /// to an ancestor stack in the same display context, exceeds [`MAX_NESTED_STACK_PARTS`]
+    /// expansions in one draw, brings the draw past [`MAX_SPECIAL_MODEL_QUADS`] quads, or carries
+    /// an unreadable stack refuses the answer whole, logged once for the item.
     fn extract(
         &self,
         host: &dyn ClientHost,
@@ -412,5 +510,23 @@ mod tests {
         let (renderers, _) = registry.into_renderers_with_context();
         assert_eq!(renderers["a:static"].0, SpecialModelContext::STACK);
         assert_eq!(renderers["a:animated"].0, SpecialModelContext::FRAME);
+    }
+
+    #[test]
+    fn stack_part_carries_item_stack_and_display_context() {
+        let stack = ItemStack::new(crate::ItemKey(0), 3).unwrap();
+        let part = SpecialModelPart::stack(stack.clone(), ItemDisplayContext::Fixed)
+            .translated([0.5, 0.25, 0.5]);
+        assert_eq!(
+            part.content,
+            SpecialPartContent::Stack {
+                stack,
+                display: ItemDisplayContext::Fixed,
+            }
+        );
+        assert_eq!(part.transform[3], 0.5);
+        assert_eq!(part.transform[7], 0.25);
+        assert_eq!(part.transform[11], 0.5);
+        assert!(part.tints.is_empty());
     }
 }

@@ -2,10 +2,12 @@
 //! dialog that makes one (empty, or a copy of the selected one) or changes its name, group and
 //! icon.
 use super::*;
+use crate::a11y::A11yName;
 use gpui::RenderImage;
 use horizon_launcher::instances::{self, Icon, Instance, Kind as InstanceKind};
 use servers_page::Field;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 /// Textures offered as icons, when the player's prepared files hold them: block faces and items
@@ -37,7 +39,7 @@ pub(super) const TEXTURES: [&str; 24] = [
     "book",
 ];
 
-/// Colours offered as icons: Horizon's accent and a few that sit beside it in both themes.
+/// Colours offered as icons: KNG Client's accent and a few that sit beside it in both themes.
 const COLOURS: [&str; 8] = [
     "#5b3fd6", "#3f7fd6", "#2f9e8f", "#4f9e2f", "#c9a227", "#d9732f", "#c4405a", "#7d7591",
 ];
@@ -53,12 +55,10 @@ pub(super) struct InstanceDialog {
     pub(super) picture: Option<Option<instance_icons::Chosen>>,
     pub(super) error: Option<String>,
     pub(super) busy: bool,
-    /// Horizon, or the Java game it plays.
+    /// KNG Client, or the Java game it plays.
     pub(super) java: new_instance::JavaChoice,
-    /// The Horizon version it keeps (`Instance::version`); None follows the launcher's.
+    /// The KNG Client version it keeps (`Instance::version`); None follows the launcher's.
     pub(super) pin: Option<String>,
-    /// The builds "latest" follows (`Instance::channel`); a new instance starts on Stable.
-    pub(super) channel: instances::Channel,
     /// The loader logo `picture` was made from, when it was one.
     pub(super) logo: Option<&'static str>,
     /// The sheet was closed with edits not saved: asking whether to drop them.
@@ -73,7 +73,13 @@ pub(super) struct InstanceDialog {
 #[derive(Default)]
 pub(super) struct Instances {
     pub(super) list: Vec<Instance>,
+    /// How long they were all played together, with the removed ones.
+    pub(super) total_played: std::time::Duration,
+    /// The default instance's name while it is removed: the new-instance dialog offers it back.
+    pub(super) removed: Option<String>,
     pub(super) dialog: Option<InstanceDialog>,
+    /// A new-instance dialog just closed, drawn on while it eases out ([`Instances::close_dialog`]).
+    pub(super) leaving: Option<InstanceDialog>,
     /// The instance whose Delete is waiting for its confirmation, and why the last one failed.
     confirm_delete: Option<String>,
     delete_error: Option<String>,
@@ -84,14 +90,37 @@ pub(super) struct Instances {
 }
 
 impl Instances {
+    /// Closes the dialog. A new instance's dialog is kept a moment, to ease out as it came in;
+    /// the instance sheet (editing) closes at once.
+    pub(super) fn close_dialog(&mut self) {
+        if let Some(d) = self.dialog.take() {
+            if d.editing.is_none() {
+                self.leaving = Some(d);
+            }
+        }
+    }
+
     pub(super) fn location_busy(&self) -> bool {
         self.dialog.as_ref().is_some_and(|d| d.busy)
     }
 }
 
+/// A registry pack can open on Home only if its exact folder has a unique instance ID.
+/// The Modpacks page can still launch copies by folder when their saved IDs are shared.
+pub(super) fn registry_pack_on_home<'a>(list: &'a [Instance], work: &Path) -> Option<&'a Instance> {
+    let instance = list
+        .iter()
+        .find(|i| i.kind == InstanceKind::Pack && i.work == work && i.matches_home_id(&i.id))?;
+    (list.iter().filter(|i| i.id == instance.id).count() == 1).then_some(instance)
+}
+
 impl Launcher {
     pub(super) fn reload_instances(&mut self) {
-        self.instances.list = instances::list();
+        (
+            self.instances.list,
+            self.instances.total_played,
+            self.instances.removed,
+        ) = instances::listing();
         // A picture may have come or gone with the change.
         self.instances
             .icons
@@ -106,7 +135,10 @@ impl Launcher {
             .as_deref()
             .unwrap_or(instances::DEFAULT);
         let list = &self.instances.list;
-        list.iter().find(|i| i.id == id).or(list.first())
+        list.iter().find(|i| i.matches_home_id(id)).or_else(|| {
+            // A missing selection must not make a renamed pack copy the Home fallback.
+            list.iter().find(|i| i.matches_home_id(&i.id))
+        })
     }
 
     /// The installed build this instance plays.
@@ -117,17 +149,44 @@ impl Launcher {
 
     /// Use an installed build for the instance Play starts and refresh its displayed pin.
     pub(super) fn use_version_for(&mut self, id: &str, tag: &str) -> Result<(), String> {
+        // The newest build, for an instance held back from it: its question, not a silent move.
+        let to = self
+            .instances
+            .list
+            .iter()
+            .find(|i| i.id == id)
+            .and_then(|i| i.held_back(&self.installed, self.settings.selected.as_deref()))
+            .map(|(_, to)| to);
+        if to.as_deref() == Some(tag) {
+            if self.held_waits_for_game(id) {
+                return Err(tr("A game is running or starting. Update once it is closed.").into());
+            }
+            self.ask_held(id.to_owned());
+            return Ok(());
+        }
         instances::use_version_for(id, tag)?;
         self.reload_instances();
         Ok(())
     }
 
     pub(super) fn select_instance(&mut self, instance: &Instance) {
+        self.picker.open = false;
+        self.picker.builds.select(&instance.id);
         // A native build's warning names the mods of the instance it was opened for.
         self.pending_consent = None;
         self.settings.instance =
             (instance.kind != InstanceKind::Default).then(|| instance.id.clone());
         self.save_settings();
+    }
+
+    pub(super) fn open_registry_pack_home(&mut self, work: &Path) {
+        if let Some(instance) = registry_pack_on_home(&self.instances.list, work).cloned() {
+            self.select_instance(&instance);
+            self.go(Page::Play);
+            self.mods_load();
+        } else {
+            self.show_modpack(None);
+        }
     }
 
     /// A texture from the selected version's prepared files, its first frame, drawn as pixels.
@@ -160,8 +219,6 @@ impl Launcher {
                 .items_center()
                 .justify_center()
                 .size(px(size))
-                .border_2()
-                .border_color(t.outline)
         };
         match &instance.icon {
             Some(Icon::Colour(hex)) => {
@@ -187,7 +244,7 @@ impl Launcher {
                 }
             }
         }
-        blocks::slot(None, &instance.name, size, &t).into_any_element()
+        blocks::slot(None, &instance.name, size, 0., &t).into_any_element()
     }
 
     /// The sidebar's instances: those without a group, then each group under its name.
@@ -246,9 +303,9 @@ impl Launcher {
                         summary.map_or_else(|| tr("Modpack").into(), |p| p.summary()),
                     )
                 }
-                InstanceKind::Pack => (false, tr("From Horizon's registry").into()),
+                InstanceKind::Pack => (false, tr("From KNG Client's registry").into()),
             };
-            // Java instances have nothing of Horizon's to prepare: no state square.
+            // Java instances have nothing of KNG Client's to prepare: no state square.
             let state = (matches!(i.kind, InstanceKind::Default | InstanceKind::Own)
                 && i.java.is_none())
             .then_some(if prepared { t.success } else { t.warn });
@@ -267,7 +324,7 @@ impl Launcher {
                             InstanceKind::Port => {
                                 this.show_modpack(Some(clicked.id["port:".len()..].into()))
                             }
-                            InstanceKind::Pack => this.show_modpack(None),
+                            InstanceKind::Pack => this.open_registry_pack_home(&clicked.work),
                         }
                         cx.notify();
                     }))
@@ -290,6 +347,9 @@ impl Launcher {
 
     pub(super) fn open_instance_dialog(&mut self, editing: Option<Instance>) {
         self.version_menu = false;
+        self.minecraft_menu = false;
+        // Each instance's sheet opens at its top.
+        self.sheet_scroll = Scrollbar::default();
         // The hook fields start again from the saved instance, not from what was left typed, and
         // so does the memory box.
         self.launch = None;
@@ -332,9 +392,6 @@ impl Launcher {
         self.instances.dialog = Some(InstanceDialog {
             icon: editing.as_ref().and_then(|i| i.icon.clone()),
             pin: editing.as_ref().and_then(|i| i.version.clone()),
-            channel: editing
-                .as_ref()
-                .map_or(instances::Channel::Stable, |i| i.channel),
             logo: None,
             discarding: false,
             copying: false,
@@ -347,23 +404,25 @@ impl Launcher {
             java,
         });
         self.servers.text(Field::InstanceVersion).set(String::new());
-        // A new one starts with the name it would get ("My Horizon"), until the player types one.
+        // A new one starts with the name it would get ("My KNG Client"), until the player types one.
         if !editing_one {
             self.change(|_| {});
         }
     }
 
-    /// Opens the dialog for a copy of the selected instance, named after it.
+    /// Start a copy on its source's pin so saving the dialog cannot silently change
+    /// the build that opens the copied worlds.
     pub(super) fn start_copy(&mut self) {
-        let Some(name) = self.selected_instance().map(|i| i.name.clone()) else {
+        let Some(source) = self.selected_instance().cloned() else {
             return;
         };
         self.open_instance_dialog(None);
         self.servers
             .text(Field::InstanceName)
-            .set(format!("{name} copy"));
+            .set(format!("{} copy", source.name));
         if let Some(d) = &mut self.instances.dialog {
             d.copy = true;
+            d.pin = source.version.clone();
         }
     }
 
@@ -375,7 +434,7 @@ impl Launcher {
             if changed {
                 d.discarding = true;
             } else {
-                self.instances.dialog = None;
+                self.instances.close_dialog();
             }
         }
     }
@@ -469,7 +528,7 @@ impl Launcher {
             return;
         };
         let icon = d.icon.clone();
-        let (pin, channel) = (d.pin.clone(), d.channel);
+        let pin = d.pin.clone();
         let picture = d
             .picture
             .as_ref()
@@ -479,7 +538,7 @@ impl Launcher {
         let copy = selected.filter(|_| d.copy);
         // The picture choice this save keeps: once kept, it is no longer an unsaved edit.
         let sent_picture = picture.clone();
-        // The Horizon version is Horizon's instances' alone: a Java one plays its own game.
+        // The KNG Client version is KNG Client's instances' alone: a Java one plays its own game.
         let plays_horizon = d.java.kind == new_instance::NewKind::Horizon;
         // A new Java instance: what it plays, and its name when none is typed.
         let java = (editing.is_none() && d.java.kind != new_instance::NewKind::Horizon)
@@ -523,7 +582,6 @@ impl Launcher {
                         &name,
                         copy.as_deref(),
                         pin.clone(),
-                        channel,
                         downloading.as_deref(),
                     )?
                     .id
@@ -531,7 +589,7 @@ impl Launcher {
             };
             // Finish fallible picture work before committing the edited metadata and commands.
             if let Some(png) = picture {
-                let instance = instances::find(&id)?;
+                let instance = instances::find_id(&id)?;
                 instances::set_picture(
                     &instance.home,
                     png.as_deref(),
@@ -557,7 +615,6 @@ impl Launcher {
                 }
                 if plays_horizon {
                     m.version = pin;
-                    m.channel = Some(channel);
                 }
             })
         });
@@ -584,7 +641,7 @@ impl Launcher {
                         let typed_meanwhile = edited && this.sheet_changed();
                         match (typed_meanwhile, &mut this.instances.dialog) {
                             (true, Some(d)) => d.busy = false,
-                            _ => this.instances.dialog = None,
+                            _ => this.instances.close_dialog(),
                         }
                         // Play shows the download's progress; Versions shows it too.
                         if let Some(release) = download {
@@ -595,7 +652,7 @@ impl Launcher {
                         }
                     }
                     Err(e) => {
-                        this.installed = backend::installed();
+                        this.refresh_installed();
                         if let Some(d) = &mut this.instances.dialog {
                             d.busy = false;
                             d.error = Some(e);
@@ -608,11 +665,18 @@ impl Launcher {
         .detach();
     }
 
-    pub(super) fn instance_dialog(&mut self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    pub(super) fn instance_dialog(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<crate::pad_nav::ViewportScope> {
         let t = self.theme;
         if t.glass {
-            return self.glass_instance_dialog(cx);
+            return self
+                .glass_instance_dialog(cx)
+                .map(crate::pad_nav::viewport_scope);
         }
+        // The blocky look's dialog closes at once.
+        self.instances.leaving = None;
         let d = self.instances.dialog.as_ref()?;
         let editing_id = d.editing.clone();
         let chosen = d
@@ -631,7 +695,7 @@ impl Launcher {
         let n = t.night;
         let from = self
             .selected_instance()
-            .map_or_else(|| "Horizon".into(), |i| i.name.clone());
+            .map_or_else(|| "KNG Client".into(), |i| i.name.clone());
         let row = |label: &'static str, control: AnyElement| {
             div()
                 .flex()
@@ -713,10 +777,9 @@ impl Launcher {
                 .items_center()
                 .justify_center()
                 .size(px(40.))
-                .border_2()
-                .border_color(if chosen { t.accent } else { t.rule })
+                .rounded(px(theme::RADIUS))
+                .when(chosen, |d| d.bg(t.accent.opacity(0.18)))
                 .cursor_pointer()
-                .hover(move |s| s.border_color(t.outline))
         };
         let instance =
             editing_id.and_then(|id| self.instances.list.iter().find(|i| i.id == id).cloned());
@@ -735,7 +798,7 @@ impl Launcher {
                     .into_any_element(),
             );
         }
-        // Nothing chosen: the instance's mark (its loader's, Horizon's), when it has one.
+        // Nothing chosen: the instance's mark (its loader's, KNG Client's), when it has one.
         let mark = instance.as_ref().and_then(|i| self.instance_mark(i, 28.));
         tiles.push(
             tile("instance-icon-none".into(), icon.is_none() && !pictured)
@@ -764,7 +827,9 @@ impl Launcher {
             let chosen = !pictured && icon == Some(Icon::Texture(name.into()));
             tiles.push(
                 tile(format!("instance-icon-{name}"), chosen)
-                    .bg(t.well)
+                    // The well under the picture, unless it is the chosen one: the tile's tint
+                    // marks it.
+                    .when(!chosen, |d| d.bg(t.well))
                     .child(gpui::img(image).size(px(28.)))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if let Some(d) = &mut this.instances.dialog {
@@ -793,6 +858,7 @@ impl Launcher {
             );
         }
         let choose = shell::action("instance-picture", shell::Action::Quiet, &t)
+            .a11y_name(tr("Choose image…"))
             .child(shell::label(tr("Choose image…").to_string()))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.choose_instance_picture(cx);
@@ -824,6 +890,7 @@ impl Launcher {
             body = body.child(text(theme::CAPTION).text_color(t.danger).child(e));
         }
         let cancel = shell::action("instance-cancel", shell::Action::Quiet, &t)
+            .a11y_name(tr("Cancel"))
             .child(shell::label(tr("Cancel").to_string()));
         let label = match (editing, busy, copy) {
             (_, true, true) if !java => "Copying…",
@@ -833,14 +900,16 @@ impl Launcher {
         let save = shell::action("instance-save", shell::Action::Main, &t)
             .h(px(theme::CONTROL + 6.))
             .text_size(px(theme::night::UI.px))
+            .a11y_name(tr(label))
             .child(shell::label(tr(label).to_string()));
         // A modpack becomes an instance by being imported, on the Mods page.
         let import = (!editing && !busy).then(|| {
             shell::action("instance-import", shell::Action::Quiet, &t)
+                .a11y_name(tr("Import a modpack…"))
                 .child(shell::label(tr("Import a modpack…").to_string()))
                 .mr_auto()
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.instances.dialog = None;
+                    this.instances.close_dialog();
                     this.show_modpack(None);
                     cx.notify();
                 }))
@@ -852,15 +921,13 @@ impl Launcher {
             .gap(px(8.))
             .px(px(28.))
             .py(px(16.))
-            .border_t_1()
-            .border_color(plate::alpha(n.stroke, n.rule_alpha))
             .items_center()
             .children(import);
         let foot = if busy {
             foot.child(disabled(cancel)).child(disabled(save))
         } else {
             foot.child(cancel.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.instances.dialog = None;
+                this.instances.close_dialog();
                 cx.notify();
             })))
             .child(save.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -873,7 +940,6 @@ impl Launcher {
             theme::night::PIXEL_CORNER,
             2,
             Some(plate::alpha(n.card, 0.98)),
-            Some((plate::alpha(n.stroke, 2. * n.stroke_alpha), 1.)),
         )
         .flex()
         .flex_col()
@@ -882,7 +948,8 @@ impl Launcher {
         .max_w(px(600.))
         .child(body)
         .child(foot);
-        Some(
+        Some(crate::pad_nav::viewport_scope(crate::a11y::dialog(
+            "instance-dialog",
             div()
                 .id("instance-dialog")
                 .absolute()
@@ -900,7 +967,12 @@ impl Launcher {
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .occlude()
                 .child(card),
-        )
+            if editing {
+                tr("Edit instance")
+            } else {
+                tr("New instance")
+            },
+        )))
     }
 
     /// The Play page's row for the selected instance: its folder, and changing, copying or
@@ -1005,18 +1077,23 @@ impl Launcher {
 }
 
 impl Launcher {
-    /// Delete…, for every instance but Horizon's own (the game's home); not while a game runs.
+    /// Delete…, for every instance but KNG Client's own (the game's home); not while a game runs.
     pub(super) fn delete_button(
         &self,
         instance: &Instance,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
-        if instance.kind == InstanceKind::Default {
+        if instance.kind == InstanceKind::Default && self.instances.list.len() <= 1 {
             return None;
         }
         let t = self.theme;
-        let delete = button("instance-delete", "Delete…", Kind::Ghost, &t);
-        if self.client.is_some() || self.starting_client.is_some() {
+        let label = if instance.kind == InstanceKind::Default {
+            "Remove…"
+        } else {
+            "Delete…"
+        };
+        let delete = button("instance-delete", label, Kind::Ghost, &t);
+        if self.game_running() || self.starting_client.is_some() {
             return Some(disabled(delete));
         }
         let id = instance.id.clone();
@@ -1040,12 +1117,19 @@ impl Launcher {
         }
         let t = self.theme;
         let id = instance.id.clone();
+        let is_default = instance.kind == InstanceKind::Default;
         let line = match &self.instances.delete_error {
             Some(e) => e.clone(),
+            None if is_default => removal_note(&instance.name),
             None => trf(
                 "Move {name} to the Trash, with its worlds and settings? You can get it back from there.",
                 &[("name", &instance.name)],
             ),
+        };
+        let confirm_label = if is_default {
+            "Remove"
+        } else {
+            "Move to Trash"
         };
         Some(
             div()
@@ -1065,7 +1149,7 @@ impl Launcher {
                     )),
                 )
                 .child(
-                    button("instance-trash", "Move to Trash", Kind::Secondary, &t).on_click(
+                    button("instance-trash", confirm_label, Kind::Secondary, &t).on_click(
                         cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.delete_instance(&id);
                             cx.notify();
@@ -1076,7 +1160,7 @@ impl Launcher {
     }
 
     pub(super) fn delete_instance(&mut self, id: &str) {
-        if self.client.is_some() || self.starting_client.is_some() {
+        if self.game_running() || self.starting_client.is_some() {
             return;
         }
         let name = self
@@ -1085,25 +1169,64 @@ impl Launcher {
             .iter()
             .find(|i| i.id == id)
             .map(|i| i.name.clone());
-        match instances::delete_with_selection(id) {
-            Ok((_, saved)) => {
+        match instances::delete_id_with_selection(id) {
+            Ok((gone, store_saved, _selection_saved)) => {
                 if let Some(name) = name {
-                    crate::glass_toast::say(trf("Deleted {name}", &[("name", &name)]));
+                    let message = if gone.kind == InstanceKind::Default {
+                        trf("Removed {name}", &[("name", &name)])
+                    } else {
+                        trf("Deleted {name}", &[("name", &name)])
+                    };
+                    crate::glass_toast::say(message);
                 }
                 self.instances.confirm_delete = None;
                 self.instances.delete_error = None;
-                // Play starts Horizon again; the window's copy of the settings says so too.
+                // Play starts KNG Client again; the window's copy of the settings says so too.
                 if self.settings.instance.as_deref() == Some(id) {
                     self.settings.instance = None;
                     self.save_settings();
-                } else if let Err(error) = saved {
+                    // save_settings just reported its own outcome; a failed
+                    // store save is separate news (the selection save's
+                    // outcome is covered by that save).
+                    if let Err(error) = store_saved {
+                        self.settings_save_error = Some(error);
+                    }
+                } else if let Err(error) = store_saved {
                     self.settings_save_error = Some(error);
                 }
-                self.reload_instances();
             }
             Err(e) => self.instances.delete_error = Some(e),
         }
     }
+}
+
+impl Launcher {
+    /// Puts the removed default instance back and selects it, so its worlds show at once.
+    pub(super) fn restore_default(&mut self) {
+        match instances::restore_default() {
+            Ok(back) => {
+                self.instances.close_dialog();
+                self.reload_instances();
+                self.select_instance(&back);
+                self.go(Page::Play);
+                self.check_held();
+                crate::glass_toast::say(trf("{name} is back", &[("name", &back.name)]));
+            }
+            Err(e) => {
+                if let Some(d) = &mut self.instances.dialog {
+                    d.error = Some(e);
+                }
+            }
+        }
+    }
+}
+
+/// What removing the default instance keeps, and how it comes back.
+pub(super) fn removal_note(name: &str) -> String {
+    trf(
+        "Its worlds stay on disk. To bring it back: Add instance, then Restore {name}.",
+        &[("name", name)],
+    )
 }
 
 /// "3 h 05 min in total · last played today", or "Not played yet".

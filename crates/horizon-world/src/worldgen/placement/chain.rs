@@ -10,6 +10,9 @@ struct Queries<'a, C> {
     top: Option<FeatureIdentity>,
 }
 impl<C: PlacementContext> PlacementContext for Queries<'_, C> {
+    fn block_registry(&self) -> Option<&crate::registry::BlockRegistry> {
+        self.world.block_registry()
+    }
     fn block_survives(
         &mut self,
         state: crate::registry::BlockStateId,
@@ -32,6 +35,9 @@ impl<C: PlacementContext> PlacementContext for Queries<'_, C> {
         position: [i32; 3],
     ) -> Result<crate::worldgen::biome::BiomeId, PlacementQueryError> {
         self.world.biome_identity(position)
+    }
+    fn biome_name(&self, biome: crate::worldgen::biome::BiomeId) -> Option<&str> {
+        self.world.biome_name(biome)
     }
     fn top_feature(&self) -> Option<FeatureIdentity> {
         self.top
@@ -79,6 +85,12 @@ impl<C: PlacementContext> PlacementContext for Queries<'_, C> {
     }
     fn outside_build_height(&mut self, y: i32) -> Result<bool, PlacementQueryError> {
         self.world.outside_build_height(y)
+    }
+    fn world_seed(&mut self) -> Result<i64, PlacementQueryError> {
+        self.world.world_seed()
+    }
+    fn dimension(&mut self) -> Result<&str, PlacementQueryError> {
+        self.world.dimension()
     }
 }
 
@@ -288,7 +300,8 @@ impl FeaturePlacer {
         }
         self.pending.push((origin, 0));
         let mut any = false;
-        while let Some((position, index)) = self.pending.pop() {
+        let mut only = None;
+        while let Some((position, index)) = only.take().or_else(|| self.pending.pop()) {
             if remaining.get() == 0 {
                 return Err(FeaturePlacementError::WorkLimit);
             }
@@ -324,8 +337,13 @@ impl FeaturePlacer {
                 if self.pending.len() + self.modified.len() > LIMIT {
                     return Err(FeaturePlacementError::WorkLimit);
                 }
-                self.pending
-                    .extend(self.modified.iter().rev().map(|p| (*p, next)));
+                // One position is next anyway, and most modifiers answer one or none.
+                if let [position] = self.modified[..] {
+                    only = Some((position, next));
+                } else {
+                    self.pending
+                        .extend(self.modified.iter().rev().map(|p| (*p, next)));
+                }
             } else {
                 for p in &self.modified {
                     if remaining.get() == 0 {

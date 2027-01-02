@@ -1,9 +1,14 @@
 # Horizon extras
 
 Optional conveniences built into the client: fullbright, dynamic lights, your own name tag, hiding block-break particles, auto-reconnect,
-Mouse Tweaks-style inventory controls, inventory sorting, a smooth chat and a music page. **Every one is off by default**: a fresh
-install looks and behaves exactly like vanilla 26.3, and turning an extra off
-again restores vanilla's behaviour completely.
+Mouse Tweaks-style inventory controls, inventory sorting, a smooth chat and a music page.
+
+Most extras start off. Chat message indicators are on, and a resource pack that replaces the vanilla
+splashes also replaces modded splashes. Better Grass follows the resource pack by default.
+
+Some options start on but only apply when you use their feature. These include smooth zoom,
+zoom sensitivity adjustment, LOD zoom detail, clicks per second under keystrokes, splitscreen
+player names, Mouse Tweaks wheel controls, hitbox eye and view lines, and HUD backgrounds and text shadows.
 
 ## Where they live
 
@@ -14,10 +19,10 @@ again restores vanilla's behaviour completely.
 | Dynamic lights: item glow, nearest sources | `crates/horizon-client-render/src/dynamic_light.rs` (unit tested), `game/interface/dynamic_lights.rs`, `terrain.wgsl` and `entity.wgsl` (`dynamic_block_light`) |
 | HUD drawing (a native mod's minimap, corner stacking) | `crates/horizon-client/src/extras_hud.rs` |
 | Minimap colours, tiles and image (for the Minimap native mod) | `crates/horizon-client-render/src/minimap.rs` |
-| Reconnect policy and backoff | `crates/horizon-client/src/reconnect.rs`; its game glue (connect, join, leave, the countdown) in `game/interface/extras/reconnect.rs` |
+| Reconnect policy and backoff | `crates/horizon-client/src/reconnect.rs`, a hook on the engine's connection lifecycle (`horizon_hooks`: `connecting`, `joined`, `left`, `ended`), registered in `game/interface/player_hooks.rs`; the engine shows and runs the attempt it plans (`last_server.rs`, `game/world/world_session.rs`); `game/interface/extras/reconnect.rs` hands it the setting |
 | Game glue (input hooks, per-frame update) | `crates/horizon-client/src/game/interface/extras.rs`; each extra's own glue in a child module, `game/interface/extras/` |
-| Mouse Tweaks-style controls, sort buttons | `crates/horizon-client/src/game/interface/extras/mouse_tweaks.rs`, `game/interface/extras/sorting.rs` |
-| Sort order and its clicks | `crates/horizon-client/src/inv_sort.rs` (pure, unit tested) |
+| Mouse Tweaks-style controls, sort buttons | `extras/mods/inventory/src/tweaks.rs`, `extras/mods/inventory/src/sorting.rs` (the built-in `horizon_inventory` mod) |
+| Sort order and its clicks | `extras/mods/inventory/src/plan.rs` (pure, unit tested) |
 | The music page's rows, and the pools it filters | `options_ui.rs` (`Page::Music`), `crates/horizon-client/src/music.rs` (`track_groups`, `MusicManager::set_off`), `sound_events.rs` (`sound_except`) |
 | The settings page | `options_ui.rs` (`Page::Extras`): **Options → Horizon Settings... → Extras...**; fullbright, dynamic lights and hiding block-break particles are on the graphics screen's Quality page instead (`graphics_ui.rs`, **Options → Video Settings...**) |
 
@@ -66,6 +71,10 @@ in Controls, and adding one would put a non-vanilla mapping into `options.txt`.
   needed. `--pregen` still enables it for the whole run. Dedicated servers use their own property.
 - Turning it off hides the command without cancelling an existing task; turn it on again to manage
   that task, or cancel it first. See [pregeneration](pregeneration.md).
+- A Horizon crate, `horizon-pregen`, registered by `horizon-official`: its switch per splitscreen
+  player, its line in `horizon-extras.txt` (same key) and its row in the Extras page's World group.
+  The engine keeps the command and asks `horizon_hooks::Hooks::pregen_command` when a world opens
+  and after a setting changes; the plain executable offers `/pregen` only with `--pregen`.
 
 ### Fullbright (`fullbright`, default off)
 - Displays blocks and entities with a fully bright lightmap, including in dark caves.
@@ -73,8 +82,8 @@ in Controls, and adding one would put a non-vanilla mapping into `options.txt`.
   time of day and effects. The brightness slider keeps its normal range.
 - Held off on another's server (#3823): a multiplayer server or another player's LAN world draws the normal
   lightmap and the graphics screen hides the row, while the saved choice stays for the next world. Single
-  player, a LAN host, a splitscreen seat in P1's world and Replay Studio keep it (`fullbright_held`,
-  `game/options.rs`).
+  player, a LAN host, a splitscreen seat in P1's world and a replay keep it (`fullbright_held`,
+  `game/interface/options.rs`).
 - Its own key, `key.fullbright` (Controls, unbound by default, saved in `horizon-extras.txt` as
   `fullbrightKey`), toggles it in play; client mods read and set it through the host's `fullbright` and
   `set_fullbright` (area `client_options`). Both change nothing while it is held off.
@@ -94,20 +103,31 @@ in Controls, and adding one would put a non-vanilla mapping into `options.txt`.
 - Off: nothing is gathered and the shaders' loop runs zero times (the count is 0), so it costs
   nothing measurable (numbers in the pull request, #814).
 
-### Moved to native mods
+<a id="moved-to-native-mods"></a>
 
-The **FPS counter**, **Keystrokes**, **Zoom** and the **Minimap** are official native mods now (in
-horizon-rust/horizon-mods under `native/<name>/`, [installing.md](modding/src/start/installing.md#horizons-own-mods)), with the same look and
-options. Players install them from the launcher's Mods page, and the launcher builds them into the game
-([modding/src/how-to/native-mods.md](modding/src/how-to/native-mods.md)). The game keeps
+### Moved to mods
+
+**FPS Counter**, **Keystrokes** and **Zoom** are official WebAssembly mods in
+horizon-rust/horizon-mods, alongside Coordinates HUD. Players install their current packages from the launcher's
+Mods page; they do not require a local native build. The original Minimap and Recipes projects are legacy and
+archived, with ports tracked in [horizon-mods#1214](https://github.com/horizon-rust/horizon-mods/issues/1214)
+([official mods](modding/src/start/installing.md#horizons-own-mods)). The game keeps
 the hook points they use (`crates/horizon-client/src/game/native_hooks/`), and `horizon-extras.txt` keeps the old
 keys and `movedToMods`. A port reads its extra's old keys once through the mod API's `official_extra_settings`
 (the keys of each mod id are `MOVED_KEYS` in `crates/horizon-client-render/src/extras.rs`). The Extras page keeps a **Zoom** row: the mod's switch and Settings button when
-it is built in, else a note saying to install it from the Mods page.
+it is available, else a note saying to install it from the Mods page.
 
-The game still draws the minimap, for the native mod (`native_minimap` in `native_hooks/`, [mods.md](modding/src/how-to/content-mods.md)):
+**Replay Studio**, the replay editor (the recordings browser, timeline, free camera and camera paths), is the
+official Replay Studio mod (horizon-rust/horizon-mods#3482). The game keeps what it builds on: recording, `.mcpr`
+playback, `/studio record|replay`, and the mod API for both ([recording](modding/src/how-to/client/recording.md),
+[replay playback](modding/src/how-to/client/replay-playback.md)). A camera path the built-in editor saved stays in
+its recording and opens in the mod.
+
+The game retains minimap drawing hooks (`native_minimap` in `native_hooks/`, [Minimap support](modding/src/start/installing.md#horizons-own-mods)):
 - a corner map (top right by default), square or round, small/medium/large, zoom 0.5 to 4 blocks per pixel, rotating
   with the player or north up, with the player arrow (vanilla's map decoration sprite);
+- markers from `minimap_markers`: any listening mod pushes world positions, and the engine projects, clips, clamps
+  and draws them over the image and under the arrow and the north letter;
 - vanilla's `MapColor` per block, as map items use, with the map item's height shading and water-depth dithering;
 - underground, in the Nether and under any roof, the floor around the player's height instead of the top block;
 - one cached 16x16 tile per loaded chunk (packed map colour and height), filled nearest first and refreshed when
@@ -157,11 +177,22 @@ The game still draws the minimap, for the native mod (`native_minimap` in `nativ
   listener (`relative`, or no attenuation: UI clicks, toasts) may take those 16.
   A flood of world sounds (a big explosion, `/fill … destroy`, a mod breaking
   hundreds of blocks at once) then can't stop the pause menu's clicks.
-- Vanilla 26.3 gives all 247 to whatever starts first
+- Vanilla 26.4.1 gives all 247 to whatever starts first
   (`Library.acquireChannel` returns null once the pool is full); with the
   extra off Horizon does exactly that. Below 231 sounds at once nothing
   changes either way. Streaming sounds (music, records) are untouched
   (`sound_engine.rs`, `listener_reserve`). Client-only.
+
+### macOS Shift hotbar scroll fix (`macosShiftHotbarScrollFix`, default off, macOS only)
+- On macOS, holding Shift turns a vertical wheel scroll into a horizontal one
+  with the same sign, and vanilla negates a horizontal-only scroll for the
+  hotbar, so Shift plus the wheel runs backwards (MC-266429).
+- On, while Shift is held on macOS, a horizontal-only wheel scroll keeps its
+  sign for the hotbar and for the spectator menu, which reads the same wheel
+  value in vanilla, so the slot changes in the direction scrolled.
+- Off, the default, the wheel is vanilla's in every case. The switch is on
+  Options, Controls, below vanilla's rows, and the choice is saved in
+  `horizon-extras.txt`.
 
 ### Mouse Tweaks controls (`mouseTweaks`, default off; `mouseTweaksWheel`, default on)
 In the player inventory, chest-like containers (chests, barrels, ender chests,
@@ -216,8 +247,8 @@ and the container screen tests are unchanged).
   it moves every frame and not 20 times a second.
 - Only the unfocused chat (the HUD's) animates: with the chat screen open the
   history is drawn as vanilla draws it, so clicking a line lands on its text.
-- `chatIndicator` off removes the coloured bar at the left of a line. It hides
-  the bar only, never the message.
+- **Message indicator** (`chatIndicator`) works independently of **Smooth chat**.
+  Turning it off hides the coloured bar at the left of a line and keeps the message visible.
 
 ### Scroll wheel changes settings (`wheelCyclesListSettings`, default off)
 - Off, as in vanilla, the wheel scrolls the list under the cursor, on every settings page, Video's
@@ -232,7 +263,9 @@ and the container screen tests are unchanged).
 
 **Options → Horizon Settings... → Splitscreen...** turns local joining on or off at once.
 In P1's single-player world, a controller P1 isn't using can press a button, then A to join
-(or Y to play as P1, while P1 has no controller). Each
+(or Y to play as P1, while P1 has no controller). The controller P1 plays with as the switch
+changes stays P1's: **Give Up Pad** below hands it to a friend. With P1 on the keyboard and mouse
+(the last press while playing, menus aside), one P1 used before asks to join like any other. Each
 player picks an instance-local profile with its own options and saved progress. LB/RB on
 the profile page move the view between shared positions, a new window or another monitor.
 A joined player's **Splitscreen Settings** in the pause menu switches profiles in place;
@@ -264,9 +297,12 @@ window it is in.
 With a controller, A on a player's tile picks it up: left and right (or LB and RB) cycle where
 it goes, the map showing it there, A drops it, B puts it back. **Give Up Pad** (top, while P1
 has a controller in a world) frees P1's controller and offers it to join, for a friend to
-press A; if nobody joins, the offer runs out, or it's declined, it drives P1 again. A player
-whose controller disconnected shows "(no controller)" on its tile. Other players' pause menus
-say **Leave** for disconnecting. `HORIZON_SPLIT_STATS=1` logs every 5 s where a frame's time
+press A; if nobody joins, the offer runs out, or it's declined, it drives P1 again. Disconnected
+meanwhile, it is offered again if it comes back before the offer runs out, and drives P1 after (where
+its id doesn't say it is that one, its first press does). With
+P1's controllers turned off, a press on P1's own offers it the same way. A player whose controller
+disconnected shows "(no controller)" on its tile; on Linux, when two of one model are away, neither
+is known back by itself: A on one takes the player waiting longest. Other players' pause menus say **Leave** for disconnecting. `HORIZON_SPLIT_STATS=1` logs every 5 s where a frame's time
 goes (each player's turn and render, the presents, the GPU wait) and each player's frame rate.
 On a server P1 joined on this computer or its local network (a dedicated server, another
 computer's LAN world: a loopback, private or link-local address, after the SRV redirect) the
@@ -304,12 +340,31 @@ of P1: the others follow P1's answer.
   `texts/splashes.txt` joins it (`crates/horizon-client/src/splashes.rs`). Read
   on each resource reload.
 
-### Finer far terrain while zoomed (`lodZoomDetail`, default off)
-- No Extras page entry yet: set `lodZoomDetail:true` in `horizon-extras.txt` with
-  the game closed. While a zoom magnifies far terrain (LOD Distance on), its tiles
+### Shader pack key (`shaderPackKey`, default `K`; `lastShaderPack`)
+- Turns the currently picked shader pack off during play, or restores the last non-empty pick when pressed again.
+- Rebound click-then-press on the Extras page (Escape unbinds it), and stored in `horizon-extras.txt` beside `lastShaderPack` so the toggled-off state and remembered pack survive restarting.
+- Shared with the Shader Packs screen via `Settings::set_shader_pick`; `HORIZON_SHADER_PACK` overrides the pick and leaves the key a no-op.
+
+### Finer far terrain while zoomed (`lodZoomDetail`, default on)
+- Exposed as **LOD zoom detail** under **Video → Performance → Distant terrain**
+  (kept with the renderer in `horizon-extras.txt`, not on the Extras page or in
+  the Zoom mod). While a zoom magnifies far terrain (LOD Distance on), its tiles
   are planned finer, at the cost of more tiles while the zoom is held
-  (`lod::ZoomAim`, `fov.rs`). Off until a measurement shows those tiles arrive
-  while the zoom is still held.
+  (`lod::ZoomAim`, `fov.rs`), and released afterward. Set `lodZoomDetail:false`
+  or toggle it off in settings to disable.
+
+### 3D title banner (`titleBannerMode`, default off)
+- `Off` (default) — the title screen's 3D "Rust Edition" banner stays clean
+  carved stone at neutral perspective (matching vanilla's static placement and
+  silhouette).
+- `Tilt` — after a minute idle on the main title screen (`60 s → 240 s`,
+  excluding time spent in sub-screens), the banner smoothly wakes into
+  cursor-following 3D tilt (`±3.2°` yaw, `±2.5°` pitch). Legacy
+  `titleBannerParallax:true` configs map here.
+- `Rust` — after a minute idle on the main title screen (`60 s → 240 s`), the
+  "rust" letters creep with seeded organic rust oxidation while staying level.
+- `Both` — enables idle 3D tilt and rust oxidation together. Custom
+  resource-pack `edition.png` textures remain untouched in all modes.
 
 ## Shared rules
 

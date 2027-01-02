@@ -10,14 +10,16 @@
 //! nothing up by name.
 use super::native_entity_renderers::Resolved;
 use horizon_assets::{
-    item_model::{PreparedParts, SpecialModelSlot, SpecialPart, StackView},
+    item_model::{
+        DisplayContext, PreparedParts, SpecialModelSlot, SpecialPart, SpecialPartKind, StackView,
+    },
     math::Mat4,
 };
 use horizon_client::fast_hash::{FxHashMap, FxHasher};
 use horizon_core::nbt::Tag;
 use mod_api::{
-    ClientHost, ItemModelLayer, MAX_SPECIAL_MODEL_PARTS, SpecialModelContext, SpecialModelPart,
-    SpecialModelRenderer,
+    ClientHost, ItemDisplayContext, MAX_SPECIAL_MODEL_PARTS, SpecialModelContext, SpecialModelPart,
+    SpecialModelRenderer, SpecialPartContent,
 };
 use serde_json::Value;
 use std::{
@@ -102,7 +104,6 @@ pub(in crate::game) fn parts(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn parts_with(
     kind: &str,
     context: SpecialModelContext,
@@ -129,7 +130,7 @@ fn parts_with(
                 .try_into_api()
                 .map_err(|e| warn_unreadable_once(kind, &stack.item, || format!("{e:?}")))
                 .ok()?;
-            let parts = guarded(kind, resolved, || {
+            let parts = guarded(kind, &stack.item, resolved, || {
                 resolved.inner.extract(host, &api_stack, config)
             })?;
             Some(prepare(&parts))
@@ -301,11 +302,16 @@ fn value_hash(value: &Value) -> u64 {
     h.finish()
 }
 
-/// Runs `extract` for the renderer `resolved` of `kind` and checks its answer: `None`, with
-/// `failed` set and logged once, when it returns an `Err`, panics or answers parts the resolver
-/// refuses.
+#[derive(Debug)]
+enum PartError {
+    Renderer(String),
+    Unreadable(String),
+}
+
+/// Refuse unreadable stack data for this item only. Renderer errors last until reload.
 fn guarded(
     kind: &str,
+    item: &str,
     resolved: &Resolved<dyn SpecialModelRenderer>,
     extract: impl FnOnce() -> Result<Vec<SpecialModelPart>, String>,
 ) -> Option<Vec<SpecialPart>> {
@@ -314,10 +320,15 @@ fn guarded(
     }
     let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(extract))
         .unwrap_or_else(|_| Err("it panicked".into()))
+        .map_err(PartError::Renderer)
         .and_then(|parts| checked(&parts));
     match answer {
         Ok(parts) => Some(parts),
-        Err(error) => {
+        Err(PartError::Unreadable(error)) => {
+            warn_unreadable_once(kind, item, || error);
+            None
+        }
+        Err(PartError::Renderer(error)) => {
             if !resolved.failed.swap(true, Ordering::Relaxed) {
                 log::warn!(
                     "Horizon: the special model renderer of {kind} failed ({error}); its models draw the missing model until resources reload"
@@ -329,29 +340,41 @@ fn guarded(
 }
 
 /// `parts` as the resolver takes them, or why they are refused: more than
-/// [`MAX_SPECIAL_MODEL_PARTS`], or a transform that isn't finite. Nothing is kept of a refusal.
-fn checked(parts: &[SpecialModelPart]) -> Result<Vec<SpecialPart>, String> {
-    let layers: Vec<ItemModelLayer> = parts.iter().cloned().map(ItemModelLayer::from).collect();
-    checked_layers(&layers)
-}
-
-/// `layers` as the resolver takes them, or why they are refused: more than
-/// [`MAX_SPECIAL_MODEL_PARTS`], or a transform/item_transform that isn't finite.
-fn checked_layers(layers: &[ItemModelLayer]) -> Result<Vec<SpecialPart>, String> {
-    if layers.len() > MAX_SPECIAL_MODEL_PARTS {
-        return Err(format!(
+/// [`MAX_SPECIAL_MODEL_PARTS`], a transform/item_transform that isn't finite, or a nested stack
+/// that can't be read. Nothing is kept of a refusal.
+fn checked(parts: &[SpecialModelPart]) -> Result<Vec<SpecialPart>, PartError> {
+    if parts.len() > MAX_SPECIAL_MODEL_PARTS {
+        return Err(PartError::Renderer(format!(
             "{} parts, more than {MAX_SPECIAL_MODEL_PARTS}",
-            layers.len()
-        ));
+            parts.len()
+        )));
     }
-    layers
+    let quads: usize = parts
+        .iter()
+        .flat_map(|part| &part.quads)
+        .map(Vec::len)
+        .sum();
+    if quads > mod_api::MAX_SPECIAL_MODEL_QUADS {
+        return Err(PartError::Renderer(format!(
+            "{quads} quads, more than {}",
+            mod_api::MAX_SPECIAL_MODEL_QUADS
+        )));
+    }
+    parts
         .iter()
         .map(|part| {
+            let label = match &part.content {
+                _ if part.quads.is_some() => "quads",
+                SpecialPartContent::Model(model) => model.as_str(),
+                SpecialPartContent::Stack { .. } => "nested stack",
+            };
             let [a, b, c, d, e, f, g, h, i, j, k, l] = part.transform;
             let pose =
                 Mat4::from_row_major([a, b, c, d, e, f, g, h, i, j, k, l, 0.0, 0.0, 0.0, 1.0]);
             if !pose.is_finite() {
-                return Err(format!("{}'s transform isn't finite", part.model));
+                return Err(PartError::Renderer(format!(
+                    "{label}'s transform isn't finite"
+                )));
             }
             let item_transform = match part.item_transform {
                 Some(t) => {
@@ -362,7 +385,9 @@ fn checked_layers(layers: &[ItemModelLayer]) -> Result<Vec<SpecialPart>, String>
                         .chain(t.scale)
                         .all(f32::is_finite);
                     if !all_finite {
-                        return Err(format!("{}'s item transform isn't finite", part.model));
+                        return Err(PartError::Renderer(format!(
+                            "{label}'s item transform isn't finite"
+                        )));
                     }
                     Some(horizon_assets::model::ItemTransform {
                         rotation: t.rotation,
@@ -372,14 +397,119 @@ fn checked_layers(layers: &[ItemModelLayer]) -> Result<Vec<SpecialPart>, String>
                 }
                 None => None,
             };
+            let kind = match (&part.quads, &part.content) {
+                (Some(quads), _) => SpecialPartKind::Quads(
+                    quads
+                        .iter()
+                        .map(model_quad)
+                        .collect::<Result<_, _>>()
+                        .map_err(PartError::Renderer)?,
+                ),
+                (None, SpecialPartContent::Model(model)) => SpecialPartKind::Model(model.clone()),
+                (None, SpecialPartContent::Stack { stack, display }) => {
+                    let display = display_context(*display).map_err(PartError::Renderer)?;
+                    let engine_stack = super::api_values::stack_value(stack)
+                        .map_err(|e| PartError::Unreadable(format!("nested stack: {e:?}")))?;
+                    if i32::try_from(engine_stack.count).is_err() {
+                        return Err(PartError::Unreadable(format!(
+                            "nested stack count {} exceeds i32::MAX",
+                            engine_stack.count
+                        )));
+                    }
+                    SpecialPartKind::Stack {
+                        stack: horizon_client::item_render::stack_view(&engine_stack),
+                        display,
+                    }
+                }
+            };
             Ok(SpecialPart {
-                model: part.model.clone(),
+                kind,
                 pose,
                 tints: part.tints.iter().map(|&argb| argb as i32).collect(),
                 item_transform,
             })
         })
         .collect()
+}
+
+/// A renderer's quad as a baked model's, shaded by the side it faces as an element's face is.
+fn model_quad(quad: &mod_api::SpecialModelQuad) -> Result<horizon_assets::bake::ModelQuad, String> {
+    let finite = quad.positions.iter().flatten().all(|v| v.is_finite())
+        && quad.uv.iter().flatten().all(|v| v.is_finite());
+    if !finite {
+        return Err(format!("a quad of {} isn't finite", quad.sprite));
+    }
+    if quad.light_emission > 15 {
+        return Err(format!(
+            "a quad of {} has light {}",
+            quad.sprite, quad.light_emission
+        ));
+    }
+    // An index past any list of tints draws white, as no index does.
+    let tint_index = quad
+        .tint_index
+        .and_then(|index| i32::try_from(index).ok())
+        .unwrap_or(-1);
+    Ok(horizon_assets::bake::ModelQuad {
+        positions: quad.positions,
+        uv: quad.uv,
+        facing: quad_facing(&quad.positions),
+        cull: None,
+        material: horizon_assets::model::Material {
+            sprite: quad.sprite.clone(),
+            force_translucent: quad.force_translucent,
+        },
+        tint_index,
+        shade_direction_override: None,
+        light_emission: quad.light_emission,
+        light: [0; 2],
+        color: None,
+        ambient_occlusion: None,
+        render_type: None,
+        shade: true,
+    })
+}
+
+/// The side a renderer's quad faces, by all four corners (its diagonals' cross product): three of
+/// them in a line, or coordinates whose product is past an `f32`, still leave it a side. Up for a
+/// quad with no area.
+fn quad_facing(corners: &[[f32; 3]; 4]) -> horizon_assets::model::Direction {
+    use horizon_assets::model::Direction;
+    let across = |to: usize, from: usize| -> [f64; 3] {
+        std::array::from_fn(|i| f64::from(corners[to][i]) - f64::from(corners[from][i]))
+    };
+    let (a, b) = (across(2, 0), across(3, 1));
+    let normal = [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ];
+    let mut best = (0.0, Direction::Up);
+    // The first of two equal sides wins, as in `horizon_assets::bake::facing`.
+    for (direction, dot) in Direction::ALL.into_iter().zip([
+        -normal[1], normal[1], -normal[2], normal[2], -normal[0], normal[0],
+    ]) {
+        if dot > best.0 {
+            best = (dot, direction);
+        }
+    }
+    best.1
+}
+
+fn display_context(display: ItemDisplayContext) -> Result<DisplayContext, String> {
+    Ok(match display {
+        ItemDisplayContext::None => DisplayContext::None,
+        ItemDisplayContext::ThirdPersonLeftHand => DisplayContext::ThirdPersonLeftHand,
+        ItemDisplayContext::ThirdPersonRightHand => DisplayContext::ThirdPersonRightHand,
+        ItemDisplayContext::FirstPersonLeftHand => DisplayContext::FirstPersonLeftHand,
+        ItemDisplayContext::FirstPersonRightHand => DisplayContext::FirstPersonRightHand,
+        ItemDisplayContext::Head => DisplayContext::Head,
+        ItemDisplayContext::Gui => DisplayContext::Gui,
+        ItemDisplayContext::Ground => DisplayContext::Ground,
+        ItemDisplayContext::Fixed => DisplayContext::Fixed,
+        ItemDisplayContext::OnShelf => DisplayContext::OnShelf,
+        _ => return Err("nested stack display context isn't supported".into()),
+    })
 }
 
 #[cfg(test)]
@@ -406,10 +536,78 @@ mod tests {
         Resolved::new(Arc::new(Unused))
     }
 
+    /// A renderer's quads reach the resolver with the side they face; one that isn't finite, or
+    /// too many of them, refuses the answer.
+    #[test]
+    fn quads_reach_the_resolver_checked() {
+        let mut quad = mod_api::SpecialModelQuad::new(
+            [
+                [0.0, 1.0, 0.0],
+                [0.0, 1.0, 1.0],
+                [1.0, 1.0, 1.0],
+                [1.0, 1.0, 0.0],
+            ],
+            [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
+            "t:block/a",
+        );
+        quad.tint_index = Some(1);
+        quad.light_emission = 15;
+        quad.force_translucent = true;
+        let answer = |quads: Vec<mod_api::SpecialModelQuad>| {
+            guarded("t:quads", "t:quads", &renderer(), || {
+                Ok(vec![SpecialModelPart::from_quads(quads)])
+            })
+        };
+        let parts = answer(vec![quad.clone()]).unwrap();
+        let SpecialPartKind::Quads(quads) = &parts[0].kind else {
+            panic!("{:?}", parts[0].kind);
+        };
+        assert_eq!(quads[0].facing, horizon_assets::model::Direction::Up);
+        assert_eq!(quads[0].material.sprite, "t:block/a");
+        assert_eq!((quads[0].positions, quads[0].uv), (quad.positions, quad.uv));
+        assert_eq!((quads[0].tint_index, quads[0].light_emission), (1, 15));
+        assert!(quads[0].material.force_translucent);
+
+        let mut broken = quad.clone();
+        broken.positions[2][1] = f32::NAN;
+        assert!(answer(vec![broken]).is_none());
+        let mut broken = quad.clone();
+        broken.light_emission = 16;
+        assert!(answer(vec![broken]).is_none());
+        let mut broken = quad.clone();
+        broken.tint_index = Some(u32::MAX);
+        let parts = answer(vec![broken]).unwrap();
+        let SpecialPartKind::Quads(quads) = &parts[0].kind else {
+            panic!("{:?}", parts[0].kind);
+        };
+        assert_eq!(quads[0].tint_index, -1, "past every tint: white");
+        assert!(answer(vec![quad.clone(); mod_api::MAX_SPECIAL_MODEL_QUADS]).is_some());
+        assert!(answer(vec![quad; mod_api::MAX_SPECIAL_MODEL_QUADS + 1]).is_none());
+    }
+
+    /// A quad with three corners in a line, or very large, is shaded by the side it faces.
+    #[test]
+    fn a_quad_faces_by_all_its_corners() {
+        use horizon_assets::model::Direction;
+        let east = [[0.0; 3], [0.0, 1.0, 0.0], [0.0, 2.0, 0.0], [0.0, 2.0, 1.0]];
+        assert_eq!(quad_facing(&east), Direction::East);
+        let [a, b, c, d] = east;
+        assert_eq!(quad_facing(&[d, c, b, a]), Direction::West);
+        let large = f32::MAX;
+        let south = [
+            [-large, large, 0.0],
+            [-large, -large, 0.0],
+            [large, -large, 0.0],
+            [large, large, 0.0],
+        ];
+        assert_eq!(quad_facing(&south), Direction::South);
+        assert_eq!(quad_facing(&[[1.0; 3]; 4]), Direction::Up, "no area");
+    }
+
     /// A renderer's parts reach the resolver posed by their row-major transform and tinted.
     #[test]
     fn parts_reach_the_resolver_posed_and_tinted() {
-        let parts = guarded("t:pan", &renderer(), || {
+        let parts = guarded("t:pan", "t:pan", &renderer(), || {
             Ok(vec![
                 SpecialModelPart::new("t:item/a")
                     .translated([1.0, 2.0, 3.0])
@@ -417,9 +615,67 @@ mod tests {
             ])
         })
         .unwrap();
-        assert_eq!(parts[0].model, "t:item/a");
+        assert_eq!(parts[0].kind, SpecialPartKind::Model("t:item/a".into()));
         assert_eq!(parts[0].pose.0, Mat4::translation([1.0, 2.0, 3.0]).0);
         assert_eq!(parts[0].tints, [0xFF11_2233_u32 as i32]);
+    }
+
+    #[test]
+    fn stack_parts_convert_to_engine_stack_views() {
+        crate::game::api_values::prepare_stack_boundary_tests();
+        let key = mod_api::__private::item_key("minecraft:stick").unwrap();
+        let api_stack = mod_api::ItemStack::new(key, 3).unwrap();
+        let parts = checked(&[
+            SpecialModelPart::stack(api_stack, ItemDisplayContext::Fixed)
+                .translated([0.5, 0.25, 0.5]),
+        ])
+        .unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(
+            parts[0].kind,
+            SpecialPartKind::Stack {
+                stack: StackView::new("minecraft:stick", 3),
+                display: DisplayContext::Fixed,
+            }
+        );
+        assert_eq!(parts[0].pose.0, Mat4::translation([0.5, 0.25, 0.5]).0);
+    }
+
+    #[test]
+    fn unreadable_nested_stack_does_not_disable_the_renderer() {
+        crate::game::api_values::prepare_stack_boundary_tests();
+        let key = mod_api::__private::item_key("minecraft:stick").unwrap();
+        let mut stack = mod_api::ItemStack::of(key);
+        let invalid = Tag::compound([(
+            "on_consume_effects",
+            Tag::List(vec![Tag::compound([
+                ("type", Tag::String("example:charge".into())),
+                ("amount", Tag::End),
+            ])]),
+        )]);
+        stack
+            .set_components([("minecraft:consumable".into(), invalid)].into())
+            .unwrap();
+        let resolved = renderer();
+        let failed = guarded("t:pan", "t:bad", &resolved, || {
+            Ok(vec![SpecialModelPart::stack(
+                stack,
+                ItemDisplayContext::Gui,
+            )])
+        });
+        assert_eq!(failed, None);
+        let huge_count = mod_api::ItemStack::new(key, i32::MAX as u32 + 1).unwrap();
+        let failed_count = guarded("t:pan", "t:huge_count", &resolved, || {
+            Ok(vec![SpecialModelPart::stack(
+                huge_count,
+                ItemDisplayContext::Gui,
+            )])
+        });
+        assert_eq!(failed_count, None);
+        assert_eq!(
+            guarded("t:pan", "t:good", &resolved, || Ok(Vec::new())),
+            Some(Vec::new())
+        );
     }
 
     #[test]
@@ -525,10 +781,10 @@ mod tests {
         ];
         for fail in failures {
             let resolved = renderer();
-            assert_eq!(guarded("t:pan", &resolved, fail), None);
+            assert_eq!(guarded("t:pan", "t:pan", &resolved, fail), None);
             let mut asked = false;
             assert_eq!(
-                guarded("t:pan", &resolved, || {
+                guarded("t:pan", "t:pan", &resolved, || {
                     asked = true;
                     Ok(Vec::new())
                 }),
@@ -537,13 +793,13 @@ mod tests {
             assert!(!asked, "a failed renderer is asked again before reload");
             resolved.failed.store(false, Ordering::Relaxed);
             assert_eq!(
-                guarded("t:pan", &resolved, || Ok(Vec::new())),
+                guarded("t:pan", "t:pan", &resolved, || Ok(Vec::new())),
                 Some(Vec::new())
             );
         }
         let full = vec![SpecialModelPart::new("t:item/a"); MAX_SPECIAL_MODEL_PARTS];
         assert_eq!(
-            guarded("t:pan", &renderer(), || Ok(full)).map(|parts| parts.len()),
+            guarded("t:pan", "t:pan", &renderer(), || Ok(full)).map(|parts| parts.len()),
             Some(MAX_SPECIAL_MODEL_PARTS)
         );
     }

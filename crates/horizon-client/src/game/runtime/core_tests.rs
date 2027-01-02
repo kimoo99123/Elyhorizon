@@ -176,13 +176,9 @@ use horizon_client::container_screen::{Button, Clicks, Release, Target};
 #[test]
 #[ignore = "daily"]
 fn client_modifier_snapshot_tracks_focus_loss() {
+    use crate::game::event_loop::NoEventLoop;
     use mod_api::ClientHost;
-    use winit::{event_loop::ControlFlow, keyboard::ModifiersState};
-    struct TestLoop;
-    impl EventLoopCtl for TestLoop {
-        fn exit(&self) {}
-        fn set_control_flow(&self, _: ControlFlow) {}
-    }
+    use winit::keyboard::ModifiersState;
     super::native_entity_refs::tests::with_client_game(|game| {
         game.modifiers = ModifiersState::SHIFT | ModifiersState::ALT;
         let snapshot = (game as &dyn ClientHost).modifiers();
@@ -190,7 +186,7 @@ fn client_modifier_snapshot_tracks_focus_loss() {
         assert!(snapshot.alt());
         assert!(!snapshot.control());
         assert!(!snapshot.super_key());
-        game.handle_window_event_inner(&TestLoop, WindowEvent::Focused(false));
+        game.handle_window_event_inner(&NoEventLoop, WindowEvent::Focused(false));
         assert_eq!((game as &dyn ClientHost).modifiers().bits, 0);
         assert_eq!(snapshot.bits, 5);
     });
@@ -502,7 +498,6 @@ fn screen_ids_are_distinct_and_stable() {
         Screen::Win,
         Screen::Mod,
         Screen::HudEditor,
-        Screen::Studio,
         Screen::DebugOptions,
     ];
     let ids: Vec<&'static str> = all.iter().map(|screen| screen.id()).collect();
@@ -519,8 +514,6 @@ fn screen_ids_are_distinct_and_stable() {
     assert_eq!(Screen::Playing.id(), "playing");
     assert_eq!(Screen::Inventory.id(), "inventory");
     assert_eq!(Screen::Win.id(), "win");
-    assert_eq!(Screen::Studio.id(), "studio");
-    assert_ne!(Screen::Studio.id(), Screen::Chat.id());
 }
 
 /// The `modifiers` a native mod's input hooks hand over are GLFW's bits
@@ -693,7 +686,9 @@ fn a_mod_screen_on_a_machine_menu_takes_the_stock_layout_out() {
 fn a_falling_block_keeps_its_model_offset() {
     let at = Vec3::new(3.5, 70.25, -1.5);
     let falling = FallingBlock {
+        random: FallingBlock::initial_random().0,
         on_ground: false,
+        support: Default::default(),
         attachment_lifetime: Default::default(),
         rotation: [0.0, 0.0],
         join: Default::default(),
@@ -709,8 +704,10 @@ fn a_falling_block_keeps_its_model_offset() {
         drop_item: true,
         fall_distance: 0.0,
         stuck: Vec3::ZERO,
+        touched_water: false,
         damage: horizon_client::falling_block::Damage::default(),
         saved: None,
+        size_answer: None,
     };
     // OffsetType.XZ: one offset per column (Mth.getSeed(x, 0, z)).
     let offset = |state: BlockStateId, x: i32, z: i32| {
@@ -957,12 +954,14 @@ fn selecting_creative_tabs_does_not_drop_the_carried_stack_on_release() {
         ]
     }))
     .unwrap();
-    for button in [Button::Left, Button::Right] {
+    for (button, right) in [(Button::Left, false), (Button::Right, true)] {
         let mut clicks = Clicks::default();
         for tab in [1, 1, 0, 1] {
-            select_creative_tab(&mut creative, &mut clicks, tab);
-            assert_eq!(creative.selected, tab);
-            assert_eq!(creative.tab().inventory, tab == 1);
+            // Only a left press selects the tab.
+            let shown = if right { creative.selected } else { tab };
+            let selected = press_creative_tab(&mut creative, &mut clicks, tab, right);
+            assert_eq!(selected, !right);
+            assert_eq!(creative.selected, shown);
             assert_eq!(
                 clicks.release(
                     &Target::<usize>::Outside,
@@ -985,39 +984,42 @@ fn a_ray_starting_inside_a_source_hits_it_at_the_start() {
     let eye = [0.5, 65.62, 0.5];
     let down = [0.0, -1.0, 0.0];
     assert_eq!(
-        clip_start_source(eye, down, 4.5, [0, 65, 0], true),
+        clip_start_source(eye, down, 4.5, [0, 65, 0], 1.0),
         Some(([0, 1, 0], eye))
     );
     // Without water above, 0.62 is still below the surface (8/9).
     assert_eq!(
-        clip_start_source(eye, [0.0, 1.0, 0.0], 4.5, [0, 65, 0], false),
+        clip_start_source(eye, [0.0, 1.0, 0.0], 4.5, [0, 65, 0], OPEN_SOURCE),
         Some(([0, -1, 0], eye))
     );
     // Looking ahead, slightly down: SOUTH's dot product is largest.
     let ahead = [0.0, -0.2f64, 0.98f64.sqrt()];
     assert_eq!(
-        clip_start_source(eye, ahead, 4.5, [0, 65, 0], true),
+        clip_start_source(eye, ahead, 4.5, [0, 65, 0], 1.0),
         Some(([0, 0, -1], eye))
     );
 }
+
+/// `FlowingFluid.getOwnHeight` of a source.
+const OPEN_SOURCE: f64 = (8.0f32 / 9.0f32) as f64;
 
 /// Eyes above a surface source's 8/9: a ray going down enters it through
 /// the top inside the block; level or rising rays miss it.
 #[test]
 fn a_ray_starting_above_a_source_surface_enters_through_the_top() {
     let eye = [0.5, 65.95, 0.5];
-    let hit = clip_start_source(eye, [0.0, -1.0, 0.0], 4.5, [0, 65, 0], false);
+    let hit = clip_start_source(eye, [0.0, -1.0, 0.0], 4.5, [0, 65, 0], OPEN_SOURCE);
     let (face, point) = hit.unwrap();
     assert_eq!(face, [0, 1, 0]);
     assert!((point[1] - (65.0 + f64::from(8.0f32 / 9.0f32))).abs() < 1e-12);
     assert_eq!(
-        clip_start_source(eye, [1.0, 0.0, 0.0], 4.5, [0, 65, 0], false),
+        clip_start_source(eye, [1.0, 0.0, 0.0], 4.5, [0, 65, 0], OPEN_SOURCE),
         None
     );
     // Leaves the block sideways before it comes down to the surface.
     let shallow = [0.995f64.sqrt(), -0.0707, 0.0];
     assert_eq!(
-        clip_start_source(eye, shallow, 4.5, [0, 65, 0], false),
+        clip_start_source(eye, shallow, 4.5, [0, 65, 0], OPEN_SOURCE),
         None
     );
 }
@@ -1158,28 +1160,6 @@ fn integrated_server_save_persists_owner_player_data() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// `Screen::Studio` is the Studio script slot: it never draws the chat screen
-/// (`Screen::Studio => {}` in `game.rs`'s draw match, unlike
-/// `Screen::Chat => draw_chat_screen`), it never blurs the background, and
-/// while it is up gameplay does not own the keyboard (WASD cannot walk
-/// through it, and movement keys are cleared on open).
-#[test]
-fn studio_screen_stays_off_the_chat_slot() {
-    assert!(Screen::Studio != Screen::Chat);
-    assert_eq!(Screen::Studio.id(), "studio");
-    assert!(!Screen::Studio.blurs_background(false));
-    assert!(!Screen::Studio.blurs_background(true));
-    assert!(!gameplay_has_keyboard(Screen::Studio, false, false));
-    // The pure gate behind `Game::open_studio_screen`, as
-    // `native_mod_screen_open`'s `mod_screen_opens` is gated.
-    use super::studio::studio_screen_opens;
-    assert_eq!(studio_screen_opens(Screen::Playing, false), None);
-    assert_eq!(studio_screen_opens(Screen::Playing, true), Some(false));
-    assert_eq!(studio_screen_opens(Screen::Chat, false), Some(false));
-    assert_eq!(studio_screen_opens(Screen::Studio, false), Some(true));
-    assert_eq!(studio_screen_opens(Screen::Studio, true), Some(true));
 }
 
 #[test]

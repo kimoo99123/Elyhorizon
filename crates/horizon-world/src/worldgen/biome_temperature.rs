@@ -99,8 +99,20 @@ impl BiomeTemperatureSettings {
     }
 
     pub fn height_adjusted(self, position: BlockPos, sea_level: i32) -> f32 {
+        self.height_adjusted_with_snow_start_offset(position, sea_level, None)
+    }
+
+    /// `getHeightAdjustedTemperature` with a Tectonic snow-start offset, if
+    /// the loaded world pack supplies one.
+    pub fn height_adjusted_with_snow_start_offset(
+        self,
+        position: BlockPos,
+        sea_level: i32,
+        snow_start_offset: Option<i32>,
+    ) -> f32 {
         let base = self.modifier.modify(position, self.base_temperature);
-        let start = sea_level.wrapping_add(17);
+        let start =
+            super::snow_line::height_cooling_start_with_offset(sea_level, snow_start_offset);
         if position.y > start {
             let variation = noises().height.get2(
                 f64::from(position.x as f32 / 8.0),
@@ -111,6 +123,33 @@ impl BiomeTemperatureSettings {
             base
         }
     }
+
+    /// `Biome.getPrecipitationAt(pos, seaLevel)`: `None` when the biome has no
+    /// precipitation, `Rain` when its height-adjusted temperature is at least
+    /// `0.15`, else `Snow`.
+    pub fn precipitation_at(self, position: BlockPos, sea_level: i32) -> Precipitation {
+        self.precipitation_at_with_snow_start_offset(position, sea_level, None)
+    }
+
+    pub fn precipitation_at_with_snow_start_offset(
+        self,
+        position: BlockPos,
+        sea_level: i32,
+        snow_start_offset: Option<i32>,
+    ) -> Precipitation {
+        if !self.has_precipitation {
+            Precipitation::None
+        } else if self.height_adjusted_with_snow_start_offset(
+            position,
+            sea_level,
+            snow_start_offset,
+        ) >= 0.15
+        {
+            Precipitation::Rain
+        } else {
+            Precipitation::Snow
+        }
+    }
 }
 
 /// Keep one instance per biome per worker, matching vanilla's thread-local map.
@@ -119,6 +158,7 @@ impl BiomeTemperatureSettings {
 #[derive(Debug)]
 pub struct BiomeTemperature {
     settings: BiomeTemperatureSettings,
+    snow_start_offset: Option<i32>,
     values: FxHashMap<i64, f32>,
     order: VecDeque<i64>,
     /// Entries kept before the oldest goes: vanilla's 1,024 ([`Self::new`]).
@@ -132,17 +172,34 @@ impl BiomeTemperature {
     pub fn new(settings: BiomeTemperatureSettings) -> Self {
         // Empty until used: a decoration region makes one per biome, and
         // most biomes never ask for a temperature.
-        Self::with_limit(settings, VANILLA_TEMPERATURE_CACHE)
+        Self::with_limit(settings, VANILLA_TEMPERATURE_CACHE, None)
     }
     /// A generation worker's cache: [`GENERATION_TEMPERATURE_CACHE`] entries. Within one generator the
     /// sea level never changes, so a value is a pure function of the position and the cache only saves
     /// work; a worker keeps one per biome for good, which at vanilla's size held tens of MB.
     pub fn for_generation(settings: BiomeTemperatureSettings) -> Self {
-        Self::with_limit(settings, GENERATION_TEMPERATURE_CACHE)
+        Self::for_generation_with_snow_start_offset(settings, None)
     }
-    fn with_limit(settings: BiomeTemperatureSettings, limit: usize) -> Self {
+    pub fn for_generation_with_snow_start_offset(
+        settings: BiomeTemperatureSettings,
+        snow_start_offset: Option<i32>,
+    ) -> Self {
+        Self::with_limit(settings, GENERATION_TEMPERATURE_CACHE, snow_start_offset)
+    }
+    pub fn with_snow_start_offset(
+        settings: BiomeTemperatureSettings,
+        snow_start_offset: Option<i32>,
+    ) -> Self {
+        Self::with_limit(settings, VANILLA_TEMPERATURE_CACHE, snow_start_offset)
+    }
+    fn with_limit(
+        settings: BiomeTemperatureSettings,
+        limit: usize,
+        snow_start_offset: Option<i32>,
+    ) -> Self {
         Self {
             settings,
+            snow_start_offset,
             values: FxHashMap::default(),
             order: VecDeque::new(),
             limit,
@@ -150,6 +207,15 @@ impl BiomeTemperature {
     }
     pub fn settings(&self) -> BiomeTemperatureSettings {
         self.settings
+    }
+    pub fn snow_start_offset(&self) -> Option<i32> {
+        self.snow_start_offset
+    }
+    /// A generation worker keeps one cache per biome. At a fixed sea level
+    /// every value can be computed again after the worker goes idle.
+    pub(super) fn release_generation_cache(&mut self) {
+        self.values = FxHashMap::default();
+        self.order = VecDeque::new();
     }
     pub fn temperature(&mut self, position: BlockPos, sea_level: i32) -> f32 {
         let key = position.pack();
@@ -161,7 +227,11 @@ impl BiomeTemperature {
         {
             return value;
         }
-        let value = self.settings.height_adjusted(position, sea_level);
+        let value = self.settings.height_adjusted_with_snow_start_offset(
+            position,
+            sea_level,
+            self.snow_start_offset,
+        );
         // NaN is both the missing-value sentinel and a possible stored value.
         // Recomputing an existing NaN at capacity still evicts the oldest key.
         if self.values.len() >= self.limit {
@@ -228,7 +298,10 @@ mod tests {
         let mut vanilla = BiomeTemperature::new(settings);
         let mut small = BiomeTemperature::for_generation(settings);
         let mut seed = 0x9e37_79b9_u32;
-        for _ in 0..20_000 {
+        for i in 0..20_000 {
+            if i == 10_000 {
+                small.release_generation_cache();
+            }
             seed ^= seed << 13;
             seed ^= seed >> 17;
             seed ^= seed << 5;
@@ -251,6 +324,39 @@ mod tests {
         assert_eq!(
             vanilla.cached_temperatures().len(),
             VANILLA_TEMPERATURE_CACHE
+        );
+    }
+
+    #[test]
+    fn precipitation_at_applies_altitude_and_sea_level() {
+        let dry = BiomeTemperatureSettings {
+            base_temperature: 0.0,
+            modifier: TemperatureModifier::None,
+            has_precipitation: false,
+            downfall: 0.0,
+        };
+        assert_eq!(
+            dry.precipitation_at(BlockPos::new(0, 64, 0), 63),
+            Precipitation::None
+        );
+
+        let cool = BiomeTemperatureSettings {
+            base_temperature: 0.2,
+            modifier: TemperatureModifier::None,
+            has_precipitation: true,
+            downfall: 0.5,
+        };
+        assert_eq!(
+            cool.precipitation_at(BlockPos::new(0, 64, 0), 63),
+            Precipitation::Rain
+        );
+        assert_eq!(
+            cool.precipitation_at(BlockPos::new(0, 200, 0), 63),
+            Precipitation::Snow
+        );
+        assert_eq!(
+            cool.precipitation_at(BlockPos::new(0, 200, 0), 200),
+            Precipitation::Rain
         );
     }
 }

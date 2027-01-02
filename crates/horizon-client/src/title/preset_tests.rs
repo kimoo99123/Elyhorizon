@@ -1,4 +1,39 @@
 #[test]
+fn a_saved_title_preset_keeps_nullable_generator_settings() {
+    use horizon_world::worldgen::overrides::{DIMENSIONS, WorldgenOverrides};
+    let mut f = Fixture::new();
+    let pack = f.root.join("pack");
+    let presets = pack.join("data/example/worldgen/world_preset");
+    fs::create_dir_all(&presets).unwrap();
+    let generator = serde_json::json!({
+        "type": "example:floor", "config": null, "choices": [null, {}, "", 7]
+    });
+    let preset = serde_json::json!({"dimensions": {"minecraft:overworld": {
+        "type": "minecraft:overworld", "generator": generator
+    }}});
+    fs::write(presets.join("floor.json"), preset.to_string()).unwrap();
+    f.title
+        .set_preset_data_source(crate::resource_source::ResourceSource::directory(pack));
+    f.title.enter_singleplayer();
+    let Mode::Create { options, .. } = &mut f.title.mode else {
+        panic!("create")
+    };
+    options.preset_dimensions = Some(options.presets["example:floor"].clone());
+    let world = f.root.join("saved");
+    options.write_world_gen(&world, 42).unwrap();
+    let mut overrides = WorldgenOverrides::default();
+    crate::save::merge_saved_world_gen_dimensions(&world, &mut overrides);
+    let (_, stem) = overrides
+        .entries(DIMENSIONS)
+        .find(|(id, _)| *id == "minecraft:overworld")
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(stem).unwrap()["generator"],
+        generator
+    );
+}
+
+#[test]
 fn bundled_mod_world_presets_do_not_require_a_repository_pack_selection() {
     let mut f = Fixture::new();
     let data = f.root.join("mod-data/data/example/worldgen/world_preset");
@@ -156,7 +191,9 @@ fn recreate_builtin_preset_for_edit(f: &mut Fixture, preset: crate::save::WorldP
 
 fn save_recreated_builtin_preset(f: &mut Fixture, original: &Tag) -> Tag {
     f.click("Done");
-    let Action::Create { options, .. } = f.click("Create New World") else {
+    // The extra dimension makes the baked dimensions experimental, so Re-Create asks first.
+    assert_eq!(f.click("Create New World"), Action::None);
+    let Action::Create { options, .. } = f.click("Yes") else {
         panic!("create action")
     };
     let dir = f.root.join("recreated");
@@ -324,7 +361,9 @@ fn recreating_preserves_saved_stems_without_a_valid_preset_id() {
         .unwrap();
         f.select();
         f.click("Re-Create");
-        let Action::Create { options, .. } = f.click("Create New World") else {
+        // The extra dimension makes the baked dimensions experimental, so Re-Create asks first.
+        assert_eq!(f.click("Create New World"), Action::None);
+        let Action::Create { options, .. } = f.click("Yes") else {
             panic!("create action")
         };
         assert_eq!(options.preset_id(), "minecraft:large_biomes");
@@ -490,6 +529,11 @@ fn registered_world_preset_editor_commits_only_on_done_and_saves_its_dimensions(
         "type".into(),
         Tag::String("minecraft:overworld_caves".into()),
     );
+    // A mod's own choice, which `ServerHost::world_gen_dimensions` reads back in the world.
+    let Some(Tag::Compound(generator)) = overworld.get_mut(&"generator".into()) else {
+        unreachable!()
+    };
+    generator.insert("example:size".into(), Tag::Int(32));
     assert!(f.title.set_preset_editor_dimensions(edited.clone()));
     f.title.escape();
     let Mode::Create { options, .. } = &f.title.mode else {
@@ -568,6 +612,52 @@ fn registered_world_preset_editor_commits_only_on_done_and_saves_its_dimensions(
             .unwrap()
             .enabled
     );
+}
+
+#[test]
+fn alt_cycling_uses_extended_world_preset_tag_from_selected_packs() {
+    let mut f = Fixture::new();
+    let data = f.root.join("mod-data/data/example/worldgen/world_preset");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(
+        data.join("secret.json"),
+        r#"{"dimensions":{"minecraft:overworld":{"type":"minecraft:overworld","generator":{"type":"minecraft:debug"}}}}"#,
+    )
+    .unwrap();
+    let tags = f
+        .root
+        .join("mod-data/data/minecraft/tags/worldgen/world_preset");
+    fs::create_dir_all(&tags).unwrap();
+    fs::write(
+        tags.join("extended.json"),
+        r#"{"values":["example:secret"]}"#,
+    )
+    .unwrap();
+    f.title
+        .set_preset_data_source(crate::resource_source::ResourceSource::directory(
+            f.root.join("mod-data"),
+        ));
+    f.title.enter_singleplayer();
+    f.title.set_alt_down(true);
+    let Mode::Create { options, .. } = &mut f.title.mode else {
+        panic!("create")
+    };
+    assert!(!options.preset_order.iter().any(|id| id == "example:secret"));
+    assert!(
+        options
+            .alt_preset_order
+            .iter()
+            .any(|id| id == "example:secret")
+    );
+    options.cycle_preset(-1);
+    assert_eq!(options.preset_id(), "example:secret");
+    assert!(options.dimensions().is_some());
+    let packs = options.data_packs.clone();
+    f.title.set_data_packs(packs);
+    let Mode::Create { options, .. } = &f.title.mode else {
+        panic!("create")
+    };
+    assert_eq!(options.preset_id(), "example:secret", "kept on refresh");
 }
 impl Drop for Fixture {
     fn drop(&mut self) {

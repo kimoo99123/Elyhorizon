@@ -234,7 +234,7 @@ impl Launcher {
                 move |value, _, cx| {
                     let _ = this.update(cx, |this, cx| {
                         let old = this.settings.cache_limit_gib.replace(value);
-                        match this.settings.save() {
+                        match this.settings.save_changes(&mut this.settings_baseline) {
                             // The cleanup reads the saved limit.
                             Ok(()) => {
                                 this.storage_trims.limit_moved(old, value);
@@ -258,7 +258,7 @@ impl Launcher {
             None,
             Some(limit.into_any_element()),
         ));
-        if self.client.is_some() {
+        if self.game_running() {
             card = card.child(tr("A game is running. Files it may use are kept."));
         }
         if self.storage_pending {
@@ -334,7 +334,7 @@ impl Launcher {
                 None => (
                     tr(
                         "Allowed: they run with access to your computer. Turn off takes the \
-                        permission back; Horizon asks again before the next build.",
+                        permission back; KNG Client asks again before the next build.",
                     )
                     .to_string(),
                     div().child(match self.storage_counting {
@@ -352,7 +352,7 @@ impl Launcher {
                 Some((mods, instances_)) => (
                     match (mods, instances_) {
                         (0, _) => tr("No native mods are switched on. Turning off only takes \
-                                      the permission back; Horizon asks again before the next \
+                                      the permission back; KNG Client asks again before the next \
                                       build.")
                         .to_string(),
                         (1, _) => tr("This takes the permission back and switches off your \
@@ -419,7 +419,7 @@ impl Launcher {
                 Some(
                     div()
                         .child(tr(
-                            "Not allowed: Horizon asks before it builds the first one.",
+                            "Not allowed: KNG Client asks before it builds the first one.",
                         ))
                         .children(
                             self.storage_revoke_error
@@ -447,7 +447,7 @@ impl Launcher {
         self.storage_counting = Some(visit);
         self.storage_revoke_error = None;
         let task = cx.background_executor().spawn(async move {
-            let counts: Vec<usize> = instances::list()
+            let counts: Vec<usize> = instances::list_with_removed()
                 .iter()
                 .map(|i| native_status::enabled(&i.home).len())
                 .filter(|n| *n > 0)
@@ -486,7 +486,7 @@ impl Launcher {
         self.native_look_again(None, None);
         let task = cx.background_executor().spawn(async move {
             let mut failure = None;
-            for instance in instances::list() {
+            for instance in instances::list_with_removed() {
                 for (id, _, _) in native_status::enabled(&instance.home) {
                     if let Err(error) = browser::java::set_enabled(&instance.home, &id, false) {
                         failure.get_or_insert((id, instance.name.clone(), error));

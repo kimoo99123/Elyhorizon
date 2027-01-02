@@ -1,5 +1,7 @@
 //! The locator bar of the players on a served world (lan/waypoints.rs): what
-//! each player looks like to their level's waypoint manager this tick.
+//! each player looks like to their level's waypoint manager this tick, and
+//! the mobs of the level in play (`ServerLevel` tracks every
+//! `WaypointTransmitter` with a transmit range, not only players).
 use super::{Game, commands::Target};
 use horizon_client::{
     items::ItemStack,
@@ -96,13 +98,97 @@ impl Game<'_> {
                             team.color.as_deref().and_then(waypoints::team_rgb),
                         )
                     }),
-                    // `/waypoint modify` and a mod's writes, kept by connection.
+                    icon: g.waypoint_icon.clone(),
+                },
+            ));
+        }
+        // The level in play's mobs: a transmitter with no connection of its
+        // own (it receives nothing) while its transmit range is over 0, as
+        // `ServerLevel.EntityCallbacks` tracks it and an attribute write
+        // (`/attribute`, a mod) untracks it again. Only this level's mobs
+        // are in play here; other levels' are not loaded.
+        const RANGE: &str = "minecraft:waypoint_transmit_range";
+        let level = self.dim.id();
+        // LiveAttributes revisions name a map state across all mobs. The
+        // slot is only a hint: a move or replacement costs at most a miss.
+        let silent = host.silent_mob_revisions.entry(self.dim).or_default();
+        silent.resize(self.mobs.len(), 0);
+        horizon_core::room::vec(silent, self.mobs.len());
+        for (m, silent_at) in self.mobs.iter().zip(silent) {
+            if m.removed {
+                continue;
+            }
+            if let Some(live) = m.extra.live.built() {
+                if *silent_at != 0
+                    && *silent_at == live.revision()
+                    && std::sync::Arc::ptr_eq(live.catalog(), &self.motion.attributes)
+                {
+                    continue;
+                }
+            } else if m.extra.armor_attributes.is_none()
+                && m.kind.attributes.get(RANGE).copied().unwrap_or(0.0) <= 0.0
+                && !m.extra.live.unbuilt_names(RANGE)
+            {
+                continue;
+            }
+            *silent_at = 0;
+            if m.is_invisible()
+                || m.extra
+                    .effects
+                    .iter()
+                    .any(|e| e.id == "minecraft:invisibility")
+            {
+                continue;
+            }
+            let transmit =
+                horizon_client::mobs::armor::waypoint_transmit_range(m, &self.motion.attributes);
+            if transmit <= 0.0 {
+                // The read can build the map. Only remember a range it owns:
+                // neither the type nor the armor fallback has this revision.
+                if let Some(live) = m.extra.live.built()
+                    && live
+                        .value_of(RANGE, horizon_world::attribute_map::ValueKind::Base)
+                        .is_ok()
+                {
+                    *silent_at = live.revision();
+                }
+                continue;
+            }
+            let Some(uuid4) = self.persist.uuid_of(m.id) else {
+                continue;
+            };
+            let uuid = uuid4
+                .iter()
+                .fold(0u128, |acc, &i| acc << 32 | u128::from(i as u32));
+            players.push((
+                level,
+                waypoints::Player {
+                    uuid,
+                    conn: None,
+                    position: [m.position.x, m.position.y, m.position.z],
+                    spectator: false,
+                    transmit_range: transmit,
+                    receive_range: 0.0,
+                    ranges_known: true,
+                    first_tick: m.first_tick,
+                    view_distance: 0,
+                    team: self
+                        .score
+                        .board
+                        .players_team(&horizon_client::save::uuid_text(uuid4))
+                        .map(|team| {
+                            (
+                                team.name.clone(),
+                                team.color.as_deref().and_then(waypoints::team_rgb),
+                            )
+                        }),
+                    // `/waypoint modify` and a mod's writes, kept by mob id.
                     icon: if self.cmds.waypoint_icons.is_empty() {
                         waypoints::Icon::default()
                     } else {
                         self.cmds
                             .waypoint_icons
-                            .get(&Target::Guest(g.conn))
+                            .get(&Target::Mob(m.id))
                             .cloned()
                             .unwrap_or_default()
                     },
@@ -122,8 +208,7 @@ impl Game<'_> {
             }
         }
         levels.sort();
-        // One level (the usual): every player is in it, so they are handed over as they are, not
-        // copied (each copy is an allocation for the icon, for every player, every tick).
+        // One level (the usual): hand over the players without cloning them.
         let only_level = levels.len() == 1;
         let mut out = Vec::new();
         for level in levels {

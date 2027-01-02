@@ -2,7 +2,7 @@
 //! (smooth light and ambient occlusion, including the partial-face weights)
 //! and `ModelBlockRenderer`'s integer colour arithmetic (`ARGB.gray`,
 //! `scaleRGB`, `multiply`).
-use super::{Info, Padded, pi};
+use super::{Info, InfoTable, Padded, pi};
 use crate::models::catalog::QuadShape;
 use horizon_assets::model::Direction as D;
 
@@ -69,8 +69,8 @@ impl AoInfo {
         self.0 & Self::EMISSION_MASK
     }
 
-    #[inline]
-    pub(super) const fn shade(self) -> f32 {
+    #[cfg(test)]
+    const fn shade(self) -> f32 {
         if self.0 & Self::SHADE_DARK != 0 {
             0.2
         } else {
@@ -93,6 +93,15 @@ impl AoInfo {
         self.0 & Self::EMISSIVE != 0
     }
 
+    /// Which of a corner's four samples are dark, one bit each in their order.
+    #[inline]
+    const fn corner([a, b, c, d]: [Self; 4]) -> usize {
+        const fn dark(s: AoInfo) -> usize {
+            ((s.0 / AoInfo::SHADE_DARK) & 1) as usize
+        }
+        dark(a) | dark(b) << 1 | dark(c) << 2 | dark(d) << 3
+    }
+
     /// `LightCoordsUtil.getLightCoords` from a stored light byte (`sky << 4 | block`).
     #[inline]
     pub(super) fn packed_coords(self, packed: u8) -> u32 {
@@ -105,7 +114,7 @@ impl AoInfo {
 }
 
 /// `CardinalLighting.DEFAULT`/`NETHER` by face.
-pub(super) fn cardinal(nether: bool, face: D) -> f32 {
+pub(super) const fn cardinal(nether: bool, face: D) -> f32 {
     match face {
         D::Down if nether => 0.9,
         D::Up if nether => 0.9,
@@ -118,7 +127,7 @@ pub(super) fn cardinal(nether: bool, face: D) -> f32 {
 /// A face's brightness when a shader pack lights the faces (`Mesher::shader_pack_lighting`): no
 /// directional shading, every face at the dimension's up-face value (1.0, the Nether's 0.9).
 /// Our probe pack's Iris 1.11.7 values fit this: 0.9 on every Nether face, 1.0 in the overworld.
-pub(super) fn pack_flat(nether: bool) -> f32 {
+pub(super) const fn pack_flat(nether: bool) -> f32 {
     cardinal(nether, D::Up)
 }
 /// The normals of `D`'s variants, in the order [`ADJACENCY`] is indexed by.
@@ -139,7 +148,7 @@ pub(super) fn step(p: [i32; 3], face: D) -> [i32; 3] {
 }
 /// The block state of the padded cell at index `i` (see `pi`, `step_index`).
 #[inline]
-pub(super) fn state_at<'a>(pad: &Padded, info: &'a [Info], i: usize) -> &'a Info {
+pub(super) fn state_at<'a>(pad: &Padded, info: &'a InfoTable, i: usize) -> &'a Info {
     &info[pad.blocks[i] as usize]
 }
 /// `LightCoordsUtil.getLightCoords`: light at `p` as seen through `state`
@@ -172,18 +181,29 @@ pub(super) fn with_min(coords: u32, [block, sky]: [u8; 2]) -> u32 {
     }
     (coords >> 4 & 15).max(u32::from(block)) << 4 | (coords >> 20 & 15).max(u32::from(sky)) << 20
 }
-/// `LightCoordsUtil.smoothBlend`: zero samples take the centre; samples without
-/// sky light borrow the centre's sky.
-pub(super) fn smooth_blend(mut a: u32, mut b: u32, mut c: u32, center: u32) -> u32 {
-    if center >> 20 & 15 > 2 || center >> 4 & 15 > 2 {
-        for n in [&mut a, &mut b, &mut c] {
-            if *n == 0 {
-                *n = center;
-            } else if *n >> 20 & 15 == 0 {
-                *n |= center & 0x00FF_0000;
-            }
-        }
+/// `LightCoordsUtil.smoothBlend`'s first half, on a face's eight samples at once
+/// (each corner's blend takes three of them): unless the centre is dark, zero
+/// samples take the centre and samples without sky light borrow the centre's sky.
+/// Coords hold the sky level in bits 20..24 and the block level from bit 4 on, past
+/// bit 8 where a mod's emission is above 15 (`packed_coords`).
+#[inline]
+fn lift_dark(samples: [u32; 8], center: u32) -> [u32; 8] {
+    if center >> 20 & 15 <= 2 && center >> 4 & 15 <= 2 {
+        return samples;
     }
+    samples.map(|n| {
+        let sky = if n >> 20 & 15 == 0 {
+            center & 0x00FF_0000
+        } else {
+            0
+        };
+        if n == 0 { center } else { n | sky }
+    })
+}
+/// `LightCoordsUtil.smoothBlend`'s second half: the mean of three lifted samples
+/// and the centre.
+#[inline]
+const fn blend(a: u32, b: u32, c: u32, center: u32) -> u32 {
     (a + b + c + center) >> 2 & 0x00FF_00FF
 }
 /// `LightCoordsUtil.smoothWeightedBlend` (Java float sums and int narrowing).
@@ -197,7 +217,7 @@ fn weighted_blend(c: [u32; 4], w: [f32; 4]) -> u32 {
 /// `ARGB.gray` channel: `Mth.floor(brightness * 255)`. Without the `floorf`
 /// call x86-64's baseline instruction set makes of `f32::floor`: truncation,
 /// one lower where that rounded a negative value up (saturating as `as` does).
-pub(super) fn gray(brightness: f32) -> i32 {
+pub(super) const fn gray(brightness: f32) -> i32 {
     let v = brightness * 255.0;
     let whole = v as i32;
     if whole as f32 > v {
@@ -207,9 +227,94 @@ pub(super) fn gray(brightness: f32) -> i32 {
     }
 }
 /// One channel of `ARGB.scaleRGB(color, float)`.
-pub(super) fn scale(channel: i32, by: f32) -> i32 {
-    ((channel as f32 * by) as i32).clamp(0, 255)
+pub(super) const fn scale(channel: i32, by: f32) -> i32 {
+    let scaled = (channel as f32 * by) as i32;
+    if scaled < 0 {
+        0
+    } else if scaled > 255 {
+        255
+    } else {
+        scaled
+    }
 }
+/// A grey level times each of `tint`'s channels (`0xRRGGBB`), as `ARGB.multiply`
+/// (`a * b / 255`), packed as the vertex colour (red in the low byte, opaque).
+/// The three products sit in 16-bit lanes of one word, so they take one
+/// multiplication; `(x + 1 + (x >> 8)) >> 8` is `x / 255` for every `x < 65535`.
+#[inline]
+pub(super) const fn tinted(gray: u32, tint: u32) -> u32 {
+    debug_assert!(gray <= 255);
+    let tint = tint as u64;
+    let lanes = tint >> 16 & 0xFF | (tint & 0xFF00) << 8 | (tint & 0xFF) << 32;
+    let x = lanes * gray as u64;
+    let q = (x + 0x0001_0001_0001 + (x >> 8 & 0x00FF_00FF_00FF)) >> 8;
+    0xFF00_0000 | (q >> 16 & 0x00FF_0000 | q >> 8 & 0xFF00 | q & 0xFF) as u32
+}
+/// `ARGB.gray(brightness)` scaled by a face's directional shade, where the four
+/// samples of a corner are each vanilla's 0.2 or 1.0: the sixteen results, worked
+/// out by [`gray`] and [`scale`] themselves.
+pub(super) struct Shade {
+    /// The face's directional shade.
+    pub by: f32,
+    /// `gray(by)`.
+    pub gray: i32,
+    /// By the corner's dark samples ([`AoInfo::corner`]).
+    levels: [u8; 16],
+}
+impl Shade {
+    const fn new(by: f32) -> Self {
+        let mut levels = [0; 16];
+        let mut i = 0;
+        while i < 16 {
+            levels[i] = scale(gray(CORNER_BRIGHTNESS[i]), by) as u8;
+            i += 1;
+        }
+        Self {
+            by,
+            gray: gray(by),
+            levels,
+        }
+    }
+    /// The shade of `face`: [`cardinal`]'s, [`pack_flat`]'s with a shader pack
+    /// lighting the faces, and none for a quad that is not `shaded`.
+    #[inline]
+    pub(super) fn of(nether: bool, face: D, shaded: bool, pack: bool) -> &'static Self {
+        static SHADES: [[Shade; 7]; 2] = [shades(false), shades(true)];
+        static NONE: Shade = Shade::new(1.0);
+        let row = &SHADES[usize::from(nether)];
+        match (shaded, pack) {
+            (false, _) => &NONE,
+            (true, true) => &row[6],
+            (true, false) => &row[face as usize],
+        }
+    }
+}
+/// `Shade`s by face, then the shader pack's.
+const fn shades(nether: bool) -> [Shade; 7] {
+    [
+        Shade::new(cardinal(nether, D::Down)),
+        Shade::new(cardinal(nether, D::Up)),
+        Shade::new(cardinal(nether, D::North)),
+        Shade::new(cardinal(nether, D::South)),
+        Shade::new(cardinal(nether, D::West)),
+        Shade::new(cardinal(nether, D::East)),
+        Shade::new(pack_flat(nether)),
+    ]
+}
+/// The mean of a corner's four shades by which of them are dark
+/// ([`AoInfo::corner`]), added in vanilla's order.
+const CORNER_BRIGHTNESS: [f32; 16] = {
+    const fn shade(dark: usize, sample: usize) -> f32 {
+        if dark >> sample & 1 != 0 { 0.2 } else { 1.0 }
+    }
+    let mut out = [0.0; 16];
+    let mut i = 0;
+    while i < 16 {
+        out[i] = (shade(i, 0) + shade(i, 1) + shade(i, 2) + shade(i, 3)) * 0.25;
+        i += 1;
+    }
+    out
+};
 // SizeInfo indices into the face shape.
 const DOWN: u8 = 0;
 const UP: u8 = 1;
@@ -343,9 +448,6 @@ const ADJACENCY: [Adjacency; 6] = [
     adjacency(D::West),
     adjacency(D::East),
 ];
-fn shape(positions: &[[f32; 3]; 4], face: D, full: bool) -> QuadShape {
-    QuadShape::new(positions, face, full)
-}
 /// `prepareQuadFlat` for a quad without a cull face: light from the
 /// neighbour when the quad is flush with the face (cubic), else from the block
 /// itself. `shape` is the quad's baked [`QuadShape`].
@@ -356,7 +458,11 @@ pub(super) fn flat_shaped(
     face: D,
     shape: &QuadShape,
 ) -> u32 {
-    let at = if shape.cubic { step(pos, face) } else { pos };
+    let at = if shape.cubic(own.full) {
+        step(pos, face)
+    } else {
+        pos
+    };
     coords(pad, own, at)
 }
 /// Where `tesselateFlat` reads the light of a quad of a block at `pos`: the
@@ -372,7 +478,7 @@ pub(super) fn flat_position(
 ) -> [i32; 3] {
     match cull {
         Some(d) => step(pos, d),
-        None if shape(positions, face, full).cubic => step(pos, face),
+        None if QuadShape::new(positions, face).cubic(full) => step(pos, face),
         None => pos,
     }
 }
@@ -423,8 +529,15 @@ const SAMPLES: [Samples; 6] = [
 ];
 trait AoTable: Copy {
     type Entry: Copy;
+    /// What a corner's four shades come to: enough for its brightness and grey level.
+    type Corner: Copy;
     fn state_at(self, pad: &Padded, i: usize) -> Self::Entry;
-    fn shade(entry: Self::Entry) -> f32;
+    /// A corner's four samples, in the order vanilla adds their shades.
+    fn corner(samples: [Self::Entry; 4]) -> Self::Corner;
+    /// The mean of the four shades.
+    fn brightness(corner: Self::Corner) -> f32;
+    /// `ARGB.gray` of that mean, scaled by the face's shade.
+    fn gray(corner: Self::Corner, shade: &Shade) -> i32;
     fn permeable(entry: Self::Entry) -> bool;
     fn solid(entry: Self::Entry) -> bool;
     fn coords(entry: Self::Entry, packed: u8) -> u32;
@@ -432,6 +545,7 @@ trait AoTable: Copy {
 
 impl AoTable for &[AoInfo] {
     type Entry = AoInfo;
+    type Corner = usize;
 
     #[inline]
     fn state_at(self, pad: &Padded, i: usize) -> AoInfo {
@@ -439,8 +553,19 @@ impl AoTable for &[AoInfo] {
     }
 
     #[inline]
-    fn shade(entry: AoInfo) -> f32 {
-        entry.shade()
+    fn corner(samples: [AoInfo; 4]) -> usize {
+        AoInfo::corner(samples)
+    }
+
+    #[inline]
+    fn brightness(corner: usize) -> f32 {
+        static BRIGHTNESS: [f32; 16] = CORNER_BRIGHTNESS;
+        BRIGHTNESS[corner & 15]
+    }
+
+    #[inline]
+    fn gray(corner: usize, shade: &Shade) -> i32 {
+        i32::from(shade.levels[corner & 15])
     }
 
     #[inline]
@@ -459,8 +584,9 @@ impl AoTable for &[AoInfo] {
     }
 }
 
-impl<'a> AoTable for &'a [Info] {
+impl<'a> AoTable for &'a InfoTable {
     type Entry = &'a Info;
+    type Corner = f32;
 
     #[inline]
     fn state_at(self, pad: &Padded, i: usize) -> &'a Info {
@@ -468,8 +594,18 @@ impl<'a> AoTable for &'a [Info] {
     }
 
     #[inline]
-    fn shade(entry: &'a Info) -> f32 {
-        entry.shade
+    fn corner([a, b, c, d]: [&'a Info; 4]) -> f32 {
+        (a.shade + b.shade + c.shade + d.shade) * 0.25
+    }
+
+    #[inline]
+    fn brightness(corner: f32) -> f32 {
+        corner
+    }
+
+    #[inline]
+    fn gray(corner: f32, shade: &Shade) -> i32 {
+        scale(gray(corner), shade.by)
     }
 
     #[inline]
@@ -488,6 +624,16 @@ impl<'a> AoTable for &'a [Info] {
     }
 }
 
+/// A quad's four vertices lit by [`ambient_occlusion`], by vertex index.
+pub(super) struct Lit {
+    /// Ambient occlusion brightness, before `ARGB.gray`.
+    pub brightness: [f32; 4],
+    /// `ARGB.gray(brightness)` scaled by the face's shade.
+    pub gray: [i32; 4],
+    /// Smooth light coords.
+    pub coords: [u32; 4],
+}
+
 #[inline]
 fn compute_ao<T: AoTable>(
     pad: &Padded,
@@ -496,22 +642,21 @@ fn compute_ao<T: AoTable>(
     pos: [i32; 3],
     shape: &QuadShape,
     face: D,
-) -> ([f32; 4], [u32; 4]) {
+    full: bool,
+    shade: &Shade,
+) -> Lit {
     let samples = &SAMPLES[face as usize];
+    let cubic = shape.cubic(full);
     // The block's own cell and the sample base (the neighbour when the quad is
     // cubic): every corner and diagonal is a constant step from it.
     let cell = pi(pos[0], pos[1], pos[2]) as isize;
-    let base = if shape.cubic {
-        cell + samples.step
-    } else {
-        cell
-    };
+    let base = if cubic { cell + samples.step } else { cell };
     let adjacency = &ADJACENCY[face as usize];
     let corner = |i: usize| base + samples.corners[i];
     let sample = |i: isize| {
         let i = i as usize;
         let s = table.state_at(pad, i);
-        (T::coords(s, pad.light[i]), T::shade(s))
+        (T::coords(s, pad.light[i]), s)
     };
     let (light0, shade0) = sample(corner(0));
     let (light1, shade1) = sample(corner(1));
@@ -532,50 +677,68 @@ fn compute_ao<T: AoTable>(
     let (light13, shade13) = diagonal(1, 3, p3 || p1);
     let next = (cell + samples.step) as usize;
     let next_state = table.state_at(pad, next);
-    let light_center = if shape.cubic || !T::solid(next_state) {
+    let light_center = if cubic || !T::solid(next_state) {
         T::coords(next_state, pad.light[next])
     } else {
         T::coords(own, pad.light[cell as usize])
     };
-    // When `shape.cubic` is true, `base == cell + samples.step == next`, so
-    // `next_state` is already the state at `base`.
-    let shade_center = if shape.cubic {
-        T::shade(next_state)
-    } else {
-        T::shade(own)
-    };
-    let ao = [
-        (shade3 + shade0 + shade03 + shade_center) * 0.25,
-        (shade2 + shade0 + shade02 + shade_center) * 0.25,
-        (shade2 + shade1 + shade12 + shade_center) * 0.25,
-        (shade3 + shade1 + shade13 + shade_center) * 0.25,
+    // For a cubic quad `next_state` is already the state at `base`.
+    let shade_center = if cubic { next_state } else { own };
+    let corners = [
+        T::corner([shade3, shade0, shade03, shade_center]),
+        T::corner([shade2, shade0, shade02, shade_center]),
+        T::corner([shade2, shade1, shade12, shade_center]),
+        T::corner([shade3, shade1, shade13, shade_center]),
     ];
+    let [
+        light0,
+        light1,
+        light2,
+        light3,
+        light02,
+        light03,
+        light12,
+        light13,
+    ] = lift_dark(
+        [
+            light0, light1, light2, light3, light02, light03, light12, light13,
+        ],
+        light_center,
+    );
     let blended = [
-        smooth_blend(light3, light0, light03, light_center),
-        smooth_blend(light2, light0, light02, light_center),
-        smooth_blend(light2, light1, light12, light_center),
-        smooth_blend(light3, light1, light13, light_center),
+        blend(light3, light0, light03, light_center),
+        blend(light2, light0, light02, light_center),
+        blend(light2, light1, light12, light_center),
+        blend(light3, light1, light13, light_center),
     ];
-    let mut brightness = [0f32; 4];
-    let mut light = [0u32; 4];
-    for (k, &vertex) in adjacency.remap.iter().enumerate() {
-        if shape.partial {
+    let mut lit = Lit {
+        brightness: [0.0; 4],
+        gray: [0; 4],
+        coords: [0; 4],
+    };
+    if shape.partial {
+        let ao = corners.map(T::brightness);
+        for (k, &vertex) in adjacency.remap.iter().enumerate() {
             let f = |i: usize| shape.bounds[adjacency.weights[k][i] as usize];
             let w = [f(0) * f(1), f(2) * f(3), f(4) * f(5), f(6) * f(7)];
-            brightness[vertex] =
+            let brightness =
                 (ao[0] * w[0] + ao[1] * w[1] + ao[2] * w[2] + ao[3] * w[3]).clamp(0.0, 1.0);
-            light[vertex] = weighted_blend(blended, w);
-        } else {
-            brightness[vertex] = ao[k];
-            light[vertex] = blended[k];
+            lit.brightness[vertex] = brightness;
+            lit.gray[vertex] = scale(gray(brightness), shade.by);
+            lit.coords[vertex] = weighted_blend(blended, w);
+        }
+    } else {
+        for (k, &vertex) in adjacency.remap.iter().enumerate() {
+            lit.brightness[vertex] = T::brightness(corners[k]);
+            lit.gray[vertex] = T::gray(corners[k], shade);
+            lit.coords[vertex] = blended[k];
         }
     }
-    (brightness, light)
+    lit
 }
 
-/// `prepareQuadAmbientOcclusion`: per-vertex AO brightness (before `ARGB.gray`)
-/// and smooth light coords, by vertex index, reading the L1-resident 1-byte
-/// [`AoInfo`] table.
+/// `prepareQuadAmbientOcclusion`: per-vertex AO brightness, grey level and smooth
+/// light coords, reading the L1-resident 1-byte [`AoInfo`] table.
 pub(super) fn ambient_occlusion(
     pad: &Padded,
     ao_info: &[AoInfo],
@@ -583,21 +746,24 @@ pub(super) fn ambient_occlusion(
     pos: [i32; 3],
     shape: &QuadShape,
     face: D,
-) -> ([f32; 4], [u32; 4]) {
-    compute_ao(pad, ao_info, own, pos, shape, face)
+    full: bool,
+    shade: &Shade,
+) -> Lit {
+    compute_ao(pad, ao_info, own, pos, shape, face, full, shade)
 }
 
 /// Fallback [`ambient_occlusion`] reading full [`Info`] when any block state
 /// has a `shade` outside `{0.2, 1.0}` or `emission > 15`.
 pub(super) fn ambient_occlusion_full(
     pad: &Padded,
-    info: &[Info],
+    info: &InfoTable,
     own: &Info,
     pos: [i32; 3],
     shape: &QuadShape,
     face: D,
-) -> ([f32; 4], [u32; 4]) {
-    compute_ao(pad, info, own, pos, shape, face)
+    shade: &Shade,
+) -> Lit {
+    compute_ao(pad, info, own, pos, shape, face, own.full, shade)
 }
 
 #[cfg(test)]
@@ -656,6 +822,91 @@ mod tests {
 
     const fn packed(block: u32, sky: u32) -> u32 {
         block << 4 | sky << 20
+    }
+    /// `LightCoordsUtil.smoothBlend` sample by sample, as vanilla writes it.
+    fn vanilla_smooth_blend(mut a: u32, mut b: u32, mut c: u32, center: u32) -> u32 {
+        if center >> 20 & 15 > 2 || center >> 4 & 15 > 2 {
+            for n in [&mut a, &mut b, &mut c] {
+                if *n == 0 {
+                    *n = center;
+                } else if *n >> 20 & 15 == 0 {
+                    *n |= center & 0x00FF_0000;
+                }
+            }
+        }
+        (a + b + c + center) >> 2 & 0x00FF_00FF
+    }
+    fn smooth_blend(a: u32, b: u32, c: u32, center: u32) -> u32 {
+        let [a, b, c, ..] = lift_dark([a, b, c, 0, 0, 0, 0, 0], center);
+        blend(a, b, c, center)
+    }
+    #[test]
+    fn smooth_blend_matches_vanilla_for_every_sample_and_centre() {
+        // Block levels above 15 come from emissions outside the compact table.
+        const BLOCK: [u32; 20] = [
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 19, 100, 255,
+        ];
+        let levels = |i: u32| packed(BLOCK[(i / 16 % 20) as usize], i % 16);
+        for center in (0..320).map(levels) {
+            for i in 0..320 {
+                // Every sample in each place, beside two others that vary with it.
+                let (n, m, o) = (levels(i), levels(i * 37 + 11), levels(i * 91 + 5));
+                for [a, b, c] in [[n, m, o], [o, n, m], [m, o, n], [n, 0, n]] {
+                    assert_eq!(
+                        smooth_blend(a, b, c, center),
+                        vanilla_smooth_blend(a, b, c, center),
+                        "{a:#x} {b:#x} {c:#x} centre {center:#x}"
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn tinted_matches_a_division_per_channel() {
+        for gray in 0..256 {
+            for value in 0..256 {
+                // A different value in each channel, so a carry between lanes shows.
+                let [r, g, b] = [value, 255 - value, (value * 7 + 3) & 255];
+                let channel = |c: u32| gray * c / 255;
+                assert_eq!(
+                    tinted(gray, r << 16 | g << 8 | b),
+                    0xFF00_0000 | channel(b) << 16 | channel(g) << 8 | channel(r),
+                    "gray {gray} tint {r} {g} {b}"
+                );
+            }
+            assert_eq!(tinted(gray, 0xFF_FFFF), 0xFF00_0000 | (gray * 0x01_0101));
+            // The bits above the tint's channels are ignored.
+            assert_eq!(tinted(gray, 0xFF12_3456), tinted(gray, 0x12_3456));
+        }
+    }
+    #[test]
+    fn shade_levels_match_the_float_arithmetic() {
+        let samples = [
+            AoInfo::from_info(&test_info(3, 1.0, true, false, true)).unwrap(),
+            AoInfo::from_info(&test_info(15, 0.2, true, true, false)).unwrap(),
+        ];
+        for nether in [false, true] {
+            for face in [D::Down, D::Up, D::North, D::South, D::West, D::East] {
+                for (shaded, pack, by) in [
+                    (true, false, cardinal(nether, face)),
+                    (true, true, pack_flat(nether)),
+                    (false, false, 1.0),
+                    (false, true, 1.0),
+                ] {
+                    let shade = Shade::of(nether, face, shaded, pack);
+                    assert_eq!(shade.by.to_bits(), by.to_bits());
+                    assert_eq!(shade.gray, gray(by));
+                    for i in 0..16usize {
+                        let four = [0, 1, 2, 3].map(|bit| samples[i >> bit & 1]);
+                        let [a, b, c, d] = four.map(AoInfo::shade);
+                        let mean = (a + b + c + d) * 0.25;
+                        let corner = <&[AoInfo]>::corner(four);
+                        assert_eq!(<&[AoInfo]>::brightness(corner).to_bits(), mean.to_bits());
+                        assert_eq!(<&[AoInfo]>::gray(corner, shade), scale(gray(mean), by));
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn smooth_blend_replaces_dark_samples_with_the_centre() {
@@ -764,17 +1015,48 @@ mod tests {
             [1.0, 1.0, 1.0],
             [1.0, 1.0, 0.0],
         ];
-        let s = shape(&full_top, D::Up, false);
-        assert!(s.cubic && !s.partial);
+        let s = QuadShape::new(&full_top, D::Up);
+        assert!(s.cubic(false) && !s.partial);
         let slab_top = full_top.map(|[x, _, z]| [x, 0.5, z]);
-        let s = shape(&slab_top, D::Up, false);
-        assert!(!s.cubic && !s.partial);
-        assert!(shape(&slab_top, D::Up, true).cubic);
+        let s = QuadShape::new(&slab_top, D::Up);
+        assert!(!s.cubic(false) && !s.partial);
+        assert!(s.cubic(true));
         let small = slab_top.map(|[x, y, z]| [x * 0.5, y, z]);
-        let s = shape(&small, D::Up, false);
+        let s = QuadShape::new(&small, D::Up);
         assert!(s.partial);
         assert_eq!(s.bounds[EAST as usize], 0.5);
         assert_eq!(s.bounds[FLIP_EAST as usize], 0.5);
+    }
+
+    #[test]
+    fn flat_light_requires_a_plane_even_on_a_full_block() {
+        let pos = [5, 6, 7];
+        for (face, axis, edge, threshold, neighbour) in [
+            (D::Down, 1, 0.0, 0.0001, [5, 5, 7]),
+            (D::Up, 1, 1.0, 0.9999, [5, 7, 7]),
+            (D::North, 2, 0.0, 0.0001, [5, 6, 6]),
+            (D::South, 2, 1.0, 0.9999, [5, 6, 8]),
+            (D::West, 0, 0.0, 0.0001, [4, 6, 7]),
+            (D::East, 0, 1.0, 0.9999, [6, 6, 7]),
+        ] {
+            let plane = |depth| {
+                [[0., 0.], [1., 0.], [1., 1.], [0., 1.]].map(|[a, b]| {
+                    let mut p = [depth, a, b];
+                    p.swap(0, axis);
+                    p
+                })
+            };
+            let flush = plane(edge);
+            let inset = plane(threshold);
+            let mut sloped = flush;
+            sloped[0][axis] = 0.5;
+            for full in [false, true] {
+                let light = |quad| flat_position(pos, quad, face, None, full);
+                assert_eq!(light(&flush), neighbour);
+                assert_eq!(light(&inset), if full { neighbour } else { pos });
+                assert_eq!(light(&sloped), pos);
+            }
+        }
     }
 
     fn test_info(emission: u8, shade: f32, permeable: bool, solid: bool, emissive: bool) -> Info {
@@ -801,6 +1083,8 @@ mod tests {
             blocks_flow: false,
             ice: false,
             opaque_ice: false,
+            small_plant: false,
+            roots: false,
             sturdy: 0,
             face: [0; 6],
             cover: [0.0; 6],
@@ -1006,31 +1290,45 @@ mod tests {
             let own_id = pad.blocks[pi(pos[0], pos[1], pos[2])] as usize;
             for (face, full_quad, partial_quad) in face_quads {
                 for quad in [full_quad, partial_quad] {
+                    let quad_shape = QuadShape::new(&quad, face);
                     for full in [false, true] {
-                        let quad_shape = shape(&quad, face, full);
-                        let (fast_b, fast_l) = ambient_occlusion(
+                        infos[own_id].full = full;
+                        let shade = Shade::of(false, face, true, false);
+                        let fast = ambient_occlusion(
                             &pad,
                             &ao_table,
                             ao_table[own_id],
                             pos,
                             &quad_shape,
                             face,
+                            full,
+                            shade,
                         );
-                        let (full_b, full_l) = ambient_occlusion_full(
+                        let slow = ambient_occlusion_full(
                             &pad,
-                            &infos,
+                            &InfoTable::from(infos.clone()),
                             &infos[own_id],
                             pos,
                             &quad_shape,
                             face,
+                            shade,
                         );
                         assert_eq!(
-                            fast_b.map(f32::to_bits),
-                            full_b.map(f32::to_bits),
+                            fast.brightness.map(f32::to_bits),
+                            slow.brightness.map(f32::to_bits),
                             "brightness mismatch at {pos:?} {face:?} full={full}"
                         );
                         assert_eq!(
-                            fast_l, full_l,
+                            fast.gray, slow.gray,
+                            "grey level mismatch at {pos:?} {face:?} full={full}"
+                        );
+                        assert_eq!(
+                            slow.gray,
+                            slow.brightness.map(|b| scale(gray(b), shade.by)),
+                            "grey level at {pos:?} {face:?} full={full}"
+                        );
+                        assert_eq!(
+                            fast.coords, slow.coords,
                             "light mismatch at {pos:?} {face:?} full={full}"
                         );
                     }
@@ -1060,9 +1358,17 @@ mod tests {
             [1.0, 1.0, 1.0],
             [1.0, 1.0, 0.0],
         ];
-        let quad_shape = shape(&full_top, D::Up, true);
-        let (brightness, _) =
-            ambient_occlusion_full(&pad, &infos, &infos[0], [4, 4, 4], &quad_shape, D::Up);
+        let quad_shape = QuadShape::new(&full_top, D::Up);
+        let brightness = ambient_occlusion_full(
+            &pad,
+            &InfoTable::from(infos.to_vec()),
+            &infos[0],
+            [4, 4, 4],
+            &quad_shape,
+            D::Up,
+            Shade::of(false, D::Up, true, false),
+        )
+        .brightness;
         // The two East vertices average (1.0 + 0.5 + 1.0 + 1.0) * 0.25 = 0.875;
         // the two West vertices stay 1.0.
         assert_eq!(brightness, [1.0, 1.0, 0.875, 0.875]);

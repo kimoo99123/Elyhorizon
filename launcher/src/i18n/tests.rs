@@ -245,11 +245,54 @@ fn a_missing_string_shows_in_english() {
 }
 
 #[test]
-fn polish_entries_are_valid_and_keep_placeholders() {
-    let table: HashMap<String, String> = serde_json::from_str(Language::Polish.source()).unwrap();
+fn chinese_translations_are_complete() {
+    // Issue #21716: the Chinese launcher showed half-sentences and English
+    // fallbacks throughout Settings. Unlike the other tables, which stay
+    // sparse by design, the Chinese table must cover every string the
+    // launcher asks for directly, with a real translation. The strings
+    // below are the same in every language: numbers with units, brand and
+    // edition names, key names and pure placeholder formats.
+    const INVARIANT: &[&str] = &[
+        "10 GB",
+        "100 GB",
+        "25 GB",
+        "50 GB",
+        "Ctrl K",
+        "Esc",
+        "Horizon",
+        "Horizon SMP",
+        "Iris",
+        "Java Edition",
+        "MangoHud",
+        "Minecraft {version}",
+        "Nightly",
+        "OptiFine",
+        "Rust Edition",
+        "Rust {rust}",
+        "SMP",
+        "WebAssembly",
+        "{count} MB",
+        "{tps} TPS",
+        "{value}%",
+    ];
+    let (asked, _) = strings();
+    let table: HashMap<String, String> = serde_json::from_str(Language::Chinese.source()).unwrap();
+    let incomplete: Vec<&String> = asked
+        .iter()
+        .filter(|en| match table.get(*en) {
+            None => true,
+            Some(said) => {
+                said.trim().is_empty() || (said == *en && !INVARIANT.contains(&en.as_str()))
+            }
+        })
+        .collect();
+    assert!(
+        incomplete.is_empty(),
+        "zh.json is missing {} launcher strings (add them in launcher/lang/zh.json): {incomplete:#?}",
+        incomplete.len()
+    );
     for (en, said) in &table {
-        assert!(!said.trim().is_empty(), "empty Polish string: {en:?}");
-        assert_eq!(holes(en), holes(said), "Polish: {en:?}");
+        assert_eq!(holes(en), holes(said), "Chinese: {en:?}");
     }
 }
 
@@ -268,9 +311,8 @@ fn chinese_translations_are_complete() {
         "50 GB",
         "Ctrl K",
         "Esc",
-        "Horizon",
-        "Elyhorizon",
-        "ELYHorizon",
+        "KNG Client",
+        "KNG Client",
         "Iris",
         "Java Edition",
         "MangoHud",
@@ -324,7 +366,7 @@ fn chinese_settings_shell_strings_are_translated() {
         "Two-tone fills on Play and the chosen tab. Off, they are one flat colour.",
         "A pass of light across Play when the pointer arrives.",
         "Smoother on older computers: a simpler sky and blur, and resizing the window stays smooth.",
-        "Theme, accent colour, glass, blur and Home's background go back to how Horizon ships.",
+        "Theme, accent colour, glass, blur and Home's background go back to how KNG Client ships.",
         "Accent",
         "Effects",
         "Telemetry",

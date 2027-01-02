@@ -1,8 +1,7 @@
 # Registered raw custom payload transport
 
-This is the raw transport below the typed payload work in arismoko/horizon#813, implementing
-arismoko/horizon#2882. The codec prerequisite is arismoko/horizon#2951. Names and contracts are based on
-NeoForge 26.3's public payload API and the room's written clean-room specification;
+This is the raw transport below the typed payload layer. Names and contracts are based on
+NeoForge 26.3's public payload API and Horizon's written clean-room specification;
 no NeoForge implementation source was read by this implementation's author.
 
 ## One transport and one registration boundary
@@ -11,8 +10,8 @@ Replace the legacy envelope transport, its broadcast hooks, old send methods, br
 30,000-byte envelope bound and 32-message counters outright. Application packets
 use their declared namespaced custom-payload channel and exact opaque body bytes.
 There is no Horizon application envelope and no second path for typed payloads.
-Attachment synchronization rides this transport as an engine declaration (arismoko/horizon#813 step 4a;
-see the typed-payload design note).
+Attachment synchronization rides this transport as an engine declaration (see
+[typed-payloads.md](mod-api/typed-payloads.md)).
 
 Registration runs in dependency order during mod loading. `PayloadRegistrar`
 provides play, configuration and common registrations, each ToClient, ToServer or
@@ -105,14 +104,30 @@ calls refuse immediately rather than waiting. This is the caller's contract, not
 queueing performed by the handler itself; it adds no detached retry worker.
 
 Busy retries retain the existing 16 MiB physical ingress reservations across work
-and main-thread moves. One connection-owned receiving turn spans MAIN root
-publication or rollback. Pooled server receivers retry on their existing tick;
-dedicated client and configuration receivers use timed condition-variable wakes,
-so progress requires neither another network frame nor a detached worker.
+and main-thread moves. On the client, a play MAIN payload holds its connection-owned
+receiving turn until its event is published to the ordered main queue and then
+releases it: the main queue keeps later gameplay and MAIN inputs behind that
+handler's root transaction, and the ingress budget bounds payloads queued ahead of
+it. In server play, MAIN roots follow each other into the player's ordered inbox
+without waiting for the one before to finish, at most 64 of a connection and 256 KiB
+at once (a single larger one goes alone), because players share the LAN host inbox. A
+NETWORK handler runs once everything received before it has been handed over, without
+waiting for the MAIN roots to run, as on the client and in NeoForge. While a payload
+waits on the connection, the player's own packets received after it wait behind it,
+charged to the game's queue from the start. An export fence lifts the limit for what came
+before it, because the export grants the next tick only once the fence is echoed.
+Configuration MAIN payloads keep the receiving turn until their handlers finish: their
+batch has no ordered per-connection inbox. A Busy retry deferred on the connection also
+keeps the turn at the head until it completes; one refused on the main thread goes back
+to the head of its player's inbox, follows the player into another region, and is tried
+again each tick.
+Pooled server receivers retry on their existing tick; dedicated client and
+configuration receivers use timed condition-variable wakes, so progress requires
+neither another network frame nor a detached worker.
 
-## Acceptance and the amendment to arismoko/horizon#813
+## Acceptance and amendment to the typed-payload design
 
-Replace arismoko/horizon#813's proposed 32-per-tick cap and its “33 sends” acceptance row: vanilla
+Replace the originally proposed 32-per-tick cap and its “33 sends” acceptance row: vanilla
 has no such cap. The replacement checks byte-bounded pressure, explicit local
 Backpressure, bounded flood memory and progress for more than 32 legal messages.
 Its registered-body limit wording must distinguish discard limits from the actual
@@ -126,9 +141,10 @@ exercise the real transport. Measure allocations for a 1 MiB wasm transfer; do n
 claim zero-copy across Wire. The author supplies prepared-data self-check evidence;
 review is static. The lane lead separately orders independent network test commands.
 
-The `wasm-mods` fixture job runs
-`game::payload_transport::wasm_config_tests::compiled_guest_runs_on_configuration_connection_thread`
-by exact name and requires one passing test. It loads this run's compiled fixture,
+With the compiled wasm fixture, set `HORIZON_TEST_RESOURCES`, `HORIZON_WASM_FIXTURE` and
+`HORIZON_WASM_STD`, then run the ignored test by exact name and require one passing test:
+`cargo test -p horizon-client --lib -- --ignored --exact game::payload_transport::wasm_config_tests::compiled_guest_runs_on_configuration_connection_thread`.
+It loads this run's compiled fixture,
 negotiates payloads over TCP with the actual LAN connection, and holds known packs
 and the serving Game thread while requiring two transformed, guest-counted replies.
 This keeps dispatch in CONFIGURATION on `horizon-lan-conn`, before the Play I/O pool:

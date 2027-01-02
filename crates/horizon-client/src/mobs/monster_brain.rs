@@ -11,7 +11,7 @@
 //! seeded when the brain is built.
 use super::{
     Mob, MobEvent, MobWorld, Species, Who,
-    brain::{Timed, living_near},
+    brain::{Timed, block_of, dist_sqr, living_near_into, pos, same_path, tracker, who},
     goals::Cx,
     path::Path,
     villager_brain::{NEVER, Slot, Tracker, Visible, WalkTarget, compute_path, reached},
@@ -210,7 +210,7 @@ pub fn tick(m: &mut Mob, w: &MobWorld, level: &mut DamageLevel<'_>, events: &mut
         init(m, seed);
     }
     mem(m).tick();
-    tick_sensors(m, w);
+    tick_sensors(m, w, events);
     let mut list = std::mem::take(&mut brain_mut(m).list);
     let mut cx = Bx {
         w,
@@ -288,7 +288,7 @@ fn hurt_by_entity(m: &Mob, w: &MobWorld) -> Option<Who> {
 
 // ---- Sensors ------------------------------------------------------------
 
-fn tick_sensors(m: &mut Mob, w: &MobWorld) {
+fn tick_sensors(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     for i in 0..brain_mut(m).sensors.len() {
         let (kind, fire) = {
             let s = &mut brain_mut(m).sensors[i];
@@ -306,7 +306,7 @@ fn tick_sensors(m: &mut Mob, w: &MobWorld) {
         match kind {
             Sensor::NearestLiving => sense_living(m, w),
             Sensor::HurtBy => sense_hurt(m, w),
-            Sensor::NearestPlayers => sense_players(m, w),
+            Sensor::NearestPlayers => sense_players(m, w, events),
             Sensor::BreezeAttack => {
                 sense_living(m, w);
                 sense_breeze_attack(m, w);
@@ -317,13 +317,21 @@ fn tick_sensors(m: &mut Mob, w: &MobWorld) {
 /// `NearestLivingEntitySensor`: everything alive within the follow range,
 /// nearest first.
 fn sense_living(m: &mut Mob, w: &MobWorld) {
-    let list = living_near(m, w);
+    // Borrow the buffers back from the two independent memories. Only
+    // visibility decisions expire on every scan, not their storage.
+    let mut visible = mem(m)
+        .visible_mobs
+        .get_mut()
+        .map(std::mem::take)
+        .unwrap_or_default();
+    visible.cache.clear();
+    living_near_into(m, w, &mut visible.list);
     let mm = mem(m);
-    mm.mobs.set_list(list.clone());
-    mm.visible_mobs.set(Visible {
-        list,
-        cache: Vec::new(),
-    });
+    let mut mobs = mm.mobs.get_mut().map(std::mem::take).unwrap_or_default();
+    mobs.clear();
+    mobs.extend_from_slice(&visible.list);
+    mm.mobs.set_list(mobs);
+    mm.visible_mobs.set(visible);
 }
 /// `HurtBySensor`: the last damage (forgotten 40 ticks after) and who did it.
 fn sense_hurt(m: &mut Mob, w: &MobWorld) {
@@ -349,34 +357,51 @@ fn sense_hurt(m: &mut Mob, w: &MobWorld) {
     }
 }
 /// `Sensor.isEntityTargetable`: `TargetingConditions.forNonCombat()` within
-/// the follow range, in sight.
+/// the follow range, in sight. The range is scaled by the target's
+/// visibility, except for the body's current `ATTACK_TARGET`, which is
+/// tested with invisibility testing ignored.
 fn targetable(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
     let range = m.attrs.follow_range;
+    let current = mem_ref(m).attack_target.value() == Some(who);
     match who {
+        Who::Player if current => m.can_see_player_ignoring_visibility(w, range),
         Who::Player => m.can_see_player(w, range),
         Who::Mob(id) => {
             let Some(s) = w.seen(id) else { return false };
-            s.alive && m.distance_sqr(s.position) <= range * range && m.sees(w, who)
+            let reach = if current {
+                range.max(2.0).powi(2)
+            } else {
+                w.reach_sqr(id, m, range)
+            };
+            s.alive && m.distance_sqr(s.position) <= reach && m.sees(w, who)
         }
     }
 }
 /// `LivingEntity.canAttack` with the species' own rule (`Breeze.canAttack`:
-/// players and iron golems only).
+/// players and iron golems only). The target side is
+/// `LivingEntity.canBeSeenAsEnemy` (`Player` adds the abilities'
+/// invulnerable flag; the entity flag/window is `PlayerView`'s / `Seen`'s
+/// `invulnerable`), and `Mob.asValidTarget` never stores a ghast: the
+/// sensor's `forCombat` test and the `ATTACK_TARGET` retention ask this,
+/// as the goal path's `valid_target` already does.
 fn can_attack(m: &Mob, w: &MobWorld, who: Who) -> bool {
     match who {
-        Who::Player => w
-            .selected_player()
-            .is_some_and(|p| p.alive && !p.creative && !p.spectator),
+        Who::Player => w.selected_player().is_some_and(|p| {
+            p.alive && !p.invulnerable && !p.creative && !p.spectator && !p.hidden
+        }),
         Who::Mob(id) => {
             let Some(s) = w.seen(id) else { return false };
             s.alive
                 && !s.playing_dead
+                && !s.invulnerable
+                && s.species != Species::Ghast
                 && (m.species() != Species::Breeze || s.species == Species::IronGolem)
         }
     }
 }
 /// `Sensor.isEntityAttackable`: `TargetingConditions.forCombat()` within the
-/// follow range, in sight.
+/// follow range, in sight, scaled by the target's visibility except for the
+/// current `ATTACK_TARGET`, which ignores invisibility testing.
 fn attackable(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
     // The current ATTACK_TARGET is tested with ignoreInvisibilityTesting.
     let current = mem_ref(m).attack_target.value() == Some(who);
@@ -389,7 +414,12 @@ fn attackable(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
         Who::Player => m.can_target_player(w, range, true),
         Who::Mob(id) => {
             let Some(s) = w.seen(id) else { return false };
-            m.distance_sqr(s.position) <= range * range && m.sees(w, who)
+            let reach = if current {
+                range.max(2.0).powi(2)
+            } else {
+                w.reach_sqr(id, m, range)
+            };
+            m.distance_sqr(s.position) <= reach && m.sees(w, who)
         }
     }
 }
@@ -411,9 +441,16 @@ fn visible_test(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
 }
 /// `NearestVisibleLivingEntities.findClosest`.
 fn find_closest(m: &mut Mob, w: &MobWorld, filter: impl Fn(&Mob, Who) -> bool) -> Option<Who> {
-    let list = mem_ref(m).visible_mobs.get()?.list.clone();
-    list.into_iter()
-        .find(|&who| filter(m, who) && visible_test(m, w, who))
+    // By index, copying each `Who` out, instead of cloning the list (the
+    // visibility cache is filled as it goes); same order, same first match.
+    let n = mem_ref(m).visible_mobs.get()?.list.len();
+    for i in 0..n {
+        let who = mem_ref(m).visible_mobs.get()?.list[i];
+        if filter(m, who) && visible_test(m, w, who) {
+            return Some(who);
+        }
+    }
+    None
 }
 /// `NearestVisibleLivingEntities.contains(entity)`.
 fn visible_contains(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
@@ -423,44 +460,48 @@ fn visible_contains(m: &mut Mob, w: &MobWorld, who: Who) -> bool {
         .is_some_and(|v| v.list.contains(&who));
     listed && visible_test(m, w, who)
 }
-/// `PlayerSensor`.
-fn sense_players(m: &mut Mob, w: &MobWorld) {
+/// `PlayerSensor`, over every player of the level (`MobWorld::sense_players`).
+fn sense_players(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     let range = m.attrs.follow_range;
-    let near = w
-        .selected_player()
-        .is_some_and(|p| !p.spectator && m.distance_sqr(p.position) < range * range);
-    let players: Vec<Who> = if near { vec![Who::Player] } else { vec![] };
-    let visible: Vec<Who> = players
-        .iter()
-        .copied()
-        .filter(|&p| targetable(m, w, p))
-        .collect();
-    let attackable: Vec<Who> = visible
-        .iter()
-        .copied()
-        .filter(|&p| attackable(m, w, p))
-        .collect();
+    let found = w.sense_players(
+        m,
+        range,
+        true,
+        events,
+        |m, w| targetable(m, w, Who::Player),
+        |m, w| attackable(m, w, Who::Player),
+    );
+    let player = |on: bool| on.then_some(Who::Player);
     let mm = mem(m);
-    mm.nearest_players.set_list(players);
-    mm.nearest_visible_player.set_opt(visible.first().copied());
+    mm.nearest_players
+        .set_list(player(found.near).into_iter().collect());
+    mm.nearest_visible_player.set_opt(player(found.visible));
     mm.nearest_visible_targetable_players
-        .set_list(attackable.clone());
+        .set_list(player(found.attackable).into_iter().collect());
     mm.nearest_visible_targetable_player
-        .set_opt(attackable.first().copied());
+        .set_opt(player(found.attackable));
 }
 /// `BreezeAttackEntitySensor`: the nearest living entity (not a creative or
 /// spectator player) it may attack.
 fn sense_breeze_attack(m: &mut Mob, w: &MobWorld) {
-    let list = mem_ref(m).mobs.value().unwrap_or_default();
-    let found = list.into_iter().find(|&who| {
+    // By index over the living list instead of cloning it; same first match.
+    let n = mem_ref(m).mobs.get().map_or(0, |l| l.len());
+    let mut found = None;
+    for i in 0..n {
+        let Some(who) = mem_ref(m).mobs.get().map(|l| l[i]) else {
+            break;
+        };
         let shown = match who {
             Who::Player => w
                 .selected_player()
-                .is_some_and(|p| !p.creative && !p.spectator),
+                .is_some_and(|p| !p.creative && !p.spectator && !p.hidden),
             Who::Mob(_) => true,
         };
-        shown && attackable(m, w, who)
-    });
+        if shown && attackable(m, w, who) {
+            found = Some(who);
+            break;
+        }
+    }
     mem(m).nearest_attackable.set_opt(found);
 }
 
@@ -593,7 +634,7 @@ impl B {
             B::RunOne(g) => g.try_start(m, cx),
             B::Mod(e) => e.try_start(m, cx.w, cx.level.random(), cx.now),
             B::Swim { t, creaking } => {
-                if *creaking && !super::creaking::can_move(m) || !swim_condition(m) {
+                if *creaking && !super::creaking::can_move(m) || !m.floats() {
                     return false;
                 }
                 t.begin(cx.level.random(), cx.now);
@@ -632,10 +673,13 @@ impl B {
                     mem(m).path.set_opt(path.clone());
                     m.nav_move_to_path(cx.w, path.clone(), f64::from(*speed));
                     if *slide {
-                        // SlideToTargetSink.start
-                        let at = m.center();
-                        cx.events
-                            .push(MobEvent::Sound("entity.breeze.slide", at, 1.0, 1.0));
+                        // SlideToTargetSink.start: `body.playSound(BREEZE_SLIDE)`,
+                        // nothing from a silent breeze.
+                        if !m.silent {
+                            let at = m.center();
+                            cx.events
+                                .push(MobEvent::Sound("entity.breeze.slide", at, 1.0, 1.0));
+                        }
                         super::breeze::set_pose(m, super::breeze::SLIDING);
                     }
                     return true;
@@ -801,9 +845,7 @@ impl B {
                     return false;
                 }
                 let w = cx.w;
-                let in_reach = w
-                    .target_info(target)
-                    .is_some_and(|t| m.within_melee_range(w, &t));
+                let in_reach = within_attack_range(m, w, target);
                 if !super::creaking::can_move(m) || !in_reach || !visible_contains(m, w, target) {
                     return false;
                 }
@@ -947,17 +989,17 @@ impl B {
             | B::SetWalkTargetFromAttackTarget(r)
             | B::MeleeAttack(r) => *r = false,
             B::Swim { t, .. } => {
-                if now > t.end || !swim_condition(m) {
+                if now > t.end || !m.floats() {
                     self.do_stop(m, cx);
                 } else if m.random.next_float() < 0.8 {
                     m.ai.jump = true;
                 }
             }
             B::LookAtTargetSink(t) => {
-                let visible = match mem(m).look_target.value() {
-                    Some(look) => tracker_visible(m, cx.w, look),
-                    None => false,
-                };
+                let visible = mem(m)
+                    .look_target
+                    .value()
+                    .is_some_and(|look| tracker_visible(m, cx.w, look));
                 if now > t.end || !visible {
                     self.do_stop(m, cx);
                 } else if let Some(at) = mem(m).look_target.value().and_then(|l| l.position(cx.w)) {
@@ -981,17 +1023,18 @@ impl B {
                     self.do_stop(m, cx);
                     return;
                 }
-                let new_path = m.ai.nav.path.clone();
-                if !same_path(path.as_ref(), new_path.as_ref()) {
+                let has_nav_path = m.ai.nav.path.is_some();
+                if !same_path(path.as_ref(), m.ai.nav.path.as_ref()) {
+                    let new_path = m.ai.nav.path.clone();
                     *path = new_path.clone();
-                    mem(m).path.set_opt(new_path.clone());
+                    mem(m).path.set_opt(new_path);
                 }
-                if new_path.is_some()
+                if has_nav_path
                     && let Some(last) = *last_target
                     && let Some(walk) = mem(m).walk_target.value()
                     && let Some(now_target) = walk.target.block(cx.w)
                 {
-                    let d = manhattan_sq(now_target, last);
+                    let d = dist_sqr(now_target, last);
                     if d > 4 && compute_path(m, cx.w, cx.now, &walk, path, speed, cant_reach) {
                         *last_target = Some(now_target);
                         mem(m).path.set_opt(path.clone());
@@ -1095,28 +1138,6 @@ impl B {
     }
 }
 
-fn manhattan_sq(a: [i32; 3], b: [i32; 3]) -> i64 {
-    let d = [
-        i64::from(a[0] - b[0]),
-        i64::from(a[1] - b[1]),
-        i64::from(a[2] - b[2]),
-    ];
-    d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
-}
-fn same_path(a: Option<&Path>, b: Option<&Path>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(a), Some(b)) => a.nodes == b.nodes && a.target == b.target,
-        _ => false,
-    }
-}
-fn block_of(p: Vec3) -> [i32; 3] {
-    [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32]
-}
-/// `Swim`: deeper than the jump threshold, or in lava.
-fn swim_condition(m: &Mob) -> bool {
-    m.floats()
-}
 /// `PositionTracker.isVisibleBy`.
 fn tracker_visible(m: &mut Mob, w: &MobWorld, t: Tracker) -> bool {
     match t {
@@ -1358,6 +1379,7 @@ fn long_jump_tick(m: &mut Mob, cx: &mut Bx) {
         let v = target.and_then(|t| {
             super::breeze::optimal_jump_vector(
                 m,
+                cx.w,
                 Vec3::new(
                     f64::from(t[0]) + 0.5,
                     f64::from(t[1]),
@@ -1409,28 +1431,15 @@ fn sorted(mut v: Vec<(i32, Act, B)>) -> Vec<Entry> {
 /// The parts' behaviors for this brain (arismoko/horizon#824): each joins the list with its
 /// activity and priority, refused where this brain has no such activity.
 fn attach_behaviors(mob_id: &str, list: &mut Vec<Entry>) {
-    struct Reg<'a> {
-        list: &'a mut Vec<Entry>,
-        mob_id: &'a str,
-    }
-    impl mod_api::BehaviorRegistrarBackend for Reg<'_> {
-        fn add_behavior(
-            &mut self,
-            r: mod_api::RegisteredBehavior,
-        ) -> Result<(), mod_api::BehaviorRefusal> {
-            let act = act_of(r.activity)?;
-            self.list.push(Entry {
-                prio: r.priority,
-                act,
-                b: B::Mod(super::mod_behaviors::ModBehavior::new(r)),
-            });
-            Ok(())
-        }
-        fn mob_id(&self) -> &str {
-            self.mob_id
-        }
-    }
-    super::mod_behaviors::attach(mob_id, &mut Reg { list, mob_id });
+    super::mod_behaviors::attach_with(mob_id, |r| {
+        let act = act_of(r.activity)?;
+        list.push(Entry {
+            prio: r.priority,
+            act,
+            b: B::Mod(super::mod_behaviors::ModBehavior::new(r)),
+        });
+        Ok(())
+    });
 }
 
 /// This brain's slot for a mod-api activity.
@@ -1564,26 +1573,6 @@ fn creaking_packages(seed: i64) -> Vec<Entry> {
 
 // ---- The probe's view ---------------------------------------------------
 
-fn who(w: Who) -> String {
-    match w {
-        Who::Player => "player".into(),
-        Who::Mob(id) => format!("e{id}"),
-    }
-}
-fn pos(p: [i32; 3]) -> String {
-    format!("{},{},{}", p[0], p[1], p[2])
-}
-fn tracker(t: Tracker) -> String {
-    match t {
-        Tracker::Entity(e, _) => who(e),
-        Tracker::Block(p) => pos(p),
-        Tracker::Point(v) => pos([
-            v[0].floor() as i32,
-            v[1].floor() as i32,
-            v[2].floor() as i32,
-        ]),
-    }
-}
 /// The active activities and the memories with values, as the mob AI
 /// oracle prints them.
 pub fn describe(m: &Mob) -> Option<(String, String)> {

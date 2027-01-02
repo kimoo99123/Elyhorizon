@@ -8,7 +8,8 @@ ticking frozen, one position a stepped tick (`walk`). A cow, an item and an armo
 
 After each case the sensor's `last_vibration_frequency` and phase (and the shrieker's state) are read with commands.
 A player hurt on each floor is the positive control: the same sensor hears it, so a silent sensor on wool is the
-dampening (VibrationSystem.User.isValidVibration) and not an occluded signal.
+dampening (VibrationSystem.User.isValidVibration) and not an occluded signal. A creative player also breaks a stone,
+a wool and a carpet block beside the sensor (`dig`): the broken block's state is what dampens it (#25231).
 
 Each case is compared on its own. KNOWN lists the cases Horizon still gets wrong and why; one that matches again is
 reported, and should leave the list.
@@ -26,16 +27,18 @@ import time
 
 try:
     from . import fast_bins, lab, test_rust_parity as base
+    from .paired_captures import stop_server
     from .test_dedicated_server_parity import Server, game_time, wait_ticks
-    from .test_locator_bar_parity import ClientOutput, generate_world
-    from .test_server_knockback_parity import SYNC_TIMEOUT, frozen, left, server_dir
+    from .test_locator_bar_parity import generate_world
+    from .test_server_knockback_parity import SYNC_TIMEOUT, frozen, left, run_pair, script_client, server_dir, wait_step
 except ImportError:
     import fast_bins
     import lab
     import test_rust_parity as base
+    from paired_captures import stop_server
     from test_dedicated_server_parity import Server, game_time, wait_ticks
-    from test_locator_bar_parity import ClientOutput, generate_world
-    from test_server_knockback_parity import SYNC_TIMEOUT, frozen, left, server_dir
+    from test_locator_bar_parity import generate_world
+    from test_server_knockback_parity import SYNC_TIMEOUT, frozen, left, run_pair, script_client, server_dir, wait_step
 
 NAME = 'server-wool-vibration-parity'
 KNOWN = {}
@@ -108,7 +111,8 @@ def arena(floor):
     # item-carpet and item-slab flaked on vanilla's side, 2026-11-07). The second /kill removes the items, and 25
     # server ticks let the corpse go before the arena changes.
     return ['step setup', 'cmd Alice time set 1000', 'cmd Alice kill @e[type=!player]', 'cmd Alice kill @e[type=item]',
-            'ticks 25',
+            # Drain the previous case faster, then restore real time before setting up movement.
+            'cmd Alice tick rate 80', 'ticks 25', 'cmd Alice tick rate 20',
             'cmd Alice fill -3 -61 -3 8 -61 5 minecraft:stone', 'cmd Alice fill -3 -60 -3 8 -57 5 minecraft:air',
             *[f'cmd Alice {command}' for command in FLOORS[floor][1]]]
 
@@ -164,7 +168,8 @@ def entity_case(case, floor, summon):
 
 
 STEPPED = set()  # the cases player_case reads tick by tick
-COW = 'minecraft:cow {pos} {{active_effects:[{{id:"minecraft:slowness",amplifier:127b,duration:1000}}]}}'
+# The cow must stay where it lands: a slowness effect given this way left it free to walk off the wool and be heard.
+COW = 'minecraft:cow {pos} {{attributes:[{{id:"minecraft:movement_speed",base:0.0d}}]}}'
 CASES = {}
 for floor_name in ('stone', 'wool', 'carpet', 'slab'):
     CASES[f'hurt-{floor_name}'] = player_case(f'hurt-{floor_name}', floor_name, 'hurt')
@@ -181,6 +186,19 @@ for floor_name in ('stone', 'wool'):
 for floor_name in ('stone-edge', 'wool-edge'):
     CASES[f'jump-{floor_name}'] = player_case(f'jump-{floor_name}', floor_name, jump)
     CASES[f'cow-{floor_name}'] = entity_case(f'cow-{floor_name}', floor_name, COW)
+
+
+# Block.playerWillDestroy posts BLOCK_DESTROY with the broken state, which isValidVibration turns away when it is in
+# dampens_vibrations (#25231): a creative player breaks the block in one action, stone being the heard control.
+DIG = (0, -60, 2)
+for block in ('stone', 'white_wool', 'white_carpet'):
+    case = f'dig-{block}'
+    CASES[case] = [*arena('stone'), 'cmd Alice gamemode creative', f'cmd Alice tp @s {START[0]} {FULL} {START[1]} 0 0',
+                   *at(START[0], FULL, True) * 3, f'cmd Alice setblock {DIG[0]} {DIG[1]} {DIG[2]} minecraft:{block}',
+                   *sensor(), 'ticks 5', f'step {case}', FREQUENCY,
+                   f'dig Alice {DIG[0]} {DIG[1]} {DIG[2]}', 'ticks 12', FREQUENCY, PHASE,
+                   f'cmd Alice execute if block {DIG[0]} {DIG[1]} {DIG[2]} minecraft:air',
+                   'step setup', 'cmd Alice gamemode survival']
 
 
 # Entity.kill emits ENTITY_DIE after removal; wool stacks dampen it at the
@@ -210,23 +228,22 @@ def position(server, timeout=2.0):
         for line in server.lines[start:]:
             if found := re.search(r'entity data: \[(.*)\]', line):
                 return [float(v.strip().rstrip('d')) for v in found.group(1).split(',')]
+        if server.eof:
+            raise AssertionError(f'{server.log_path}: server output ended while waiting for position')
         time.sleep(0.02)
     return None
 
 
-def run_side(label, server_command, client_command, build, world):
+def run_side(label, server_command, client_command, build, world, captures):
     directory = build / label
     port = server_dir(directory, world)
     out = build / f'{label}.txt'
     out.unlink(missing_ok=True)
     server = Server(server_command, directory, label)
     try:
+        captures.track(server.process, f'{label} server', server.log_path)
         server.wait_for(r'Done \(')
-        with (build / f'{label}-client.log').open('w') as log:
-            client = subprocess.Popen([*map(str, client_command), '127.0.0.1', str(port), str(out)], cwd=lab.ROOT,
-                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            output = ClientOutput(client, log, f'{label} (see {build}/{label}-client.log)')
-
+        with script_client(label, client_command, port, out, captures, 120) as (client, output):
             def sync():
                 client.stdin.write('sync Alice\n')
                 client.stdin.flush()
@@ -246,11 +263,16 @@ def run_side(label, server_command, client_command, build, world):
                 elif word == 'freeze':
                     sync()
                     server.console('tick freeze')
+                    # Speed up the frozen walk. One step still advances exactly
+                    # one world tick, including the 40 ticks after movement stops.
+                    server.console('tick rate 100')
                     clock[0] = frozen(server)
                 elif word == 'unfreeze':
                     # After the reads before it have run: `cmd` lines are only queued on the client.
                     sync()
+                    server.console('tick rate 20')
                     server.console('tick unfreeze')
+                    game_time(server)
                     sync()
                     clock[0] = None
                 elif word == 'moved':
@@ -272,31 +294,20 @@ def run_side(label, server_command, client_command, build, world):
                     if (now := game_time(server, left(deadline, failure))) != clock[0]:
                         raise AssertionError(f'{label}: the frozen clock moved from {clock[0]} to {now}')
                     server.console('tick step 1')
-                    while (now := game_time(server, left(deadline, failure))) == clock[0]:
-                        time.sleep(0.02)
-                    if now != clock[0] + 1:
-                        raise AssertionError(f'{label}: /tick step 1 moved the clock from {clock[0]} to {now}')
-                    clock[0] = now
+                    clock[0] = wait_step(server, clock[0], deadline)
                     sync()
                 else:
                     client.stdin.write(line + '\n')
                     client.stdin.flush()
-            try:
-                send('join Alice')
-                server.wait_for(r'Alice joined the game', timeout=120)
-                wait_ticks(server, 40)
-                for lines in CASES.values():
-                    for line in lines:
-                        send(line)
-                send('end')
-                client.stdin.close()
-                output.drain(120)
-                client.wait(timeout=10)
-            finally:
-                if client.poll() is None:
-                    client.kill()
+
+            send('join Alice')
+            server.wait_for(r'Alice joined the game', timeout=120)
+            wait_ticks(server, 40)
+            for lines in CASES.values():
+                for line in lines:
+                    send(line)
     finally:
-        server.stop()
+        stop_server(server, captures)
     if not out.exists():
         raise AssertionError(f'{label}: the client wrote no transcript (see {build}/{label}-client.log)')
     return out.read_text(encoding='utf-8').splitlines()
@@ -393,10 +404,11 @@ def main():
     horizon_server = [binary, '--resources', lab.RESOURCES, '--dedicated', '--nogui']
     client = ['java', '-Xmx1g', '-cp', str(classes) + os.pathsep + dependencies, 'dev.horizonlab.parity.KnockbackClient']
 
-    world = generate_world(vanilla_server, build)
+    world = generate_world(vanilla_server, build, share=True)
     vanilla_problems, horizon_problems = {}, {}
-    vanilla = compared(run_side('vanilla', vanilla_server, client, build, world), vanilla_problems)
-    horizon = compared(run_side('horizon', horizon_server, client, build, world), horizon_problems)
+    native, rust = run_pair(run_side, vanilla_server, horizon_server, client, build, world)
+    vanilla = compared(native, vanilla_problems)
+    horizon = compared(rust, horizon_problems)
     unusable = {side: stepped_problems(cases, problems)
                 for side, cases, problems in (('vanilla', vanilla, vanilla_problems),
                                               ('horizon', horizon, horizon_problems))}
@@ -419,6 +431,12 @@ def main():
             differ.append(f'{case}: {first_difference(want, got)}')
         elif case not in KNOWN:
             differ.append(f'{case}:\n' + '\n'.join(difflib.unified_diff(want, got, 'vanilla', 'horizon', n=1, lineterm='')))
+    # The dig cases prove the dampening only if vanilla's sensor heard the stone break: its frequency read after the
+    # dig (the second line) differs from the one before it.
+    heard = vanilla.get('dig-stone', [])
+    if len(heard) < 2 or heard[0] == heard[1]:
+        raise AssertionError(f'dig-stone: vanilla\'s sensor did not hear the stone break, so the dig cases prove '
+                             f'nothing: {heard}')
     if fixed:
         print('matching vanilla now, take them out of KNOWN: ' + ', '.join(fixed))
     if differ:
@@ -429,8 +447,8 @@ def main():
         java=subprocess.check_output(['java', '--version'], text=True).splitlines()[0],
         cases=len(CASES), known=sorted(KNOWN), output_sha256=lab.digest(build / 'horizon.txt', 'sha256'),
         scope='A sculk sensor (and a shrieker) on a dedicated server, as a vanilla-codec player jumps, drops, walks '
-              'and sneaks on stone, wool, a wool carpet and a wool slab or at a block\'s edge, and as a cow, an item '
-              'and an armor stand fall on the same floors.'))
+              'and sneaks on stone, wool, a wool carpet and a wool slab or at a block\'s edge, as a cow, an item '
+              'and an armor stand fall on the same floors, and as the player breaks stone, wool and a carpet.'))
     print(f'server wool vibration: {len(CASES) - len(KNOWN)} of {len(CASES)} cases identical')
 
 

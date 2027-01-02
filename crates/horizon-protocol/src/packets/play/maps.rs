@@ -38,7 +38,7 @@ impl Codec<Option<MapPatch>> for MapPatchOpt {
         let height = i32::from(r.u8()?);
         let start_x = i32::from(r.u8()?);
         let start_y = i32::from(r.u8()?);
-        let n = r.count(r.remaining())?;
+        let n = r.count_of::<u8>(r.remaining())?;
         let colors = r.bytes(n)?.to_vec();
         Ok(Some(MapPatch {
             start_x,
@@ -71,7 +71,8 @@ packet!(MapItemData {
 });
 
 // Generated retained-allocation traversals; regenerate with protocol-retained-gen.
-impl crate::retained::OwnedHeap for MapPatch {
+use crate::retained::OwnedHeap;
+impl OwnedHeap for MapPatch {
     fn owned_heap_bytes(&self) -> usize {
         let Self {
             start_x,
@@ -80,15 +81,14 @@ impl crate::retained::OwnedHeap for MapPatch {
             height,
             colors,
         } = self;
-        0usize
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(start_x))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(start_y))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(width))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(height))
-            .saturating_add(crate::retained::OwnedHeap::owned_heap_bytes(colors))
+        OwnedHeap::owned_heap_bytes(start_x)
+            .saturating_add(OwnedHeap::owned_heap_bytes(start_y))
+            .saturating_add(OwnedHeap::owned_heap_bytes(width))
+            .saturating_add(OwnedHeap::owned_heap_bytes(height))
+            .saturating_add(OwnedHeap::owned_heap_bytes(colors))
     }
 }
-impl crate::retained::OwnedHeap for MapPatchOpt {
+impl OwnedHeap for MapPatchOpt {
     fn owned_heap_bytes(&self) -> usize {
         let Self = self;
         0usize

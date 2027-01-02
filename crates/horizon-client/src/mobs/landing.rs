@@ -4,7 +4,7 @@
 //! LOGS: none; the block writes and sounds go out as MobEvents.
 //! READS-BY: mobs::living::Mob::fall_on_block.
 //! ENDS-WHEN: the landing registry covers a mob's whole fall and this adapter is merged into crate::landing.
-use super::{DamageKind, Mob, MobEvent, MobWorld};
+use super::{Mob, MobEvent, MobWorld};
 use crate::collisions::SceneCollisions;
 use crate::health::DamageLevel;
 use horizon_core::{
@@ -72,7 +72,7 @@ impl BlockPushWorld for MobLanding<'_, '_, '_> {
     }
 }
 impl BlockLandingWorld for MobLanding<'_, '_, '_> {
-    type DamageSource = DamageKind;
+    type DamageSource = LandingDamage;
     /// The sound event, or none for a sound a mob's landing never makes.
     type Sound = Option<&'static str>;
     fn is_server_level(&self) -> bool {
@@ -81,15 +81,22 @@ impl BlockLandingWorld for MobLanding<'_, '_, '_> {
     fn is_client_side(&mut self) -> Result<bool, String> {
         Ok(false)
     }
+    // `FarmlandBlock.fallOn` and `TurtleEggBlock.destroyEgg`/`decreaseEggs`
+    // roll from the level's random (`level.getRandom()`), not the landing
+    // entity's own: the `DamageLevel` threaded through `do_move` to
+    // `fall_on_block` carries it, as the player's adapter already draws it.
     fn random_float(&mut self) -> Result<f32, String> {
-        Ok(self.mob.random.next_float())
+        Ok(self.level.random().next_float())
     }
     fn random_int(&mut self, bound: i32) -> Result<i32, String> {
-        self.mob
-            .random
+        self.level
+            .random()
             .next_int_bound(bound)
             .map_err(|e| e.to_string())
     }
+    // Spawn protection holds back only a player (`block_landing` asks
+    // this only for the player kind, and a mob's landing is gated on
+    // mob griefing instead): a mob is never held back by it.
     fn under_spawn_protection(&mut self, _: BlockPos) -> Result<bool, String> {
         Ok(false)
     }
@@ -129,17 +136,14 @@ impl BlockLandingWorld for MobLanding<'_, '_, '_> {
         &mut self,
         _: DamageSourceOwner,
         kind: LandingDamage,
-    ) -> Result<DamageKind, String> {
-        Ok(match kind {
-            LandingDamage::Fall => DamageKind::Fall,
-            LandingDamage::Stalagmite => DamageKind::Stalagmite,
-        })
+    ) -> Result<LandingDamage, String> {
+        Ok(kind)
     }
     fn cause_fall_damage(
         &mut self,
         distance: f64,
         multiplier: f32,
-        source: DamageKind,
+        source: LandingDamage,
     ) -> Result<bool, String> {
         let contact = Some((self.w, self.pos));
         Ok(self.mob.cause_fall_damage_at(

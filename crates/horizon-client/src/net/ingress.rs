@@ -107,19 +107,51 @@ impl<T> Producer<T> {
             }),
         }
     }
+    /// Whether `value` could ever be accepted: a [`Refusal::Pressure`] for one that cannot
+    /// will never clear, so it must not be held to retry.
+    pub fn fits(&self, value: &T) -> bool {
+        self.sender.fits((self.charge)(value))
+    }
+    /// Waits until `bytes` of the budget are free, without keeping them: room
+    /// for what is staged outside the queue. [`Refusal::Pressure`] means they
+    /// exceed the whole budget or the total reserved bytes would overflow.
+    /// The same caller rules as [`Self::send_waiting`].
+    pub fn wait_for_bytes(&self, bytes: usize) -> Result<(), Refusal> {
+        match self.sender.reserve_waiting(bytes) {
+            Ok(_) => Ok(()),
+            Err(byte_channel::ReserveError::Full) => Err(Refusal::Pressure),
+            Err(byte_channel::ReserveError::Disconnected) => Err(Refusal::Closed),
+        }
+    }
     pub fn send(&self, value: T) -> Result<(), Refused<T>> {
-        self.prepare(value)?.publish()
+        let charge = (self.charge)(&value);
+        Self::sent(self.sender.try_send(value, charge))
+    }
+    fn sent(sent: Result<(), byte_channel::TrySendError<T>>) -> Result<(), Refused<T>> {
+        match sent {
+            Ok(()) => Ok(()),
+            Err(byte_channel::TrySendError::Full(value)) => Err(Refused {
+                reason: Refusal::Pressure,
+                value,
+            }),
+            Err(byte_channel::TrySendError::Disconnected(value)) => Err(Refused {
+                reason: Refusal::Closed,
+                value,
+            }),
+        }
     }
     /// Waits for room instead of refusing for pressure, so a network reader stops
     /// reading and the transport's own flow control holds the peer back. Here
-    /// [`Refusal::Pressure`] means the value's charge exceeds the whole budget.
+    /// [`Refusal::Pressure`] means the charge exceeds the whole budget
+    /// or the total reserved bytes would overflow.
     /// Never call it from the consumer's thread, or while holding a lock it needs.
     pub fn send_waiting(&self, value: T) -> Result<(), Refused<T>> {
         let charge = (self.charge)(&value);
-        Self::prepared(self.sender.reserve_waiting(charge), value)?.publish()
+        Self::sent(self.sender.send_waiting(value, charge))
     }
     /// Publishes a small control value in order even when the queue is full, still
-    /// charging it. [`Refusal::Pressure`] means its charge exceeds the whole budget.
+    /// charging it. [`Refusal::Pressure`] means its charge exceeds the whole
+    /// budget or the total reserved bytes would overflow.
     pub fn send_over_budget(&self, value: T) -> Result<(), Refused<T>> {
         let charge = (self.charge)(&value);
         Self::prepared(self.sender.reserve_over_budget(charge), value)?.publish()
@@ -151,9 +183,6 @@ impl<T> Consumer<T> {
     /// Only values already published at the beginning of this turn. New replies
     /// append behind these values and cannot feed back into the same actor turn.
     pub fn take_turn(&self) -> Vec<OwnedReceipt<T>> {
-        let count = self.stats().queued_items;
-        (0..count)
-            .map_while(|_| self.try_recv_owned().ok())
-            .collect()
+        self.receiver.try_recv_queued_owned()
     }
 }

@@ -83,8 +83,10 @@
     {
       "name": "BlockShapeKind",
       "path": "crate::block::types::BlockShapeKind",
-      "hash": "14430ed2bc77c8d0",
-      "canonical_path": "crate::block::types::BlockShapeKind"
+      "hash": "26b35dc13795f0c0",
+      "canonical_path": "crate::block::types::BlockShapeKind",
+      "baseline_hash": "14430ed2bc77c8d0",
+      "contract_change": "#22357 adds Visual at ordinal 2; ordinals 0 and 1 remain unchanged. Hash independently mixed from the three literal variant names using the original FNV layout algorithm."
     },
     {
       "name": "BonemealSource",
@@ -137,20 +139,16 @@
     {
       "name": "ClipBlock",
       "path": "crate::world::types::ClipBlock",
-      "hash": "7debbb35f44e1e9a",
-      "canonical_path": "crate::world::types::ClipBlock"
+      "hash": "ccf9fdc4c2ef70b5",
+      "canonical_path": "crate::world::types::ClipBlock",
+      "baseline_hash": "7debbb35f44e1e9a",
+      "contract_change": "#22357 adds Visual at ordinal 2; ordinals 0 and 1 remain unchanged. Hash independently mixed from the three literal variant names using the original FNV layout algorithm."
     },
     {
       "name": "ClipFluid",
       "path": "crate::world::types::ClipFluid",
-      "hash": "93b5dfaf810e335a",
+      "hash": "3f02fc9a2b449b62",
       "canonical_path": "crate::world::types::ClipFluid"
-    },
-    {
-      "name": "CommandArgumentKind",
-      "path": "crate::command::command_argument::CommandArgumentKind",
-      "hash": "a5907557541253ff",
-      "canonical_path": "crate::command::command_argument::CommandArgumentKind"
     },
     {
       "name": "ConfigEntryKind",
@@ -557,7 +555,7 @@
     {
       "name": "ParticleBlend",
       "path": "crate::particle_groups::ParticleBlend",
-      "hash": "47bb6488ff677f03",
+      "hash": "6560ddf9fe1ce5c4",
       "canonical_path": "crate::particle_groups::ParticleBlend"
     },
     {
@@ -695,12 +693,6 @@
       "canonical_path": "crate::world::scheduler::ScheduleError"
     },
     {
-      "name": "ScreenOpening",
-      "path": "crate::client::types::ScreenOpening",
-      "hash": "9ed3c4e52a797d6c",
-      "canonical_path": "crate::client::types::ScreenOpening"
-    },
-    {
       "name": "Sentiment",
       "path": "crate::entity::types::Sentiment",
       "hash": "464ef8a760edfcb8",
@@ -723,8 +715,10 @@
     {
       "name": "Side",
       "path": "crate::content::package_side::Side",
-      "hash": "a58ce85f7e9e9c30",
-      "canonical_path": "crate::content::package_side::Side"
+      "hash": "69093d864aace173",
+      "canonical_path": "crate::content::package_side::Side",
+      "baseline_hash": "a58ce85f7e9e9c30",
+      "contract_change": "#31922 appends BothOptional at ordinal 3; Client 0, Both 1 and Server 2 remain unchanged. Hash independently mixed from the four literal variant names using the original FNV layout algorithm."
     },
     {
       "name": "SleepProblem",
@@ -855,7 +849,7 @@
     {
       "name": "ToastKind",
       "path": "crate::client::types::ToastKind",
-      "hash": "b2ef0bed43ad3826",
+      "hash": "62483c89c21c543d",
       "canonical_path": "crate::client::types::ToastKind"
     },
     {
@@ -898,6 +892,8 @@
   "retired_identities": [
     "crate::client::keyframe_animation::AnimationTarget",
     "crate::client::keyframe_animation::Interpolation",
+    "crate::client::types::ScreenOpening",
+    "crate::command::command_argument::CommandArgumentKind",
     "crate::content::payloads::ConnectionPhase",
     "crate::content::payloads::PayloadDirection",
     "crate::content::payloads::PayloadPhase",

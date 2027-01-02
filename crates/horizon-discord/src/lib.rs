@@ -1,9 +1,10 @@
-//! Discord Rich Presence: "Playing Horizon" on the player's Discord profile, with what they are
-//! doing (docs/native-client.md). A thread of its own talks to the Discord app on this computer
+//! Discord Rich Presence: "Playing King Client" on the player's Discord profile, with what they
+//! are doing (docs/native-client.md). A thread of its own talks to the Discord app on this computer
 //! through its local IPC socket (Discord's RPC docs: `discord-ipc-N`, frames of opcode u32 LE +
 //! length u32 LE + JSON). The game says what the player does on each change ([`set`]), which wakes the thread,
 //! which connects when Discord runs, retries every 15 s when it doesn't, keeps under Discord's
-//! update limit and clears the activity on quit. Nothing is sent with the setting off,
+//! update limit and clears the activity on quit. The activity names the player and shows their
+//! status text ([`STATUS_KEY`]) when one is set. Nothing is sent with the setting off,
 //! or with `HORIZON_NO_DISCORD=1`.
 //!
 //! A Horizon crate (docs/layers.md): the game tells it what the player does through the
@@ -26,8 +27,7 @@ use horizon_platform::hooks::{self, Activity, Dimension, GameMode, Hooks, Play};
 use horizon_platform::pages::{Act, Label, Page, Place, Row};
 use horizon_platform::settings::Store;
 
-/// The "Horizon" application on Discord's developer portal (public: it names the game). Its
-/// Rich Presence assets: `horizon`, the logo.
+/// The Discord application used for Rich Presence. Configured with a King Client logo asset.
 pub const DISCORD_APP_ID: &str = "1563857609738690560";
 /// Whether the application has the game-mode images (`survival`, `creative`, `adventure`,
 /// `spectator`) beside the logo; it doesn't yet.
@@ -67,10 +67,12 @@ impl Hooks for Presence {
                 play,
                 dimension,
                 mode,
+                name,
             } => Status::World {
                 play,
                 dimension,
                 mode,
+                name,
             },
             // Anything a later game says that this crate doesn't know yet.
             _ => Status::Off,
@@ -102,7 +104,7 @@ fn first_player() -> bool {
 pub fn set_enabled(on: bool) {
     ON.store(on, Ordering::Relaxed);
     let mut shared = lock();
-    let status = shown(shared.game);
+    let status = shown(shared.game.clone());
     let changed = shared.wanted.update(status, unix_now());
     drop(shared);
     if let Some(thread) = THREAD.get().filter(|_| changed) {
@@ -112,6 +114,66 @@ pub fn set_enabled(on: bool) {
 
 pub fn enabled() -> bool {
     ON.load(Ordering::Relaxed)
+}
+
+/// The player's Discord status text: `HORIZON_DISCORD_STATUS` when the launcher sets it, else
+/// the `discordStatus` line of `horizon-extras.txt`. Sanitized to one line of at most 128
+/// characters; empty means no text. The Extras page toggles presence but has no text field, so
+/// the text is set by the launcher (or by editing the settings file), not in game.
+const STATUS_KEY: &str = "discordStatus";
+const STATUS_ENV: &str = "HORIZON_DISCORD_STATUS";
+const STATUS_MAX: usize = 128;
+
+static STATUS: Mutex<Option<String>> = Mutex::new(None);
+
+/// One line of at most [`STATUS_MAX`] characters: control characters dropped, runs of
+/// whitespace collapsed to one space, the ends trimmed. None when nothing is left.
+fn sanitize_status(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut space = false;
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                space = true;
+            }
+            continue;
+        }
+        if space {
+            out.push(' ');
+            space = false;
+        }
+        out.push(ch);
+    }
+    let out = out.trim().to_string();
+    if out.is_empty() {
+        return None;
+    }
+    Some(out.chars().take(STATUS_MAX).collect())
+}
+
+fn lock_status() -> std::sync::MutexGuard<'static, Option<String>> {
+    STATUS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn stored_status() -> Option<String> {
+    lock_status().clone()
+}
+
+fn env_status() -> Option<String> {
+    static ENV: OnceLock<Option<String>> = OnceLock::new();
+    ENV.get_or_init(|| {
+        std::env::var(STATUS_ENV)
+            .ok()
+            .and_then(|v| sanitize_status(&v))
+    })
+    .clone()
+}
+
+fn status_text() -> Option<String> {
+    env_status().or_else(stored_status)
 }
 
 /// What Discord is told for the game's `status`: nothing with the switch off.
@@ -129,25 +191,37 @@ impl Store for Setting {
         "horizon-extras.txt"
     }
     fn owns(&self, key: &str) -> bool {
-        key == KEY
+        key == KEY || key == STATUS_KEY
     }
-    fn load(&self, _key: &str, value: &str) {
+    fn load(&self, key: &str, value: &str) {
         if !first_player() {
             return;
         }
-        match value {
-            "true" => set_enabled(true),
-            "false" => set_enabled(false),
+        match key {
+            KEY => match value {
+                "true" => set_enabled(true),
+                "false" => set_enabled(false),
+                _ => {}
+            },
+            STATUS_KEY => *lock_status() = sanitize_status(value),
             _ => {}
         }
     }
     fn save(&self, line: &mut dyn FnMut(&str, &str)) {
         if first_player() {
             line(KEY, if enabled() { "true" } else { "false" });
+            if let Some(status) = status_text() {
+                line(STATUS_KEY, &status);
+            }
         }
     }
     fn is_default(&self) -> bool {
-        enabled() || !first_player()
+        (enabled() || !first_player()) && status_text().is_none()
+    }
+    fn defaults(&self) {
+        if first_player() {
+            *lock_status() = None;
+        }
     }
 }
 
@@ -186,7 +260,7 @@ impl Page for Section {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
     /// The player turned Rich Presence off: the activity is cleared.
     Off,
@@ -195,29 +269,34 @@ pub enum Status {
         play: Play,
         dimension: Dimension,
         mode: GameMode,
+        /// The signed-in player's name.
+        name: String,
     },
 }
 
 /// What the game wants shown, and since when it has been in a world.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Wanted {
     status: Status,
+    /// The player's status text, when one is set.
+    text: Option<String>,
     /// Unix seconds: when the player entered the world (dimension changes keep it).
     since: Option<u64>,
 }
 impl Wanted {
     /// A new status at `now`; false if it is the one already wanted.
-    fn update(&mut self, status: Status, now: u64) -> bool {
-        if self.status == status {
+    fn update(&mut self, status: Status, text: Option<String>, now: u64) -> bool {
+        if self.status == status && self.text == text {
             return false;
         }
         let in_world = |s: Status| matches!(s, Status::World { .. });
-        if !in_world(status) {
+        if !in_world(status.clone()) {
             self.since = None;
-        } else if !in_world(self.status) {
+        } else if !in_world(self.status.clone()) {
             self.since = Some(now);
         }
         self.status = status;
+        self.text = text;
         true
     }
 }
@@ -234,6 +313,7 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared {
     game: Status::Menus,
     wanted: Wanted {
         status: Status::Menus,
+        text: None,
         since: None,
     },
     stop: false,
@@ -267,7 +347,7 @@ pub fn start(automated: bool) {
 /// What the player does now; only a change wakes the thread. Kept for [`start`] before it.
 pub fn set(status: Status) {
     let mut shared = lock();
-    shared.game = status;
+    shared.game = status.clone();
     let changed = shared.wanted.update(shown(status), unix_now());
     drop(shared);
     if let Some(thread) = THREAD.get().filter(|_| changed) {
@@ -304,7 +384,7 @@ fn run() {
     loop {
         let (wanted, stop) = {
             let s = lock();
-            (s.wanted, s.stop)
+            (s.wanted.clone(), s.stop)
         };
         if stop || wanted.status == Status::Off {
             if let Some(mut c) = client.take() {
@@ -332,9 +412,12 @@ fn run() {
                 continue;
             }
         }
-        let due = sent.is_none_or(|(w, at)| w != wanted || now - at >= REFRESH);
+        let due = match &sent {
+            Some((w, at)) => *w != wanted || now - *at >= REFRESH,
+            None => true,
+        };
         if !due {
-            let (_, at) = sent.expect("sent");
+            let at = sent.as_ref().map(|(_, at)| *at).expect("sent");
             std::thread::park_timeout(REFRESH - (now - at));
             continue;
         }
@@ -345,7 +428,7 @@ fn run() {
         }
         limit.record(now);
         let c = client.as_mut().expect("connected");
-        match c.set_activity(activity(wanted.status, wanted.since)) {
+        match c.set_activity(activity(wanted.status.clone(), wanted.since)) {
             Ok(()) => sent = Some((wanted, now)),
             Err(e) => {
                 log::info!("Horizon: Discord presence disconnected ({e})");
@@ -358,14 +441,15 @@ fn run() {
 
 /// The activity Discord shows for `status`; `None` clears it.
 fn activity(status: Status, since: Option<u64>) -> Option<Value> {
-    let mut assets = json!({"large_image": "horizon", "large_text": "Horizon"});
+    let mut assets = json!({"large_image": "kingclient", "large_text": "King Client"});
     let (details, state, party) = match status {
         Status::Off => return None,
-        Status::Menus => ("In the menus", None, None),
+        Status::Menus => ("In the menus".to_string(), None, None),
         Status::World {
             play,
             dimension,
             mode,
+            name,
         } => {
             if MODE_IMAGES {
                 let (key, text) = match mode {
@@ -388,7 +472,11 @@ fn activity(status: Status, since: Option<u64>) -> Option<Value> {
                 Play::Multiplayer => ("Multiplayer", None),
                 Play::Hosting { players, max } => ("Hosting a world", Some((players, max))),
             };
-            (details, place, party)
+            let state = match place {
+                Some(p) => Some(format!("{name} — {p}")),
+                None => Some(name.clone()),
+            };
+            (details, state, party)
         }
     };
     let mut a = json!({"details": details, "assets": assets});
@@ -578,6 +666,7 @@ mod tests {
             play,
             dimension,
             mode: GameMode::Survival,
+            name: "Alex".into(),
         }
     }
 
@@ -646,32 +735,42 @@ mod tests {
 
     #[test]
     fn activities_say_what_the_player_does_and_nothing_private() {
-        assert_eq!(activity(Status::Off, None), None);
-        let menus = activity(Status::Menus, None).unwrap();
+        assert_eq!(activity(Status::Off, None, None), None);
+        let menus = activity(Status::Menus, None, None).unwrap();
         assert_eq!(menus["details"], "In the menus");
         assert!(menus.get("state").is_none() && menus.get("timestamps").is_none());
-        assert_eq!(menus["assets"]["large_image"], "horizon");
+        assert_eq!(menus["assets"]["large_image"], "kingclient");
 
-        let single = activity(world(Play::Singleplayer, Dimension::Nether), Some(1000)).unwrap();
+        let single = activity(
+            world(Play::Singleplayer, Dimension::Nether),
+            Some(1000),
+            None,
+        )
+        .unwrap();
         assert_eq!(single["details"], "Singleplayer");
-        assert_eq!(single["state"], "In the Nether");
+        assert_eq!(single["state"], "Alex — In the Nether");
         assert_eq!(single["timestamps"]["start"], 1000);
         assert!(single.get("party").is_none());
         assert!(single["assets"].get("small_image").is_none());
 
-        let custom = activity(world(Play::Singleplayer, Dimension::Other), Some(1000)).unwrap();
+        let custom = activity(
+            world(Play::Singleplayer, Dimension::Other),
+            Some(1000),
+            None,
+        )
+        .unwrap();
         assert_eq!(custom["details"], "Singleplayer");
-        assert!(custom.get("state").is_none());
+        assert_eq!(custom["state"], "Alex");
         assert_eq!(custom["timestamps"]["start"], 1000);
 
-        let multi = activity(world(Play::Multiplayer, Dimension::End), Some(5)).unwrap();
+        let multi = activity(world(Play::Multiplayer, Dimension::End), Some(5), None).unwrap();
         assert_eq!(multi["details"], "Multiplayer");
-        assert_eq!(multi["state"], "In the End");
+        assert_eq!(multi["state"], "Alex — In the End");
 
         let host = world(Play::Hosting { players: 3, max: 8 }, Dimension::Overworld);
-        let host = activity(host, Some(5)).unwrap();
+        let host = activity(host, Some(5), None).unwrap();
         assert_eq!(host["details"], "Hosting a world");
-        assert_eq!(host["state"], "In the Overworld");
+        assert_eq!(host["state"], "Alex — In the Overworld");
         assert_eq!(host["party"]["size"], json!([3, 8]));
     }
 
@@ -679,22 +778,70 @@ mod tests {
     fn time_counts_from_entering_the_world() {
         let mut w = Wanted {
             status: Status::Menus,
+            text: None,
             since: None,
         };
-        assert!(!w.update(Status::Menus, 10));
-        assert!(w.update(world(Play::Singleplayer, Dimension::Overworld), 20));
+        assert!(!w.update(Status::Menus, None, 10));
+        assert!(w.update(world(Play::Singleplayer, Dimension::Overworld), None, 20));
         assert_eq!(w.since, Some(20));
         // Another dimension, opening to LAN: the same visit.
-        assert!(w.update(world(Play::Singleplayer, Dimension::Nether), 30));
+        assert!(w.update(world(Play::Singleplayer, Dimension::Nether), None, 30));
         let hosting = world(Play::Hosting { players: 1, max: 8 }, Dimension::Nether);
-        assert!(w.update(hosting, 40));
+        assert!(w.update(hosting, None, 40));
         assert_eq!(w.since, Some(20));
-        assert!(w.update(Status::Menus, 50));
+        assert!(w.update(Status::Menus, None, 50));
         assert_eq!(w.since, None);
-        assert!(w.update(world(Play::Multiplayer, Dimension::Overworld), 60));
+        assert!(w.update(world(Play::Multiplayer, Dimension::Overworld), None, 60));
         assert_eq!(w.since, Some(60));
-        assert!(w.update(Status::Off, 70));
+        assert!(w.update(Status::Off, None, 70));
         assert_eq!(w.since, None);
+    }
+
+    #[test]
+    fn a_status_text_replaces_the_location_line() {
+        let single = activity(
+            world(Play::Singleplayer, Dimension::Nether),
+            Some(1000),
+            Some("Building a castle"),
+        )
+        .unwrap();
+        assert_eq!(single["details"], "Alex — In the Nether");
+        assert_eq!(single["state"], "Building a castle");
+        // The menus don't show a status text.
+        let menus = activity(Status::Menus, None, Some("Building")).unwrap();
+        assert_eq!(menus["details"], "In the menus");
+        assert!(menus.get("state").is_none());
+    }
+
+    #[test]
+    fn status_text_is_one_line_and_at_most_128_chars() {
+        assert_eq!(
+            sanitize_status("  hello \t world\n"),
+            Some("hello world".to_string())
+        );
+        assert_eq!(sanitize_status(" \t\n"), None);
+        let long = sanitize_status(&"a".repeat(200)).unwrap();
+        assert_eq!(long.chars().count(), 128);
+        let controls = sanitize_status(&"a\x07b".repeat(100)).unwrap();
+        assert_eq!(controls.chars().count(), 128);
+        assert!(!controls.contains('\u{7}'));
+    }
+
+    /// The status statics are global; the save/load test and the switch test share them.
+    static STATUS_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn the_status_setting_saves_and_clears() {
+        let _serial = STATUS_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        Setting.load(STATUS_KEY, "  hello \t world ");
+        assert_eq!(stored_status(), Some("hello world".to_string()));
+        let mut lines = Vec::new();
+        Setting.save(&mut |k, v| lines.push(format!("{k}:{v}")));
+        assert!(lines.contains(&"discordStatus:hello world".to_string()));
+        Setting.load(STATUS_KEY, "   ");
+        assert_eq!(stored_status(), None);
+        assert_eq!(status_text(), None);
+        *lock_status() = None;
     }
 
     #[test]
@@ -719,7 +866,7 @@ mod tests {
     /// touches the presence's statics.
     #[test]
     fn the_switch_clears_the_activity_at_once() {
-        let wanted = || lock().wanted.status;
+        let wanted = || lock().wanted.status.clone();
         Setting.load(KEY, "false");
         set(Status::Menus);
         assert!(!enabled());
@@ -744,6 +891,7 @@ mod tests {
         SECTION.act(0, Act::Press);
         assert_eq!(wanted(), Status::Off);
         SECTION.act(0, Act::Press);
+        *lock_status() = None;
     }
 
     /// A fake Discord: answers the handshake with READY, each command with its nonce, after a ping.
@@ -778,7 +926,7 @@ mod tests {
             nonce: 0,
         };
         client.handshake().unwrap();
-        let shown = activity(world(Play::Singleplayer, Dimension::End), Some(7));
+        let shown = activity(world(Play::Singleplayer, Dimension::End), Some(7), None);
         client.set_activity(shown.clone()).unwrap();
         client.set_activity(None).unwrap();
         let got = server.join().unwrap();

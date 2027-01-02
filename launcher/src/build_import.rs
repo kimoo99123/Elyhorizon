@@ -96,7 +96,7 @@ fn base_for(
 
 /// Installs the game program at `path` (or the one inside an archive there) as a new version on
 /// the game files of `requested` (default: [`base_for`]), prepared from another version where it
-/// can be, and uses it for the selected Horizon instance. Importing the same program again uses
+/// can be, and uses it for the selected KNG Client instance. Importing the same program again uses
 /// the version it made before. Refused before anything is read unless the player said they trust
 /// the build (`trust_unsigned`), as a developer installation is (`developer_install::install`).
 pub fn import(
@@ -119,7 +119,7 @@ pub fn import_for(
     trust_unsigned: bool,
 ) -> Result<String, String> {
     if !trust_unsigned {
-        return Err(tr("An imported build is unsigned: Horizon can't check where it came from. If you trust it, pass --trust-unsigned.").into());
+        return Err(tr("An imported build is unsigned: KNG Client can't check where it came from. If you trust it, pass --trust-unsigned.").into());
     }
     let file = path.file_name().map_or_else(
         || path.display().to_string(),
@@ -165,7 +165,7 @@ pub fn holds_game(path: &Path) -> bool {
 
 fn not_a_game(file: &str) -> String {
     trf(
-        "{file} is not a Horizon game for this computer.",
+        "{file} is not a KNG Client game for this computer.",
         &[("file", file)],
     )
 }
@@ -265,19 +265,22 @@ fn read_at_most(from: impl Read, file: &str) -> Result<Vec<u8>, String> {
     Ok(program)
 }
 
-/// Whether `program` is a Horizon game for this computer: it starts as this platform's programs
+/// Whether `program` is a KNG Client game for this computer: it starts as this platform's programs
 /// do (PE on Windows, Mach-O on macOS, ELF elsewhere: a Linux build picked on Windows would
 /// only fail to start) and carries the exact game executable identity signature.
 fn is_game(program: &[u8]) -> bool {
-    let magic: &[&[u8]] = if cfg!(windows) {
-        &[b"MZ"]
+    let format = if cfg!(target_os = "linux") {
+        linux_elf_for(program, std::env::consts::ARCH)
+    } else if cfg!(windows) {
+        program.starts_with(b"MZ")
     } else if cfg!(target_os = "macos") {
         // 64-bit Mach-O, and a universal binary.
-        &[&[0xcf, 0xfa, 0xed, 0xfe], &[0xca, 0xfe, 0xba, 0xbe]]
+        program.starts_with(&[0xcf, 0xfa, 0xed, 0xfe])
+            || program.starts_with(&[0xca, 0xfe, 0xba, 0xbe])
     } else {
-        &[b"\x7fELF"]
+        program.starts_with(b"\x7fELF")
     };
-    magic.iter().any(|m| program.starts_with(m))
+    format
         && program
             .windows(horizon_platform::mod_package::game_identity::MARK.len())
             .any(|w| w == horizon_platform::mod_package::game_identity::MARK)
@@ -412,22 +415,7 @@ mod tests {
             .count()
     }
 
-    /// A program as this platform's are, carrying the game's identity signature.
-    fn program(body: &[u8]) -> Vec<u8> {
-        let magic: &[u8] = if cfg!(windows) {
-            b"MZ"
-        } else if cfg!(target_os = "macos") {
-            &[0xcf, 0xfa, 0xed, 0xfe]
-        } else {
-            b"\x7fELF"
-        };
-        [
-            magic,
-            body,
-            &horizon_platform::mod_package::game_identity::MARK[..],
-        ]
-        .concat()
-    }
+    use crate::test_support::game_program::program;
 
     #[test]
     fn an_import_is_its_own_version_on_its_bases_game_files() {
@@ -509,6 +497,47 @@ mod tests {
         assert_eq!(fs::read(left.join(CLIENT)).unwrap(), built);
         assert!(left.join(".installed").is_file());
         let _ = fs::remove_dir_all(versions);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_native_64_bit_little_endian_executable_or_pie_is_recognized() {
+        let native = program(b"");
+        assert!(is_game(&native));
+        let mut pie = native.clone();
+        pie[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        assert!(is_game(&pie));
+
+        let foreign = if cfg!(target_arch = "aarch64") {
+            62u16
+        } else {
+            183u16
+        };
+        let mut wrong_machine = native.clone();
+        wrong_machine[18..20].copy_from_slice(&foreign.to_le_bytes());
+        assert!(!is_game(&wrong_machine), "foreign ELF architecture");
+
+        for (offset, value, reason) in [
+            (4, 1, "ELF32"),
+            (5, 2, "big endian"),
+            (5, 0, "unknown data encoding"),
+            (6, 0, "unknown ELF identification version"),
+            (16, 1, "ET_REL"),
+            (16, 4, "ET_CORE"),
+            (20, 0, "unknown ELF header version"),
+            (52, 0, "wrong ELF header size"),
+        ] {
+            let mut invalid = native.clone();
+            invalid[offset] = value;
+            assert!(!is_game(&invalid), "{reason}");
+        }
+        let mut unknown_machine = native.clone();
+        unknown_machine[18..20].copy_from_slice(&0u16.to_le_bytes());
+        assert!(!is_game(&unknown_machine));
+
+        let mark = &horizon_platform::mod_package::game_identity::MARK;
+        let truncated = [&native[..24], &mark[..]].concat();
+        assert!(!is_game(&truncated));
     }
 
     #[test]

@@ -28,17 +28,8 @@ impl Game<'_> {
     }
 
     pub(super) fn sky_darken(&self) -> i32 {
-        if self.dim == Dim::Nether {
+        if self.dim == Dim::Nether && self.bound_environment(self.dim).is_none() {
             return 11;
-        }
-        if self.dim == Dim::End {
-            // No weather in the End; Level.updateSkyBrightness truncates the raw level there too.
-            return horizon_client::environment::sky_darken(
-                self.res.end_environment(),
-                self.world.day_time,
-                0.0,
-                0.0,
-            );
         }
         let (rain, thunder) = self.weather_levels(1.0);
         // Sampled once per (dimension, time, weather): every mob asks each tick.
@@ -65,7 +56,15 @@ impl Game<'_> {
         self.res
             .biomes()
             .get(chunk.biome(x, y, z))
-            .snows_at(x, y, z)
+            .snows_at_with_snow_start_offset(
+                x,
+                y,
+                z,
+                Dim::sea_level_of_id(self.dim.id()),
+                horizon_world::level::client_tectonic_snow_start_offset_of(
+                    horizon_core::LevelKey::parse(self.dim.id()).ok()?,
+                ),
+            )
     }
 
     /// `Level.isRainingAt`: it rains, the sky light is 15, nothing that stops

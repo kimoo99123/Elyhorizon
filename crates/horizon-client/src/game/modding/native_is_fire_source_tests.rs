@@ -39,7 +39,7 @@ fn a_block_part_decides_whether_it_keeps_a_fire_burning() {
     mod_platform::testing::with_mods(mods, || {
         with_game(|game| {
             game.options.dedicated = Some(Vec::new());
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry.clone();
             let source = |game: &mut super::Game<'_>, name: &str| {
                 let state = registry.default_state(name).unwrap();
                 game.with_level(|_, level, _| {
@@ -57,6 +57,7 @@ fn a_block_part_decides_whether_it_keeps_a_fire_burning() {
             );
             // A client's copy of the level asks no Part.
             game.options.dedicated = None;
+            game.options.execution_role = crate::game::execution_role::ExecutionRole::Client;
             assert_eq!(source(game, "minecraft:stone"), None);
         })
     });

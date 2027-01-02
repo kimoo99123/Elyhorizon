@@ -119,6 +119,127 @@ fn break_progress_waits_for_commit_but_explicit_block_updates_survive_abort() {
     });
 }
 
+/// A change in a chunk loaded for a player's view but past the simulation distance is logged for
+/// the players who hold it (`ChunkHolder.blockChanged` reads the full status): the chunk is never
+/// sent again while it stays in view, so a change kept from it stayed missing there.
+#[test]
+#[ignore = "daily"]
+fn a_change_past_the_simulation_distance_is_sent() {
+    with_game(|game| {
+        game.options.dedicated = Some(Vec::new());
+        game.tickets.update(Some(crate::ticket_levels::Sources {
+            players: vec![(0, 0)],
+            view_distance: 8,
+            simulation_distance: 4,
+            ..Default::default()
+        }));
+        let levels = game.tickets.levels();
+        assert!(!levels.block_ticking(7, 0) && levels.loaded_ticking(7, 0));
+        game.world
+            .chunks
+            .insert((7, 0), Arc::new(Chunk::empty(7, 0)));
+        game.world.block_log = Some(Vec::new());
+        // as `setblock` writes it: `Level.setBlock` with `UPDATE_CLIENTS`
+        let stone = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:stone")
+            .unwrap();
+        let pos = horizon_core::position::BlockPos::new(7 * 16 + 2, 64, 2);
+        game.with_level(|b, level, ticks| {
+            b.set_block(
+                level,
+                ticks,
+                pos,
+                stone,
+                horizon_world::level::flags::UPDATE_CLIENTS,
+            );
+        });
+        assert_eq!(game.world.block(7 * 16 + 2, 64, 2), stone);
+        assert!(
+            game.world
+                .block_log
+                .as_ref()
+                .unwrap()
+                .contains(&(7 * 16 + 2, 64, 2))
+        );
+        game.world.block_log = None;
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn asking_whether_bone_meal_would_work_grows_nothing() {
+    with_game(|game| {
+        game.options.dedicated = Some(Vec::new());
+        game.world
+            .chunks
+            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+        let registry = &game.pack.assets.registry;
+        let wheat = |age| {
+            registry
+                .id_by_properties("minecraft:wheat", &[("age", age)])
+                .unwrap()
+        };
+        let (young, ripe) = (wheat("0"), wheat("7"));
+        let stone = registry.default_state("minecraft:stone").unwrap();
+        game.world.set(5, 64, 5, young).unwrap();
+        game.world.set(6, 64, 5, ripe).unwrap();
+        game.world.set(7, 64, 5, stone).unwrap();
+        game.world.modified.clear();
+        let level = game.level(game.dim.id()).unwrap();
+        for (x, expected) in [
+            (5, Some(true)),
+            (6, Some(false)),
+            (7, Some(false)),
+            (100_000, None),
+        ] {
+            let valid = level.is_valid_bonemeal_target(game, [x, 64, 5]);
+            assert_eq!(valid, expected, "x = {x}");
+        }
+        // A listener that still sees the ripe wheat the young one has replaced.
+        game.client_block_notice.set(Some(([5, 64, 5], ripe)));
+        assert_eq!(level.is_valid_bonemeal_target(game, [5, 64, 5]), None);
+        game.client_block_notice.set(None);
+        assert_eq!(game.world.block(5, 64, 5), young);
+        assert!(game.world.modified.is_empty());
+    });
+}
+
+/// A client asks through its own host, and as in vanilla leaves a sapling to the server.
+#[test]
+#[ignore = "daily"]
+fn a_client_can_ask_whether_bone_meal_would_work() {
+    let mut resources = None;
+    let mut game = super::viewed_worlds::tests::client(&mut resources);
+    game.world
+        .chunks
+        .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+    let registry = &game.pack.assets.registry;
+    let wheat = |age| {
+        registry
+            .id_by_properties("minecraft:wheat", &[("age", age)])
+            .unwrap()
+    };
+    let sapling = registry.default_state("minecraft:oak_sapling").unwrap();
+    let (young, ripe) = (wheat("0"), wheat("7"));
+    for (x, state) in [(5, young), (6, ripe), (7, sapling)] {
+        game.world.set(x, 64, 5, state).unwrap();
+    }
+    let level = game.level(game.dim.id()).unwrap();
+    let host = &game as &dyn mod_api::ClientHost;
+    for (x, expected) in [
+        (5, Some(true)),
+        (6, Some(false)),
+        (7, Some(false)),
+        (100_000, None),
+    ] {
+        let valid = level.is_valid_bonemeal_target(host, [x, 64, 5]);
+        assert_eq!(valid, expected, "x = {x}");
+    }
+}
+
 #[test]
 #[ignore = "daily"]
 fn bone_meal_on_an_invalid_block_changes_nothing() {
@@ -140,6 +261,40 @@ fn bone_meal_on_an_invalid_block_changes_nothing() {
         assert!(!game.level_bone_meal(level, [100_000, 64, 0]));
         assert_eq!(game.world.block(5, 64, 5), stone);
         assert!(game.world.modified.is_empty());
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn an_aborted_biome_write_puts_back_every_block_of_a_mixed_cell() {
+    with_game(|game| {
+        let mut chunk = Chunk::empty(0, 0);
+        // Two biomes inside the cell at (0, 64, 0), and one block of the cell next to it.
+        chunk.set_biome_block(1, 65, 2, 2);
+        chunk.set_biome_block(3, 67, 3, 3);
+        chunk.set_biome_block(4, 64, 0, 2);
+        game.world.chunks.insert((0, 0), Arc::new(chunk));
+        let biomes = |chunk: &Chunk| -> Vec<u16> {
+            (64..68)
+                .flat_map(|y| (0..4).flat_map(move |z| (0..8).map(move |x| [x, y, z])))
+                .map(|[x, y, z]| chunk.biome(x, y, z))
+                .collect()
+        };
+        let before = biomes(&game.world.chunks[&(0, 0)]);
+        let level = game.level(game.dim.id()).unwrap();
+        let [first, second] = [1, 4].map(|id| world_biomes!(game).list[id].name.clone());
+        let host: &mut dyn mod_api::ServerHost = game;
+        let aborted: Result<(), ()> = host.transaction(|host, _| {
+            // The nested edit commits into the outer one, which then aborts.
+            host.transaction(|host, _| {
+                assert!(level.set_biome(host, [0, 64, 0], &first));
+                Ok::<_, ()>(())
+            })?;
+            assert!(level.set_biome(host, [0, 64, 0], &second));
+            Err(())
+        });
+        assert!(aborted.is_err());
+        assert_eq!(biomes(&game.world.chunks[&(0, 0)]), before);
     });
 }
 
@@ -237,7 +392,13 @@ fn biome_writes_roll_back_and_only_the_root_commit_notifies_clients() {
         };
         assert_eq!(packet.chunks.len(), 1);
         assert_eq!(packet.chunks[0].pos, [0, 0]);
-        let sections = packet.chunks[0].biomes(24, 8).unwrap();
+        // 26.4 sends a biome per block; each quart cell's centre block holds the cell's biome.
+        let sections: Vec<_> = packet.chunks[0]
+            .biomes(24, 8)
+            .unwrap()
+            .iter()
+            .map(|b| horizon_protocol::chunk::noise_biomes_of(b, 7))
+            .collect();
         // Y = 64 is section 8 above min-y -64; local quart (0, 0, 0).
         assert_eq!(sections[8].get(0), 1);
         assert_eq!(sections[8].get(1), 0);

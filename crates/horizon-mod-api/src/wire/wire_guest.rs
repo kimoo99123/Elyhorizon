@@ -24,11 +24,10 @@ macro_rules! host_import {
                 #[link_name = $name]
                 fn import(input: *const u8, len: u32, out: *mut u8, cap: u32) -> u32;
             }
-            // SAFETY: the game reads `len` bytes at `input` and writes at most `cap` at `out`.
-            $crate::wire::guest::host_via(
-                |input, len, out, cap| unsafe { import(input, len, out, cap) },
-                $args,
-            )
+            let args = $args;
+            // SAFETY: generated horizon imports implement the same direct/retained
+            // reply contract as the reserved `host` import.
+            unsafe { $crate::wire::guest::host_via(import, args) }
         };
         #[cfg(not(target_arch = "wasm32"))]
         let reply = $crate::wire::guest::host($id, $args);
@@ -44,15 +43,46 @@ mod generated {
 }
 pub use generated::{Guest, hook, hook_name};
 
+#[cfg(target_arch = "wasm32")]
 unsafe extern "Rust" {
     /// The mod's hooks, defined by `#[mod_api::horizon_mod]` in the mod's crate.
     safe fn __horizon_mod_hooks() -> Box<dyn crate::Hooks>;
 }
 
 /// The mod's hooks, made once.
+#[cfg(target_arch = "wasm32")]
 fn hooks() -> &'static dyn crate::Hooks {
     static HOOKS: std::sync::OnceLock<Box<dyn crate::Hooks>> = std::sync::OnceLock::new();
     &**HOOKS.get_or_init(__horizon_mod_hooks)
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "testing"))]
+static TEST_HOOKS: std::sync::OnceLock<&'static dyn crate::Hooks> = std::sync::OnceLock::new();
+
+/// Installs the process-wide fixture before the native loopback calls into the guest.
+#[doc(hidden)]
+#[cfg(all(not(target_arch = "wasm32"), feature = "testing"))]
+pub fn set_test_hooks(hooks: &'static dyn crate::Hooks) {
+    assert!(
+        TEST_HOOKS.set(hooks).is_ok(),
+        "guest test hooks already set"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn hooks() -> &'static dyn crate::Hooks {
+    struct Empty;
+    impl crate::Hooks for Empty {
+        fn subscribed(&self) -> &'static [Option<crate::HookId>] {
+            &[]
+        }
+    }
+
+    #[cfg(feature = "testing")]
+    if let Some(hooks) = TEST_HOOKS.get() {
+        return *hooks;
+    }
+    &Empty
 }
 
 /// What one call of the mod needs: where its borrowed returns live, until it returns.
@@ -214,6 +244,7 @@ const GROUP_WORDS: usize = crate::wire::GROUP_WORDS;
 const WORD_HANDLERS: usize = crate::wire::GROUP_WORD_HANDLERS;
 const WORD_BUDGET: usize = crate::wire::GROUP_WORD_BUDGET;
 /// Non-zero while the group's eviction callbacks run, so an allocation that fails inside one fails.
+#[cfg(any(target_arch = "wasm32", test))]
 const WORD_EVICTING: usize = crate::wire::GROUP_WORD_EVICTING;
 /// The first of the group's eviction slots: each holds a function-table index (the table is the
 /// group's, so an index a member registered is callable by any member), or zero when free.
@@ -274,8 +305,9 @@ fn release_budget(state: &[std::sync::atomic::AtomicUsize; GROUP_WORDS], bytes: 
 }
 
 /// Registers `evict` to run when an allocation of the group fails, to free what it can. It runs
-/// with the allocator unavailable: it must free memory and must not allocate. Registering the same
-/// function again is a no-op. `false` when the group's [`EVICTORS`] slots are taken.
+/// inside the allocator: it must not allocate, call the host or panic. A panic aborts the guest.
+/// Registering the same function again is a no-op. `false` when the group's [`EVICTORS`] slots
+/// are taken.
 pub fn register_eviction(evict: fn()) -> bool {
     register(group_state(), evict)
 }
@@ -294,7 +326,9 @@ fn register(state: &[AtomicUsize; GROUP_WORDS], evict: fn()) -> bool {
 }
 
 /// Runs every registered callback, unless one is running already. `true` when any ran.
-fn evict(state: &[AtomicUsize; GROUP_WORDS]) -> bool {
+// The non-unwinding ABI keeps a panicking Rust callback from unwinding into GlobalAlloc.
+#[cfg(any(target_arch = "wasm32", test))]
+extern "C" fn evict(state: &[AtomicUsize; GROUP_WORDS]) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     if state[WORD_EVICTING].swap(1, Relaxed) != 0 {
         return false;
@@ -313,18 +347,18 @@ fn evict(state: &[AtomicUsize; GROUP_WORDS]) -> bool {
     ran
 }
 
-// exhaustive: wasm boundary plumbing that generated code builds field by field
 /// The group's allocator: `inner` first, and when it answers null, the group's eviction callbacks
-/// and `inner` once more. The success path is `inner` and one null check.
-// no wire: process-local allocator, not a boundary value.
-pub struct EvictingAlloc<A> {
+/// and `inner` once more. Only this module supplies state, whose eviction slots are written
+/// exclusively by `register`.
+#[cfg(any(target_arch = "wasm32", test))]
+struct EvictingAlloc<A> {
     inner: A,
     state: fn() -> &'static [AtomicUsize; GROUP_WORDS],
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
 impl<A> EvictingAlloc<A> {
-    /// An allocator over `inner` that evicts the group's caches before it fails.
-    pub const fn new(inner: A, state: fn() -> &'static [AtomicUsize; GROUP_WORDS]) -> Self {
+    const fn new(inner: A, state: fn() -> &'static [AtomicUsize; GROUP_WORDS]) -> Self {
         Self { inner, state }
     }
 
@@ -338,7 +372,9 @@ impl<A> EvictingAlloc<A> {
     }
 }
 
-// SAFETY: every method answers what `inner` answers, after callbacks that only free memory.
+// SAFETY: methods forward the original arguments to `inner`, retrying at most once
+// after failure. The eviction boundary cannot unwind into the allocator.
+#[cfg(any(target_arch = "wasm32", test))]
 unsafe impl<A: std::alloc::GlobalAlloc> std::alloc::GlobalAlloc for EvictingAlloc<A> {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         let block = unsafe { self.inner.alloc(layout) };
@@ -488,11 +524,18 @@ pub fn host(id: u32, args: Writer) -> Reply {
     exchange(args, |input, out| transport::call(id, input, out))
 }
 
-/// Calls the game through `import`, one method's own import, with `args`, and returns its answer.
+/// # Safety
+/// `import` must implement the `transport::call_via` reply contract.
 #[cfg(target_arch = "wasm32")]
 #[inline(always)]
-pub fn host_via(import: impl FnOnce(*const u8, u32, *mut u8, u32) -> u32, args: Writer) -> Reply {
-    exchange(args, |input, out| transport::call_via(import, input, out))
+unsafe fn host_via(
+    import: unsafe extern "C" fn(*const u8, u32, *mut u8, u32) -> u32,
+    args: Writer,
+) -> Reply {
+    // SAFETY: the generated import is bound to the contract above.
+    exchange(args, |input, out| unsafe {
+        transport::call_via(|ptr, len, dst, cap| import(ptr, len, dst, cap), input, out)
+    })
 }
 
 #[inline(always)]
@@ -524,29 +567,44 @@ mod transport {
         try_call(crate::wire::HOST_LOG, input, &mut Vec::new())
     }
     pub(super) fn call(id: u32, input: &[u8], out: &mut Vec<u8>) {
-        // SAFETY: `host` reads the input and writes at most `cap` bytes at `out`.
-        call_via(
-            |input, len, out, cap| unsafe { host(id, input, len, out, cap) },
-            input,
-            out,
-        )
+        // SAFETY: `host` implements the horizon direct/retained reply contract.
+        unsafe {
+            call_via(
+                |input, len, out, cap| host(id, input, len, out, cap),
+                input,
+                out,
+            )
+        }
     }
+
+    /// # Safety
+    /// The import may only read the supplied input bytes, must not retain pointers,
+    /// and must initialize exactly the returned length in `out` if it fits. Otherwise
+    /// it must leave `out` untouched and retain the entire answer at this call depth
+    /// for `host_reply` to initialize exactly that many bytes at its destination.
     #[inline(always)]
-    pub(super) fn call_via(
+    pub(super) unsafe fn call_via(
         import: impl FnOnce(*const u8, u32, *mut u8, u32) -> u32,
         input: &[u8],
         out: &mut Vec<u8>,
     ) {
         let cap = out.capacity();
-        // SAFETY: the game writes at most `cap` bytes at `out`'s spare capacity, which it owns;
-        // a longer answer is kept by the game and copied by `host_reply` into the grown buffer.
+        // An eviction during reserve must not replace a retained answer at this
+        // same depth, even if a callback violates the ban on host calls.
+        if super::group_state()[super::WORD_EVICTING].load(std::sync::atomic::Ordering::Relaxed)
+            != 0
+        {
+            std::process::abort();
+        }
+        let len = import(
+            input.as_ptr(),
+            input.len() as u32,
+            out.as_mut_ptr(),
+            cap as u32,
+        ) as usize;
+        // SAFETY: input and output are disjoint, live for the call, and the import
+        // initializes the direct reply or `host_reply` initializes the grown buffer.
         unsafe {
-            let len = import(
-                input.as_ptr(),
-                input.len() as u32,
-                out.as_mut_ptr(),
-                cap as u32,
-            ) as usize;
             if len > cap {
                 out.reserve(len);
                 host_reply(out.as_mut_ptr());
@@ -732,6 +790,26 @@ pub fn resource_scope() -> crate::wire::ResourceScope {
     generated::resource_scope()
 }
 
+/// Routes `log` records to the game's `HOST_LOG` import, carrying the level. On native the
+/// process logger hears guest code directly, so only wasm installs this.
+#[cfg(target_arch = "wasm32")]
+struct GuestLog;
+#[cfg(target_arch = "wasm32")]
+impl log::Log for GuestLog {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        let mut args = Writer::new();
+        args.put(&(record.level() as u8));
+        args.put_str(&record.args().to_string());
+        let _ = transport::try_log(args.bytes());
+    }
+    fn flush(&self) {}
+}
+#[cfg(target_arch = "wasm32")]
+static GUEST_LOG: GuestLog = GuestLog;
+
 /// Runs export `id` on the input the game wrote and returns where its reply is: the pointer in
 /// the high half, the length in the low. A refused call answers `REFUSED` as the length and
 /// its reason, as a string, at the pointer.
@@ -739,12 +817,18 @@ pub fn run(id: u32) -> (*const u8, u32) {
     static HOOK: std::sync::Once = std::sync::Once::new();
     // A trap says nothing about why: the game gets the panic's text first.
     HOOK.call_once(|| {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = log::set_logger(&GUEST_LOG);
+            log::set_max_level(log::LevelFilter::Trace);
+        }
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             // A panic can originate while the pool is borrowed, outside a guest call in a
             // native harness, or in a native harness's game while it answers. Logging must not
             // borrow the pool, require a transport or re-enter the game's answer.
             let mut args = Writer::new();
+            args.put(&(log::Level::Error as u8));
             args.put_str(&info.to_string());
             if !transport::try_log(args.bytes()) {
                 previous(info);
@@ -920,8 +1004,10 @@ mod tests {
 
     /// The shared `HEAP`, as a value the allocator can own.
     struct Heap;
+    static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
     unsafe impl std::alloc::GlobalAlloc for Heap {
         unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             unsafe { HEAP.alloc(layout) }
         }
         unsafe fn dealloc(&self, block: *mut u8, layout: std::alloc::Layout) {
@@ -961,6 +1047,7 @@ mod tests {
         assert!(!cache.is_null());
         assert!(unsafe { alloc.alloc(want) }.is_null());
         assert_eq!(ASKED.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(ATTEMPTS.swap(0, std::sync::atomic::Ordering::Relaxed), 1);
         // Evicting nothing: asked once, still fails.
         assert!(register(&EVICT_STATE, keep_the_cache));
         assert!(
@@ -969,11 +1056,13 @@ mod tests {
         );
         assert!(unsafe { alloc.alloc(want) }.is_null());
         assert_eq!(ASKED.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(ATTEMPTS.swap(0, std::sync::atomic::Ordering::Relaxed), 2);
         // Evicting the cache: the retry succeeds, and a success never asks.
         *CACHED.lock().unwrap() = Some(cache as usize);
         assert!(register(&EVICT_STATE, free_the_cache));
         let block = unsafe { alloc.alloc(want) };
         assert!(!block.is_null());
+        assert_eq!(ATTEMPTS.swap(0, std::sync::atomic::Ordering::Relaxed), 2);
         assert_eq!(ASKED.load(std::sync::atomic::Ordering::Relaxed), 3);
         let small = unsafe { alloc.alloc(Layout::from_size_align(8, 1).unwrap()) };
         assert!(!small.is_null());
@@ -988,10 +1077,12 @@ mod tests {
     fn eviction_slots_are_bounded_and_one_callback_runs_at_a_time() {
         let state = [const { AtomicUsize::new(0) }; GROUP_WORDS];
         fn a() {}
-        fn b() {}
+        fn b() {
+            std::hint::black_box(1);
+        }
         assert!(register(&state, a));
         for slot in &state[WORD_EVICT + 1..] {
-            slot.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+            slot.store(a as fn() as usize, std::sync::atomic::Ordering::Relaxed);
         }
         assert!(register(&state, a), "an entry already held registers again");
         assert!(!register(&state, b), "no slot is left");

@@ -20,6 +20,7 @@ impl Launcher {
         self.settings.language = choice;
         self.save_settings();
         i18n::set(self.settings.language());
+        self.mods.refresh_language();
         self.language_menu = false;
         cx.notify();
     }
@@ -31,7 +32,8 @@ impl Launcher {
             .id("language-list")
             .flex()
             .flex_col()
-            .max_h(px(360.))
+            // Ten and a half rows: the cut one shows that the list scrolls.
+            .max_h(px(378.))
             .overflow_y_scroll();
         for choice in std::iter::once(None).chain(Language::ALL.map(Some)) {
             let id = choice.map_or("system", Language::code);
@@ -47,6 +49,7 @@ impl Launcher {
                 ),
             );
         }
+        let rows = crate::a11y::list("language-list", rows, tr("Language"));
         // A solid backing under the glass: the plate's backdrop doesn't paint under a popover
         // whose rows scroll (seen on the desktop run), and the rows must stay legible.
         let backing = if ui::light() {
@@ -63,13 +66,13 @@ impl Launcher {
                 this.menu_closed_at = Some(event.position);
                 cx.notify();
             }))
-            .child(rows);
+            .child(crate::pad_nav::viewport_scope(rows));
         // Anchored by its top right under the picker; it opens upwards instead when the window
         // has no room below for it.
         gpui::deferred(
             div()
                 .absolute()
-                .top(px(theme::CONTROL + 6.))
+                .top(px(ui::CONTROL_HEIGHT + 6.))
                 .right_0()
                 .child(gpui::anchored().anchor(gpui::Anchor::TopRight).child(menu)),
         )
@@ -78,7 +81,16 @@ impl Launcher {
 
     pub(super) fn language_row(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        let mut wrap = div().relative().child(
+        let name = choice_name(self.settings.language);
+        let picker = if t.glass {
+            ui::picker(
+                "language-picker",
+                name,
+                ui::CONTROL_HEIGHT,
+                self.language_menu,
+                &t,
+            )
+        } else {
             keyboard(div().id("language-picker"), &t)
                 .relative()
                 .flex()
@@ -86,8 +98,6 @@ impl Launcher {
                 .gap(px(10.))
                 .h(px(theme::CONTROL))
                 .px(px(14.))
-                .border_2()
-                .border_color(t.outline)
                 .bg(t.button)
                 .children(blocks::edges(t.button_bevel, t.lip, theme::LIP))
                 .cursor_pointer()
@@ -99,17 +109,19 @@ impl Launcher {
                         .text_size(px(15.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(t.ink)
-                        .child(choice_name(self.settings.language)),
+                        .child(name),
                 )
                 .child(blocks::icon("chevron-down", 16., t.muted))
-                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
-                    if this.closed_by_this_press(event) {
-                        return;
-                    }
-                    this.language_menu = !this.language_menu;
-                    cx.notify();
-                })),
-        );
+        };
+        let mut wrap = div().relative().child(picker.on_click(cx.listener(
+            |this, event: &ClickEvent, _, cx| {
+                if this.closed_by_this_press(event) {
+                    return;
+                }
+                this.language_menu = !this.language_menu;
+                cx.notify();
+            },
+        )));
         if self.language_menu && t.glass {
             wrap = wrap.child(self.glass_language_menu(cx));
         } else if self.language_menu {
@@ -120,8 +132,6 @@ impl Launcher {
                 .right_0()
                 .w(px(220.))
                 .p(px(6.))
-                .border_2()
-                .border_color(t.outline)
                 .bg(t.surface)
                 .flex()
                 .flex_col()

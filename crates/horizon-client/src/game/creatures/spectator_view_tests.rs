@@ -15,38 +15,13 @@ fn root() -> std::path::PathBuf {
         .expect("set HORIZON_TEST_RESOURCES to prepared resources")
 }
 
-fn game() -> Game<'static> {
+fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -> Game<'a> {
     let root = root();
-    let settings = Settings::default();
-    let loaded = load_resources(
-        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-        Vec::new(),
-        None,
-        &root,
-        &settings,
-        std::time::Instant::now(),
-        false,
+    let mut game = crate::game::game_tests::tests::loaded_game(
+        resources,
+        root.clone(),
         crate::game::execution_role::ExecutionRole::IntegratedServer,
-        &Progress::new(),
-        &mut |_, _| unreachable!(),
-    )
-    .unwrap();
-    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-    options.resources = root.clone();
-    options.execution_role = execution_role::ExecutionRole::IntegratedServer;
-    let res: &'static _ = Box::leak(Box::new(loaded.resources));
-    let mut game = Game::new(
-        res,
-        loaded.pack,
-        loaded.gui.unwrap(),
-        options,
-        settings,
-        Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-            root.to_path_buf(),
-        )),
-        None,
-    )
-    .unwrap();
+    );
     game.build_registries();
     // The atlas the game bakes at startup: `mob_geometry` finds a body's texture in it.
     game.gui.atlas = horizon_client::hud::HudAtlas::build(
@@ -69,7 +44,7 @@ fn game() -> Game<'static> {
 /// Like [`game`], but loads resources with `ExecutionRole::Client` so block models
 /// (`model_catalog` and `layer_names`) are baked for `block_model_vertices` /
 /// `sulfur_cube_body_geometry`; `UiResources::load` builds `gui.atlas`.
-fn client_game() -> Game<'static> {
+fn client_game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -> Game<'a> {
     let root = root();
     let settings = Settings::default();
     let loaded = load_resources(
@@ -88,7 +63,7 @@ fn client_game() -> Game<'static> {
     let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
     options.resources = root.clone();
     options.execution_role = execution_role::ExecutionRole::IntegratedServer;
-    let res: &'static _ = Box::leak(Box::new(loaded.resources));
+    let res = resources.insert(loaded.resources);
     let mut game = Game::new(
         res,
         loaded.pack,
@@ -119,11 +94,13 @@ fn client_game() -> Game<'static> {
 /// sets the shared invisible flag a client reads (`LivingEntity.updateInvisibilityStatus`).
 /// `Entity.isInvisibleTo` is false for a spectator, so `LivingEntityRenderer.submit`
 /// draws the body it cannot show as visible as `entityTranslucentCull` at
-/// `ARGB.multiply(654311423, getModelTint)`: alpha 38, in the blending pass.
+/// `ARGB.multiply(654311423, getModelTint)`: alpha 38, in the blending pass, without
+/// back faces, so a camera inside the body sees none of it.
 #[test]
 #[ignore = "daily"]
 fn a_spectator_sees_the_invisible_body() {
-    let mut game = game();
+    let mut resources = None;
+    let mut game = game(&mut resources);
     let types = MobTypes::load(&root()).unwrap();
     let kind = Arc::new(types.types["minecraft:pig"].clone());
     let mut pig = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
@@ -133,13 +110,13 @@ fn a_spectator_sees_the_invisible_body() {
 
     // Anyone but a spectator sees no body at all.
     let mut out = Vec::new();
-    game.mob_geometry(camera, 0.0, &mut out);
+    game.joined_geometry(camera, 0.0, None, &mut out, &mut Vec::new());
     assert!(out.is_empty(), "an invisible body is hidden from a player");
 
     // A spectator sees it forced translucent.
     game.set_mode(GameMode::Spectator);
     let mut out = Vec::new();
-    game.mob_geometry(camera, 0.0, &mut out);
+    game.joined_geometry(camera, 0.0, None, &mut out, &mut Vec::new());
     assert!(!out.is_empty(), "a spectator sees the invisible body");
     assert!(
         out.iter().all(|v| v.color >> 24 == 0x26),
@@ -150,6 +127,11 @@ fn a_spectator_sees_the_invisible_body() {
             .all(|v| v.layer & horizon_client::gfx::OIT_ENTITY != 0),
         "the translucent body blends"
     );
+    assert!(
+        out.iter()
+            .all(|v| horizon_client::mesher::culls_back(v.normal)),
+        "its back faces are culled"
+    );
 }
 
 /// `SulfurCubeInnerLayer.submit` draws a contained block without checking
@@ -157,7 +139,8 @@ fn a_spectator_sees_the_invisible_body() {
 #[test]
 #[ignore = "daily"]
 fn an_invisible_sulfur_cube_keeps_its_contained_block() {
-    let mut game = client_game();
+    let mut resources = None;
+    let mut game = client_game(&mut resources);
     let types = MobTypes::load(&root()).unwrap();
     let kind = Arc::new(types.types["minecraft:sulfur_cube"].clone());
     let mut cube = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
@@ -168,7 +151,7 @@ fn an_invisible_sulfur_cube_keeps_its_contained_block() {
 
     // 1. Normal viewer + invisible cube with contained block: only the block draws.
     let mut out = Vec::new();
-    game.mob_geometry(camera, 0.0, &mut out);
+    game.joined_geometry(camera, 0.0, None, &mut out, &mut Vec::new());
     assert!(
         !out.is_empty(),
         "an invisible sulfur cube keeps its contained block visible"
@@ -182,7 +165,7 @@ fn an_invisible_sulfur_cube_keeps_its_contained_block() {
     // 2. Normal viewer + empty invisible cube: completely hidden.
     game.mobs[0].extra.set_body(None);
     let mut out = Vec::new();
-    game.mob_geometry(camera, 0.0, &mut out);
+    game.joined_geometry(camera, 0.0, None, &mut out, &mut Vec::new());
     assert!(
         out.is_empty(),
         "an invisible empty sulfur cube is hidden from a normal viewer"
@@ -192,7 +175,7 @@ fn an_invisible_sulfur_cube_keeps_its_contained_block() {
     //    while a cube with a contained block shows both the opaque block and translucent shell.
     game.set_mode(GameMode::Spectator);
     let mut out = Vec::new();
-    game.mob_geometry(camera, 0.0, &mut out);
+    game.joined_geometry(camera, 0.0, None, &mut out, &mut Vec::new());
     assert!(
         !out.is_empty(),
         "a spectator sees the empty invisible cube's translucent outer shell"
@@ -205,7 +188,7 @@ fn an_invisible_sulfur_cube_keeps_its_contained_block() {
 
     game.mobs[0].extra.set_body(Some("minecraft:tnt".into()));
     let mut out = Vec::new();
-    game.mob_geometry(camera, 0.0, &mut out);
+    game.joined_geometry(camera, 0.0, None, &mut out, &mut Vec::new());
     assert!(
         out.iter()
             .any(|v| v.layer & horizon_client::gfx::OIT_ENTITY == 0 && v.color >> 24 == 0xFF),
@@ -223,7 +206,7 @@ fn an_invisible_sulfur_cube_keeps_its_contained_block() {
     game.mobs[0].glowing = true;
     game.glowing_vertices.borrow_mut().clear();
     let mut out = Vec::new();
-    game.mob_geometry(camera, 0.0, &mut out);
+    game.joined_geometry(camera, 0.0, None, &mut out, &mut Vec::new());
     assert!(
         !out.is_empty(),
         "a glowing invisible sulfur cube keeps its contained block visible"
@@ -245,7 +228,8 @@ fn an_invisible_sulfur_cube_keeps_its_contained_block() {
 #[test]
 #[ignore = "daily"]
 fn an_invisible_mob_keeps_its_armour_and_eyes() {
-    let mut game = client_game();
+    let mut resources = None;
+    let mut game = client_game(&mut resources);
     let types = MobTypes::load(&root()).unwrap();
     let camera = glam::DVec3::new(6.5, 65.0, 6.5);
     let mut drawn = |kind: &str, helmet: bool| {
@@ -264,7 +248,7 @@ fn an_invisible_mob_keeps_its_armour_and_eyes() {
         game.mobs.clear();
         game.mobs.push(mob);
         let mut out = Vec::new();
-        game.mob_geometry(camera, 0.0, &mut out);
+        game.joined_geometry(camera, 0.0, None, &mut out, &mut Vec::new());
         out
     };
 
@@ -295,7 +279,8 @@ fn an_invisible_mob_keeps_its_armour_and_eyes() {
 #[test]
 #[ignore = "daily"]
 fn a_spectator_holding_highlight_players_outlines_players() {
-    let mut game = game();
+    let mut resources = None;
+    let mut game = game(&mut resources);
     game.player = Some(
         horizon_client::motion::PlayerMotion::new(game.motion, Vec3::new(6.5, 64.0, 6.5)).unwrap(),
     );
@@ -321,4 +306,52 @@ fn a_spectator_holding_highlight_players_outlines_players() {
     // Released: the outline goes with it.
     game.physical_keys.clear();
     assert_eq!(game.mob_outline(&other), None);
+}
+
+/// `GameRenderer.shouldRenderBlockOutline`: a spectator's block outline shows only over a
+/// block that shows as interactable in spectator mode (a menu block or a portal), and
+/// never over a plain block; a survival player's outline is unchanged.
+#[test]
+#[ignore = "daily"]
+fn a_spectator_outlines_only_interactable_blocks() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    for (pos, name) in [
+        ([0, 64, 0], "minecraft:barrel"),
+        ([1, 64, 0], "minecraft:nether_portal"),
+        ([2, 64, 0], "minecraft:stone"),
+    ] {
+        let state = game.pack.assets.registry.default_state(name).unwrap();
+        game.world.set(pos[0], pos[1], pos[2], state).unwrap();
+    }
+    let hit = |pos: [i32; 3]| crate::game::Hit {
+        pos,
+        face: [0, 1, 0],
+        point: [
+            f64::from(pos[0]) + 0.5,
+            f64::from(pos[1]) + 1.0,
+            f64::from(pos[2]) + 0.5,
+        ],
+        inside: false,
+    };
+
+    game.set_mode(GameMode::Spectator);
+    assert!(
+        game.block_outline_allowed(&hit([0, 64, 0])),
+        "a spectator aiming at a menu block (barrel) renders its outline"
+    );
+    assert!(
+        game.block_outline_allowed(&hit([1, 64, 0])),
+        "a spectator aiming at a portal renders its outline"
+    );
+    assert!(
+        !game.block_outline_allowed(&hit([2, 64, 0])),
+        "a spectator aiming at a plain block renders no outline"
+    );
+
+    game.set_mode(GameMode::Survival);
+    assert!(
+        game.block_outline_allowed(&hit([2, 64, 0])),
+        "a survival player aiming at a plain block still renders its outline"
+    );
 }

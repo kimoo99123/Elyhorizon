@@ -1,8 +1,8 @@
 //! Switching what an instance plays (Edit's kinds, the mockup's `InstanceModal` for an existing
-//! instance): Horizon, or Minecraft: Java Edition of one version with or without a loader. Only
+//! instance): KNG Client, or Minecraft: Java Edition of one version with or without a loader. Only
 //! its entry in `instances.json` changes. Its folder, with its worlds, mods and options, is never
 //! touched, and a Java instance's own settings (memory, Java, arguments, window) are put aside
-//! while it plays Horizon, to come back with Java.
+//! while it plays KNG Client, to come back with Java.
 use super::*;
 use crate::loaders::Loader;
 
@@ -49,7 +49,7 @@ impl Plays {
         }
     }
 
-    /// The Minecraft version its worlds are saved by; `horizon` is the one Horizon plays.
+    /// The Minecraft version its worlds are saved by; `horizon` is the one KNG Client plays.
     fn minecraft<'a>(&'a self, horizon: &'a str) -> &'a str {
         match self {
             Plays::Horizon => horizon,
@@ -57,10 +57,10 @@ impl Plays {
         }
     }
 
-    /// Whose mods it loads: Horizon's, a loader's, or none (Vanilla).
+    /// Whose mods it loads: KNG Client's, a loader's, or none (Vanilla).
     fn mods_for(&self) -> Option<(&'static str, &'static str)> {
         match self {
-            Plays::Horizon => Some(("horizon", "Horizon")),
+            Plays::Horizon => Some(("horizon", "KNG Client")),
             Plays::Java { loader, .. } => loader.as_ref().map(|l| (l.kind.id(), l.kind.name())),
         }
     }
@@ -79,7 +79,7 @@ impl Plays {
 /// player to read before it applies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unkept {
-    /// `count` mods made for `made_for` (Horizon, Fabric…), which the new game doesn't load.
+    /// `count` mods made for `made_for` (KNG Client, Fabric…), which the new game doesn't load.
     Mods { count: usize, made_for: String },
     /// `count` mods made for Minecraft `from`: some may not load in `to`.
     ModsVersion {
@@ -96,7 +96,7 @@ pub enum Unkept {
     },
 }
 
-/// What switching `instance` to `to` can't keep. `horizon`: the Minecraft version Horizon plays.
+/// What switching `instance` to `to` can't keep. `horizon`: the Minecraft version KNG Client plays.
 pub fn unkept(instance: &Instance, to: &Plays, horizon: &str) -> Vec<Unkept> {
     let from = Plays::of(instance);
     let mut out = Vec::new();
@@ -127,7 +127,7 @@ pub fn unkept(instance: &Instance, to: &Plays, horizon: &str) -> Vec<Unkept> {
     out
 }
 
-/// The mods in `home`: a Horizon instance's content and native `.hmod` packages, a Java
+/// The mods in `home`: a KNG Client instance's content and native `.hmod` packages, a Java
 /// one's jars, on or off.
 fn mod_files(home: &Path, horizon: bool) -> usize {
     let count = |dir: &str, ext: &dyn Fn(&str) -> bool| {

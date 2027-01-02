@@ -80,7 +80,7 @@ impl Game<'_> {
     /// `block.growing_plant.crop`, the level hears a `block_change`, and the
     /// shears wear by one. True when it cropped (SUCCESS).
     pub(super) fn shears_crop(&mut self, pos: [i32; 3], stack: &ItemStack) -> Result<bool> {
-        if &*stack.item != "minecraft:shears" {
+        if !self.stack_shears(stack, super::item_abilities::ability::SHEARS_TRIM) {
             return Ok(false);
         }
         let state = self.world.block(pos[0], pos[1], pos[2]);
@@ -126,7 +126,7 @@ impl Game<'_> {
 /// `Ok(None)` when the bundle has no features.
 fn build_live_features(
     resources: &std::path::Path,
-    registry: &'static horizon_world::registry::BlockRegistry,
+    registry: &horizon_world::registry::BlockRegistry,
     source: &horizon_assets::resource_source::ResourceSource,
     overrides: &horizon_world::worldgen::overrides::WorldgenOverrides,
 ) -> std::result::Result<Option<LiveFeatures>, String> {
@@ -147,34 +147,28 @@ type Built = (
 static LAST_BUILT: std::sync::Mutex<Option<Built>> = std::sync::Mutex::new(None);
 
 /// The feature registry for a world with `overrides`: the cached one when the
-/// last build had the same ones, else a fresh build (which is then cached).
+/// last build had the same packs and block registry installation.
 fn live_features_for(
-    options: &super::Options,
-    pack: &super::PackResources,
+    resources: &std::path::Path,
+    registry: &horizon_world::registry::BlockRegistry,
+    source: &horizon_assets::resource_source::ResourceSource,
     overrides: &horizon_world::worldgen::overrides::WorldgenOverrides,
 ) -> std::result::Result<Option<Arc<LiveFeatures>>, String> {
     let mut last = LAST_BUILT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some((dir, built_from, features)) = last.as_ref()
-        && *dir == options.resources
+        && *dir == resources
         && built_from == overrides
+        && features.data().registry().same_installation(registry)
     {
         return Ok(Some(features.clone()));
     }
-    let built = build_live_features(
-        &options.resources,
-        pack.assets.registry,
-        &pack.data_changes,
-        overrides,
-    )?
-    .map(Arc::new);
+    // A failed rebuild must not pin the previous installation.
+    *last = None;
+    let built = build_live_features(resources, registry, source, overrides)?.map(Arc::new);
     if let Some(features) = &built {
-        *last = Some((
-            options.resources.clone(),
-            overrides.clone(),
-            features.clone(),
-        ));
+        *last = Some((resources.to_owned(), overrides.clone(), features.clone()));
     }
     Ok(built)
 }
@@ -190,7 +184,13 @@ pub(super) fn install_live_features(
     overrides: &horizon_world::worldgen::overrides::WorldgenOverrides,
 ) {
     let started = std::time::Instant::now();
-    match live_features_for(options, pack, overrides) {
+    let built = live_features_for(
+        &options.resources,
+        &pack.assets.registry,
+        &pack.data_changes,
+        overrides,
+    );
+    match built {
         Ok(Some(features)) => {
             res.behaviours().set_live_features(features);
             log::info!("Horizon: live features ready in {:?}", started.elapsed());
@@ -204,6 +204,38 @@ pub(super) fn install_live_features(
             log::warn!("Horizon: live features unavailable: {e}")
         }
     }
+}
+
+/// Build a world's feature registry before the world opens, with the lists of the features that
+/// decode, which the command registries read then. An error is left for the opening to report.
+pub(super) fn preload_live_features(
+    resources: &std::path::Path,
+    registry: &horizon_world::registry::BlockRegistry,
+    source: &horizon_assets::resource_source::ResourceSource,
+    overrides: &horizon_world::worldgen::overrides::WorldgenOverrides,
+) {
+    if let Ok(Some(features)) = live_features_for(resources, registry, source, overrides) {
+        for registry in [
+            "minecraft:worldgen/feature",
+            "minecraft:worldgen/placed_feature",
+            "minecraft:worldgen/block_state_provider",
+        ] {
+            let _ = features.registry_ids(registry);
+        }
+    }
+}
+
+fn clear_last_built() {
+    *LAST_BUILT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+/// Drop the cached feature registry on world close so its `Arc<LiveFeatures>`
+/// (and the `Arc<GeneratorData>` it holds) is not pinned on the title screen (#19332).
+pub(in crate::game) fn forget_live_features(res: &super::Resources) {
+    clear_last_built();
+    res.behaviours().clear_live_features();
 }
 
 #[cfg(test)]
@@ -263,7 +295,7 @@ mod tests {
                     (0, 0),
                     std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
                 );
-                let registry = game.pack.assets.registry;
+                let registry = &game.pack.assets.registry;
                 let farmland = registry.default_state("minecraft:farmland").unwrap();
                 game.world.set(0, 63, 0, farmland).unwrap();
                 let block = registry.default_state(target).unwrap();
@@ -372,7 +404,7 @@ mod tests {
     fn a_data_packs_feature_is_in_the_live_registry() {
         use horizon_world::worldgen::overrides::WorldgenOverrides;
         let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
-        let registry = horizon_client::assets::Assets::load(&root)
+        let registry = &horizon_client::assets::Assets::load(&root)
             .unwrap()
             .registry;
         let source = horizon_assets::resource_source::ResourceSource::directory(root.clone());
@@ -437,6 +469,116 @@ mod tests {
             ));
             open(game, &WorldgenOverrides::default());
             assert!(!has_tree(game));
+            let weak = Arc::downgrade(&game.res.behaviours().live_features().unwrap());
+            super::forget_live_features(&game.res);
+            assert!(game.res.behaviours().live_features().is_none());
+            assert!(
+                super::LAST_BUILT
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .is_none()
+            );
+            assert!(weak.upgrade().is_none());
         });
+    }
+
+    #[test]
+    fn forget_live_features_clears_last_built() {
+        let dir = tempfile::tempdir().unwrap();
+        let worldgen = dir.path().join("worldgen");
+        std::fs::create_dir_all(&worldgen).unwrap();
+        let blocks = [
+            ("minecraft:air", true),
+            ("minecraft:cave_air", true),
+            ("minecraft:void_air", true),
+            ("minecraft:grass_block", false),
+            ("minecraft:mycelium", false),
+            ("minecraft:dirt", false),
+            ("minecraft:stone", false),
+            ("minecraft:cobblestone", false),
+            ("minecraft:end_stone", false),
+            ("minecraft:obsidian", false),
+        ];
+        let states: Vec<_> = blocks
+            .iter()
+            .map(|&(name, air)| serde_json::json!([name, air, false, null, name]))
+            .collect();
+        let defaults: std::collections::BTreeMap<_, _> = blocks
+            .iter()
+            .enumerate()
+            .map(|(i, &(name, _))| (name, i))
+            .collect();
+        let facts = serde_json::to_vec(&serde_json::json!({
+            "states": states,
+            "defaults": defaults,
+        }))
+        .unwrap();
+        let (registry, flags) =
+            horizon_world::registry::BlockRegistry::from_facts_json_bytes(&facts).unwrap();
+        std::fs::write(
+            worldgen.join("block_flags.json"),
+            serde_json::to_string(&flags).unwrap(),
+        )
+        .unwrap();
+        let empty_tag = r#"{"values":[]}"#;
+        let block_tags = serde_json::json!({
+            "minecraft:blocks_motion_in_heightmap": empty_tag,
+            "minecraft:blocks_motion_in_heightmap_no_leaves": empty_tag,
+            "minecraft:uncarvable": empty_tag,
+        });
+        std::fs::write(
+            worldgen.join("block_tags.json"),
+            serde_json::to_string(&block_tags).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            worldgen.join("biomes.json"),
+            r#"{"minecraft:plains":"{\"temperature\":0.8,\"downfall\":0.4,\"has_precipitation\":true,\"carvers\":[]}"}"#,
+        )
+        .unwrap();
+        for bundle in [
+            "biome_tags",
+            "conditions",
+            "carvers",
+            "noises",
+            "densities",
+            "rules",
+            "settings",
+            "world_presets",
+            "features",
+            "placed_features",
+        ] {
+            std::fs::write(worldgen.join(format!("{bundle}.json")), "{}").unwrap();
+        }
+        let source =
+            horizon_assets::resource_source::ResourceSource::directory(dir.path().to_owned());
+        let overrides = horizon_world::worldgen::overrides::WorldgenOverrides::default();
+        let load = |registry: &horizon_world::registry::BlockRegistry| {
+            super::live_features_for(dir.path(), registry, &source, &overrides)
+                .expect("minimal worldgen data")
+                .expect("feature bundle")
+        };
+        let first = load(&registry);
+        let (other, _) =
+            horizon_world::registry::BlockRegistry::from_facts_json_bytes(&facts).unwrap();
+        let features = load(&other);
+        assert!(features.data().registry().same_installation(&other));
+        assert!(first.data().registry().same_installation(&registry));
+        let weak = Arc::downgrade(&features);
+        drop(features);
+        assert!(weak.upgrade().is_some());
+
+        super::clear_last_built();
+
+        assert!(
+            super::LAST_BUILT
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none()
+        );
+        assert!(
+            weak.upgrade().is_none(),
+            "Arc<LiveFeatures> strong_count must drop to 0"
+        );
     }
 }

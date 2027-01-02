@@ -32,10 +32,7 @@ fn pow2(v: i32) -> f64 {
     horizon_core::jmath::pow(f64::from(v), 2.0)
 }
 impl IcebergFeature {
-    pub(crate) fn decode(
-        json: &str,
-        bindings: &FeatureBlockBindings<'_>,
-    ) -> Result<Self, DecodeError> {
+    pub(crate) fn decode(json: &str, bindings: &FeatureBlockBindings) -> Result<Self, DecodeError> {
         let object: Object = serde_json::from_str(json)?;
         if kind(&object)? != "minecraft:iceberg" {
             return Err(DecodeError::Field("iceberg type"));
@@ -165,7 +162,6 @@ impl IcebergFeature {
         }
         Ok(true)
     }
-    #[allow(clippy::too_many_arguments)]
     fn cut_out<W: FeatureWorld + PlacementContext, R: RandomSource>(
         &self,
         world: &mut W,
@@ -214,7 +210,6 @@ impl IcebergFeature {
         }
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
     fn carve<W: FeatureWorld>(
         &self,
         world: &mut W,
@@ -250,7 +245,6 @@ impl IcebergFeature {
         }
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
     fn generate_block<W: FeatureWorld, R: RandomSource>(
         &self,
         world: &mut W,

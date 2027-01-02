@@ -78,7 +78,7 @@ fn stateful_creation_uses_actual_state_and_preserves_existing_entity() {
         game.world
             .chunks
             .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        let registry = game.pack.assets.registry;
+        let registry = &game.pack.assets.registry;
         let default = registry.default_state(BLOCK).unwrap();
         let populated =
             crate::game::native_hooks::with_property(registry, default, "rotation", "1").unwrap();
@@ -148,7 +148,7 @@ fn stateful_creation_uses_actual_state_and_preserves_existing_entity() {
         // outer Game write wrapper and still creates exactly one instance.
         let written = game.with_level(|_, level, ticks| {
             LevelWriteHost::set_block(
-                &mut crate::game::mod_api_host::LevelTicks { level, ticks },
+                &mut crate::game::mod_api_host::LevelTicks::new(level, ticks),
                 [3, 64, 0],
                 populated_api,
                 BlockUpdateFlags::NONE,

@@ -46,7 +46,7 @@ impl Game<'_> {
     fn click_at(&mut self, x: f32, y: f32, right: bool, shift: bool) {
         use winit::keyboard::KeyCode;
         let saved = self.cursor;
-        self.cursor = (x, y);
+        self.cursor = (x, y).into();
         let held = shift.then(|| {
             horizon_client_input::modifiers::hold(
                 &mut self.modifiers,
@@ -75,6 +75,14 @@ impl Game<'_> {
             self.settings.gui_scale_inputs(),
         )))
     }
+    /// The menu's origin on the viewport slot geometry uses; works without a renderer.
+    fn slot_origin(&self) -> (f32, f32) {
+        let batch = horizon_client::hud::HudBatch::new(
+            self.slot_viewport(),
+            self.settings.gui_scale_inputs(),
+        );
+        self.inventory_origin(&batch)
+    }
     /// Run the window's direct player-state tools on the integrated server's saved owner.
     /// `selected` is the window's hotbar slot: a `hotbar` in the same control poll has not
     /// reached the server yet.
@@ -90,7 +98,7 @@ impl Game<'_> {
             .and_then(|host| host.hub.guests.iter().find(|g| g.uuid == owner && g.placed))
             .ok_or("the world's owner is not in the world yet")?;
         let conn = guest.conn;
-        let dimension = super::Dim::from_id(&guest.dimension);
+        let dimension = super::Dim::from_name(guest.dimension);
         let result = self.in_owner_level(|game| {
             if game.dim != dimension {
                 return Err("could not enter the owner's level".into());
@@ -137,7 +145,7 @@ impl Game<'_> {
                         .block_entities
                         .insert((pos[0], pos[1], pos[2]), entity);
                 }
-                self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+                self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
                 ok()
             }
             "use" => {
@@ -149,7 +157,10 @@ impl Game<'_> {
             }
             "click-slot" => {
                 let slot: usize = arg(1)?.parse()?;
-                let (ox, oy) = self.gui_origin()?;
+                if !self.slots().contains(&slot) {
+                    return Err(format!("no slot {slot} on the open menu").into());
+                }
+                let (ox, oy) = self.slot_origin();
                 let (sx, sy) = self.slot_position(slot);
                 self.click_at(ox + sx + 8.0, oy + sy + 8.0, flag("right"), flag("shift"));
                 ok()
@@ -270,6 +281,10 @@ impl Game<'_> {
                 ok()
             }
             "close" => {
+                // `DeathScreen.shouldCloseOnEsc` is false: only Respawn (or Title screen) leaves it.
+                if self.screen == Screen::Dead {
+                    return Err("the death screen can't be closed; use: respawn".into());
+                }
                 // The sign editor is an overlay, not a container: its own close sends the text.
                 if self.sign_edit.is_some() {
                     self.close_sign_editor();
@@ -282,5 +297,162 @@ impl Game<'_> {
             }
             _ => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::Screen;
+
+    /// The control tool's `close` leaves the death screen open, as vanilla's
+    /// `DeathScreen.shouldCloseOnEsc` (false) does, and says how to leave it, rather than
+    /// showing a dead player the playing screen.
+    #[test]
+    #[ignore = "daily"]
+    fn the_control_close_keeps_the_death_screen() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.set_screen(Screen::Dead);
+            let refused = game.station_command(&["close"]);
+            assert!(
+                refused.is_err_and(|e| e.to_string().contains("respawn")),
+                "close on the death screen must refuse and point at respawn"
+            );
+            assert_eq!(game.screen, Screen::Dead);
+        });
+    }
+
+    /// Escaping a grindstone station (the survival disenchant flow, #21433)
+    /// returns to play: the station is cleared, the screen is Playing, and
+    /// a movement key still physically held is held again, as KeyMapping.setAll
+    /// on vanilla's grab does, so movement and jump work without re-pressing.
+    /// macOS skips that restore in vanilla (InputQuirks), so the held-key
+    /// assertion is gated the same way.
+    #[test]
+    #[ignore = "daily"]
+    fn escaping_a_grindstone_station_restores_play_and_held_movement() {
+        use crate::game::stations::{Kind, Station};
+        use winit::keyboard::KeyCode;
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            game.station = Some(Station::new_kind(Kind::Grindstone, [0, 64, 0]));
+            game.set_screen(Screen::Inventory);
+            game.physical_keys.insert(KeyCode::KeyW);
+            let _ = game.key_pressed(KeyCode::Escape, KeyCode::Escape);
+            assert_eq!(
+                game.screen,
+                Screen::Playing,
+                "escape closed the station screen"
+            );
+            assert!(game.station.is_none(), "escape cleared the station");
+            #[cfg(not(target_os = "macos"))]
+            assert!(
+                game.keys.raw(&KeyCode::KeyW),
+                "the held forward key is restored on close"
+            );
+        });
+    }
+}
+
+#[cfg(test)]
+mod slot_click_tests {
+    use super::*;
+
+    /// A headless client has no renderer (`--headless`), yet `click-slot` still clicks the
+    /// menu slot with that id, not pixels.
+    #[test]
+    #[ignore = "daily"]
+    fn click_slot_clicks_the_menu_without_a_renderer() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            assert!(game.renderer.is_none());
+            game.set_screen(Screen::Inventory);
+            game.inventory[30] = Some(ItemStack::new("minecraft:stone", 16));
+            let reply = game
+                .station_command(&["click-slot", "30"])
+                .expect("click-slot runs without a renderer")
+                .expect("click-slot is a station command");
+            assert_eq!(reply["ok"], true);
+            assert_eq!(
+                game.carried.as_ref().map(|s| (&*s.item, s.count)),
+                Some(("minecraft:stone", 16))
+            );
+            assert!(game.inventory[30].is_none());
+
+            // Right click: one item from the carried stack joins a matching slot.
+            game.inventory[31] = Some(ItemStack::new("minecraft:stone", 5));
+            game.station_command(&["click-slot", "31", "right"])
+                .unwrap();
+            assert_eq!(game.carried.as_ref().map(|s| s.count), Some(15));
+            assert_eq!(game.inventory[31].as_ref().map(|s| s.count), Some(6));
+
+            // Shift click: the slot's stack moves into the empty hotbar.
+            game.carried = None;
+            game.inventory[31] = None;
+            game.inventory[32] = Some(ItemStack::new("minecraft:stone", 4));
+            game.station_command(&["click-slot", "32", "shift"])
+                .unwrap();
+            assert!(game.carried.is_none());
+            assert!(game.inventory[32].is_none());
+            let hotbar: Vec<_> = game.inventory[..9]
+                .iter()
+                .flatten()
+                .map(|s| (&*s.item, s.count))
+                .collect();
+            assert_eq!(hotbar, [("minecraft:stone", 4)]);
+        });
+    }
+
+    /// A slot id from another menu is refused before its position can land on a different
+    /// slot: in the 2x2 inventory, the 3x3 grid's slot 108 would overlap inventory slot 14.
+    #[test]
+    #[ignore = "daily"]
+    fn click_slot_refuses_a_slot_the_open_menu_does_not_offer() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            assert!(game.renderer.is_none());
+            game.set_screen(Screen::Inventory);
+            game.inventory[14] = Some(ItemStack::new("minecraft:stone", 7));
+            let error = game
+                .station_command(&["click-slot", "108"])
+                .expect_err("slot 108 is not on the 2x2 inventory menu");
+            assert!(error.to_string().contains("no slot 108"), "{error}");
+            assert_eq!(game.inventory[14].as_ref().map(|s| s.count), Some(7));
+            assert!(game.carried.is_none());
+        });
+    }
+
+    /// Shift-clicking the crafting result moves only a whole result: when the inventory has
+    /// room for just part of it, nothing is added and the ingredients stay in the grid.
+    #[test]
+    #[ignore = "daily"]
+    fn shift_click_craft_result_without_room_keeps_the_grid_and_inventory() {
+        crate::game::native_entity_refs::tests::with_game(|game| {
+            assert!(game.renderer.is_none());
+            game.set_screen(Screen::Inventory);
+            game.craft_grid[0] = Some(ItemStack::new("minecraft:oak_log", 1));
+            let result = game.craft_recipe().expect("oak log recipe").1;
+            assert_eq!((&*result.item, result.count), ("minecraft:oak_planks", 4));
+            for slot in game.inventory.iter_mut() {
+                *slot = Some(ItemStack::new("minecraft:dirt", 64));
+            }
+            game.inventory[35] = Some(ItemStack::new("minecraft:oak_planks", 62));
+            let reply = game
+                .station_command(&["click-slot", "200", "shift"])
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply["ok"], true);
+            assert_eq!(game.inventory[35].as_ref().map(|s| s.count), Some(62));
+            let planks: Vec<_> = game
+                .inventory
+                .iter()
+                .flatten()
+                .filter(|s| &*s.item == "minecraft:oak_planks")
+                .map(|s| s.count)
+                .collect();
+            assert_eq!(planks, [62]);
+            assert!(
+                game.craft_grid[0]
+                    .as_ref()
+                    .is_some_and(|s| &*s.item == "minecraft:oak_log" && s.count == 1)
+            );
+            assert!(game.carried.is_none());
+        });
     }
 }

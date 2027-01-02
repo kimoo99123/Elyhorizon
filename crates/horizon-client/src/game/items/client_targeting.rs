@@ -1,6 +1,57 @@
 //! Opt-in client targeting. Vanilla reach attributes and server attack validation stay intact.
 use super::{Game, Hit, commands::Target};
 use mod_api::{ClientTargeting, CrosshairTarget, EntityRef};
+use std::cell::Cell;
+
+/// A miss is a result too: later clicks in the same tick do not pick again.
+#[derive(Clone, Copy, Default)]
+pub(super) enum Pick<T> {
+    #[default]
+    Live,
+    Fixed(Option<T>),
+}
+
+/// Picks precede the tick's hotbar selection. Only a change in the liquid
+/// policy invalidates the block early; it must not discard the mob pick.
+#[derive(Default)]
+pub(super) struct Crosshair {
+    options: Cell<ClientTargeting>,
+    pub(super) block: Cell<Pick<Hit>>,
+    pub(super) mob: Pick<(usize, f64, [f64; 3])>,
+    reach: Cell<Option<f64>>,
+}
+
+impl Crosshair {
+    fn set_options(&self, options: ClientTargeting) {
+        if self.options.replace(options).pick_liquids != options.pick_liquids {
+            self.invalidate_block();
+        }
+    }
+
+    pub(super) fn invalidate_block(&self) {
+        self.block.set(Pick::Live);
+    }
+
+    pub(super) fn begin_tick(&mut self, hit: Option<Hit>) {
+        self.block.set(Pick::Fixed(hit));
+        self.mob = Pick::Live;
+    }
+
+    pub(super) fn release(&mut self) {
+        self.invalidate_block();
+        self.mob = Pick::Live;
+    }
+
+    pub(super) fn reach_or(&self, normal: impl FnOnce() -> f64) -> f64 {
+        self.reach.get().unwrap_or_else(normal)
+    }
+
+    /// Run the entity occlusion ray out to the block, not just the entity
+    /// interaction range. Restore the previous range even on a nested pick.
+    pub(super) fn with_reach<T>(&self, reach: f64, pick: impl FnOnce() -> T) -> T {
+        super::hand::with_entity_reach(&self.reach, reach, pick)
+    }
+}
 
 fn target_point(eye: [f64; 3], bounds: [[f64; 3]; 2], reach: f64) -> Option<([f64; 3], f64)> {
     if !reach.is_finite()
@@ -14,11 +65,11 @@ fn target_point(eye: [f64; 3], bounds: [[f64; 3]; 2], reach: f64) -> Option<([f6
     {
         return None;
     }
-    let point = std::array::from_fn(|i| eye[i].clamp(bounds[0][i], bounds[1][i]));
-    let distance = (0..3)
-        .map(|i| (point[i] - eye[i]).powi(2))
-        .sum::<f64>()
-        .sqrt();
+    let (point, distance_squared) =
+        horizon_client::lan::guest::eye_to_box_closest_and_distance_squared(
+            eye, bounds[0], bounds[1],
+        );
+    let distance = distance_squared.sqrt();
     (distance <= reach).then_some((point, distance))
 }
 
@@ -30,13 +81,22 @@ impl Game<'_> {
         if let Some(hit) = self.forced_hit {
             return Some(hit);
         }
+        if let Some(hit) = self.crosshair_answer_hit() {
+            return hit;
+        }
         let (origin, dir) = self.aim()?;
-        self.clip_ray(origin, dir, self.block_reach.max(self.entity_reach))
+        self.clip_crosshair_ray(
+            origin,
+            dir,
+            self.block_interaction_range()
+                .max(self.entity_interaction_range()),
+        )
     }
 
     pub(super) fn targeting(&self) -> ClientTargeting {
-        let mut options = self.client_targeting.get();
-        options.entity = options.entity.filter(|e| self.entity(e.id()) == Some(*e));
+        let mut options = self.crosshair.options.get();
+        options.entity = (options.entity)
+            .filter(|e| self.entity(e.id()) == Some(*e) && self.crosshair_answer.get().is_none());
         options
     }
     pub(super) fn set_targeting(&self, targeting: ClientTargeting) -> bool {
@@ -55,10 +115,7 @@ impl Game<'_> {
         {
             return false;
         }
-        if targeting.pick_liquids != self.client_targeting.get().pick_liquids {
-            self.tick_hit.set(None);
-        }
-        self.client_targeting.set(targeting);
+        self.crosshair.set_options(targeting);
         true
     }
     pub(super) fn clip_targeting_ray(
@@ -67,13 +124,27 @@ impl Game<'_> {
         dir: [f64; 3],
         reach: f64,
     ) -> Option<Hit> {
+        self.clip_targeting_ray_over(origin, dir, reach, true)
+    }
+    /// [`Self::clip_targeting_ray`], reading marked ghosts only where `ghosts`.
+    pub(super) fn clip_targeting_ray_over(
+        &self,
+        origin: [f64; 3],
+        dir: [f64; 3],
+        reach: f64,
+        ghosts: bool,
+    ) -> Option<Hit> {
         if !self.native_window() || !self.targeting().pick_liquids {
-            return self.clip_ray(origin, dir, reach);
+            return if ghosts {
+                self.clip_crosshair_ray(origin, dir, reach)
+            } else {
+                self.clip_ray(origin, dir, reach)
+            };
         }
         use horizon_core::geometry::Vec3;
         use horizon_world::world_ray::{RayBlockMode, RayFluidMode, clip_world};
         // Boat placement already supplies the block outlines and real fluid shapes.
-        let mut rays = super::boats::OutlineFluidRay(self);
+        let mut rays = super::boats::OutlineFluidRay(self, ghosts);
         let start = Vec3::new(origin[0], origin[1], origin[2]);
         let end = Vec3::new(
             origin[0] + dir[0] * reach,
@@ -102,7 +173,10 @@ impl Game<'_> {
     }
     pub(super) fn targeting_entity_hit(&self, entity: EntityRef) -> Option<([f64; 3], f64)> {
         let remote = self.remote.as_ref().filter(|r| r.logged_in)?;
-        if !self.native_window() || remote.entity_id as u32 == entity.id() {
+        if !self.native_window()
+            || remote.entity_id as u32 == entity.id()
+            || self.same_camera_vehicle_chain(entity.id())
+        {
             return None;
         }
         let target = self.native_client_entity_target(entity)?;
@@ -115,17 +189,15 @@ impl Game<'_> {
             | Target::Cart(_)
             | Target::Crystal(_)
             | Target::Tnt(_)
+            | Target::Falling(_)
             | Target::DragonPart(_)
             | Target::Cushion(_) => true,
             Target::Other(id) => self.interactions.contains_key(&(id as i32)),
-            Target::Projectile(id) => self.creatures.projectiles.iter().any(|p| {
-                p.id == id
-                    && (super::deflect::redirectable(p)
-                        || matches!(
-                            p.kind,
-                            horizon_client::projectiles::ProjectileKind::ShulkerBullet { .. }
-                        ))
-            }),
+            Target::Projectile(id) => self
+                .creatures
+                .projectiles
+                .iter()
+                .any(|p| p.id == id && self.attackable_projectile(p)),
             _ => false,
         };
         if !attackable {
@@ -138,13 +210,16 @@ impl Game<'_> {
             })
         })?;
         let eye = self.eye_position()?;
-        let (point, distance) = target_point(eye, bounds, self.entity_reach)?;
+        let (point, distance) = target_point(eye, bounds, self.entity_interaction_range())?;
         if !self.held_range_allows(distance) {
             return None;
         }
-        if distance > 0.0 && !self.targeting().hit_through_walls {
+        if distance > 0.0
+            && !self.targeting().hit_through_walls
+            && !self.crosshair_answer_is(entity)
+        {
             let dir = std::array::from_fn(|i| (point[i] - eye[i]) / distance);
-            if self.clip_ray(eye, dir, distance).is_some() {
+            if self.clip_crosshair_ray(eye, dir, distance).is_some() {
                 return None;
             }
         }
@@ -237,6 +312,7 @@ mod tests {
                         properties: vec![],
                     },
                     session: 1,
+                    options: 0,
                 })
                 .encode(),
             )
@@ -247,6 +323,7 @@ mod tests {
             login::Serverbound::LoginAcknowledged(_)
         ));
         server.recv().unwrap(); // Brand.
+        server.recv().unwrap(); // Mod list.
         server.recv().unwrap(); // Client information.
         server
             .send(&cfg::Clientbound::FinishConfiguration(Empty).encode())
@@ -312,7 +389,6 @@ mod tests {
                 game.title = None;
                 game.player =
                     Some(PlayerMotion::new(game.motion, Vec3::new(0.5, 1.0, 0.5)).unwrap());
-                game.entity_reach = 3.0;
                 game.world
                     .chunks
                     .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
@@ -446,12 +522,32 @@ mod tests {
                 *state.targets.lock().unwrap() = vec![entity];
                 game.yaw = 90.0; // The override is off the aiming ray.
                 assert!(game.entity_targeted());
-                game.entity_reach = 1.0;
+                game.player
+                    .as_mut()
+                    .unwrap()
+                    .set_modifier(
+                        "minecraft:entity_interaction_range",
+                        "test:short_reach",
+                        -2.0,
+                        "add_value",
+                        true,
+                    )
+                    .unwrap();
                 assert!(!game.entity_targeted());
                 assert!(game.targeting_entity_hit(entity).is_none());
                 assert!(game.mod_attack_targets());
                 assert!(sent_attacks(game, &mut server).is_empty());
-                game.entity_reach = 3.0;
+                game.player
+                    .as_mut()
+                    .unwrap()
+                    .set_modifier(
+                        "minecraft:entity_interaction_range",
+                        "test:short_reach",
+                        -2.0,
+                        "add_value",
+                        false,
+                    )
+                    .unwrap();
                 let stone = game
                     .pack
                     .assets

@@ -92,6 +92,13 @@ fn lists_adds_and_removes_as_the_game_reads_them() {
     let folder = find(&world, "folder pack").unwrap();
     let trash = root.join("trash");
     std::env::set_var(crate::desktop_seams::TRASH_ENV, &trash);
+    // A world that can't be locked keeps its pack: no folder opens as a lock file.
+    let lock = world.join("session.lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    remove(&world, &folder).unwrap_err();
+    assert!(folder.path.is_dir());
+    fs::remove_dir(&lock).unwrap();
     remove(&world, &folder).unwrap();
     std::env::remove_var(crate::desktop_seams::TRASH_ENV);
     assert!(trash.join("folder pack/pack.mcmeta").is_file());

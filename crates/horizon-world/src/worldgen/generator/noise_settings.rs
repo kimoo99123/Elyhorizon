@@ -4,6 +4,7 @@ use super::*;
 pub(super) struct DecodedNoiseSettings {
     pub(super) settings: Settings,
     pub(super) router: RouterSamplers,
+    pub(super) external_density: bool,
     pub(super) debug_density: Vec<(String, Arc<dyn DensitySampler>)>,
     pub(super) aquifer: Option<[Arc<dyn DensitySampler>; 6]>,
     pub(super) rule: MaterialRule,
@@ -58,18 +59,46 @@ impl GeneratorData {
         seed: i64,
         level: Option<(i32, i32)>,
     ) -> Result<DecodedNoiseSettings, GeneratorError> {
+        self.decode_noise_settings_mapped(settings_json, seed, level, None)
+    }
+    /// [`Self::decode_noise_settings`] for a level whose noises read at `coordinate_map`'s
+    /// columns (`horizon_core::density::coordinate_map`).
+    pub(super) fn decode_noise_settings_mapped(
+        &self,
+        settings_json: &Value,
+        seed: i64,
+        level: Option<(i32, i32)>,
+        coordinate_map: Option<std::sync::Arc<dyn horizon_core::density::CoordinateMap>>,
+    ) -> Result<DecodedNoiseSettings, GeneratorError> {
         let data = self;
-        let registry = data.registry;
+        let registry = data.registry();
         let heights = heights(settings_json, level)?;
         let codec = crate::registry::BlockStateJsonCodec::new(registry, data.integers.clone())
             .map_err(|e| resource(e.to_string()))?;
+        // 26.4 dropped `default_block`: the terrain's solid base is the material rule's.
+        let default_block = match settings_json.get("default_block") {
+            Some(value) if !value.is_null() => state(&codec, value)?,
+            _ => {
+                let material = settings_json["material_rule"].as_str();
+                let name = match material
+                    .map_or("", |name| name.strip_prefix("minecraft:").unwrap_or(name))
+                {
+                    "nether" => "minecraft:netherrack",
+                    "end" => "minecraft:end_stone",
+                    _ => "minecraft:stone",
+                };
+                registry
+                    .default_state(name)
+                    .ok_or_else(|| resource(format!("missing block {name}")))?
+            }
+        };
         let settings = Settings {
             noise_min_y: heights.min_y,
             noise_height: heights.height,
             level_min_y: heights.level_min_y,
             level_height: heights.level_height,
             sea_level: heights.sea_level,
-            default_block: state(&codec, &settings_json["default_block"])?,
+            default_block,
             default_fluid: state(&codec, &settings_json["default_fluid"])?,
             legacy: settings_json["legacy_random_source"]
                 .as_bool()
@@ -78,7 +107,17 @@ impl GeneratorData {
                 .as_bool()
                 .unwrap_or(false),
         };
-        let mut densities = DensityRegistry::from_json(&data.noises, &data.densities)?;
+        let mut densities = DensityRegistry::from_json_in(
+            &data.noises,
+            &data.densities,
+            super::super::anchor::WorldGenerationContext::with_generator(
+                heights.level_min_y,
+                heights.level_height,
+                heights.min_y,
+                heights.height,
+                heights.sea_level,
+            ),
+        )?;
         let router =
             NoiseRouter::from_json(&settings_json["noise_router"].to_string(), &mut densities)?;
         // NoiseGeneratorSettings.debugFunctions: a registered density or an
@@ -106,13 +145,14 @@ impl GeneratorData {
             .filter(|v| !v.is_null())
             .map(|v| AquiferConfig::from_json(&v.to_string(), &mut densities))
             .transpose()?;
-        let mut library = MaterialRuleLibrary::from_json(
+        let mut library = MaterialRuleLibrary::from_json_mapped(
             &data.rules,
             &data.conditions,
             &codec,
             densities,
             seed,
             settings.legacy,
+            coordinate_map,
         )?;
         let router = library.compile_router(router)?;
         let debug_density = debug_functions
@@ -148,7 +188,10 @@ impl GeneratorData {
                 .collect::<Result<_, GeneratorError>>()?,
             _ => Vec::new(),
         };
+        // All roots, including the selected material rule, debug functions
+        // and spawn targets, have now gone through the same compiler.
         Ok(DecodedNoiseSettings {
+            external_density: library.has_external_inputs(),
             settings,
             router,
             debug_density,

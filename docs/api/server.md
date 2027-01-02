@@ -36,10 +36,11 @@ address), op and deop, the whitelist, and metrics as Prometheus text.
 6. Watch: `GET /api/v1/events` with `Accept: text/event-stream` streams what happens as server-sent events: every
    log line (`log`), the supervisor's `phase`, and the game's typed `join`, `leave`, `kick`, `chat` and `death`
    events with the player's name and UUID (`?types=chat,death` picks some). `Last-Event-ID` (or `?since=N`)
-   resumes after a reconnection; without `Accept: text/event-stream` it answers the events after `since` as JSON.
+   resumes after a reconnection (the numbers start over when `horizon-server` restarts: one above the newest
+   gets everything kept); without `Accept: text/event-stream` it answers the events after `since` as JSON.
 7. A tool written for vanilla: turn on vanilla's management protocol (`management-server-enabled = true` in
    `[properties]`, [hosting.md](../hosting.md#tools-written-for-vanillas-management-protocol)); it answers as vanilla
-   26.3's does, and `rpc.discover` describes it.
+   26.4.1's does, and `rpc.discover` describes it.
 8. A tool that speaks RCON (a hosting panel, a Discord bridge): turn on `enable-rcon` with a password in
    `[properties]` ([hosting.md](../hosting.md#tools-that-speak-rcon)); a command runs as one typed in the console.
 9. A tool that reads the GS4 query (a server list, a status page): turn on `enable-query` in `[properties]`
@@ -68,6 +69,29 @@ curl -s -H "Authorization: Bearer $token" -X PATCH -d '{"changes": {"world.diffi
 # {"applied":["world.difficulty"],"restart":[],"running":true,"saved":["world.difficulty"]}
 curl -s -H "Authorization: Bearer $token" -o world.zip "http://$address/api/v1/backups/download?name=2026-10-31T12-00-00Z-manual.zip"
 ```
+
+With `[api] tls = true`, the listener speaks HTTPS only (plain HTTP gets no reply), so use `https://` and
+verify the certificate. `[api] bind` takes an IP address and a port, not a hostname. `.horizon/api.json`
+reports the bound address, so a wildcard bind such as `0.0.0.0:8131` or `[::]:8131` shows up there
+unchanged. The generated certificate names `localhost`, `127.0.0.1` and `::1`, plus the explicit IP in
+`[api] bind` (never the wildcards). For a local call on a wildcard bind, use `127.0.0.1` or `[::1]` with the
+same port; for a remote call, bind the reachable IP and dial that IP in the URL. The generated certificate is
+written on the first start only: changing `[api] bind` later keeps the existing certificate, so remove
+`.horizon/api-keystore.p12` and `.horizon/api-keystore-password` to regenerate it, or configure
+`api.tls_keystore`. A certificate signed by your own CA works with `--cacert ca.pem`;
+for the generated self-signed certificate, export it from `.horizon/api-keystore.p12` (alias `horizon`,
+password in `.horizon/api-keystore-password`), compare its SHA-256 fingerprint with `fingerprint` in
+`.horizon/api.json`, and pass the exported certificate to `--cacert`:
+
+```sh
+# Example: [api] bind = "0.0.0.0:8131", so api.json has "address": "0.0.0.0:8131".
+keytool -exportcert -rfc -alias horizon -storetype PKCS12 -keystore .horizon/api-keystore.p12 \
+  -storepass "$(cat .horizon/api-keystore-password)" > horizon.pem
+curl -s --cacert horizon.pem -H "Authorization: Bearer $token" "https://127.0.0.1:8131/api/v1/status"
+```
+
+`horizon-server` CLI commands use the address, `tls` flag and `fingerprint` from `.horizon/api.json` automatically,
+dialing loopback themselves when the address is a wildcard.
 
 ## Stability
 

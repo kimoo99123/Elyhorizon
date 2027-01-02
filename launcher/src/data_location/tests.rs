@@ -881,7 +881,7 @@ fn server_runtime_current_elsewhere_is_refused() {
     fs::create_dir_all(&root).unwrap();
     dir_link(&outside.0, &root.join("current"));
     let error = migrate(&f.source, &f.target(), &f.bootstrap, |_| {}).unwrap_err();
-    assert!(error.contains("a link Horizon did not make"), "{error}");
+    assert!(error.contains("a link KNG Client did not make"), "{error}");
     assert_eq!(fs::read(&f.bootstrap).unwrap(), f.pointer);
     assert_eq!(fs::read(outside.0.join("sentinel")).unwrap(), b"untouched");
     #[cfg(unix)]
@@ -898,7 +898,7 @@ fn a_linked_server_runtime_is_refused() {
     fs::create_dir_all(&elsewhere).unwrap();
     dir_link(&elsewhere, &f.source.launcher.join("server-runtime"));
     let error = migrate(&f.source, &f.target(), &f.bootstrap, |_| {}).unwrap_err();
-    assert!(error.contains("a link Horizon did not make"), "{error}");
+    assert!(error.contains("a link KNG Client did not make"), "{error}");
     assert_eq!(fs::read(&f.bootstrap).unwrap(), f.pointer);
 }
 
@@ -916,7 +916,7 @@ fn server_game_files_through_a_linked_folder_are_refused() {
         &root.join("releases/v1/.local/horizon-client"),
     );
     let error = migrate(&f.source, &f.target(), &f.bootstrap, |_| {}).unwrap_err();
-    assert!(error.contains("a link Horizon did not make"), "{error}");
+    assert!(error.contains("a link KNG Client did not make"), "{error}");
     assert_eq!(fs::read(&f.bootstrap).unwrap(), f.pointer);
 }
 
@@ -1153,11 +1153,7 @@ fn a_missing_or_unreadable_location_is_reported_before_the_window_opens() {
         game: temp.0.join("unplugged/game"),
         build: temp.0.join("unplugged/build"),
     };
-    let pointer = serde_json::to_vec(&Location {
-        version: 1,
-        roots: roots.clone(),
-    })
-    .unwrap();
+    let pointer = serde_json::to_vec(&Location { version: 1, roots }).unwrap();
     fs::write(&bootstrap, &pointer).unwrap();
     let error = startup_error_at(&bootstrap).expect("a missing folder must reach the window");
     assert!(error.contains("is missing"), "{error}");
@@ -1327,7 +1323,7 @@ fn unit_tests_never_resolve_the_real_profile() {
 fn windows_moves_unicode_and_spaced_data_with_a_physical_ascii_build_folder() {
     for build in ["build", "launcher", "launcher/native-build"] {
         let f = Fixture::new(build);
-        let missing = f.temp.0.join("My Games").join("Horizon");
+        let missing = f.temp.0.join("My Games").join("KNG Client");
         let existing = f.temp.0.join("Users/Ирина/AppData/Local/Horizon");
         let ordinary = f.temp.0.join("Horizon_Data-2");
         fs::create_dir_all(&existing).unwrap();
@@ -1490,4 +1486,47 @@ fn a_stop_is_honoured_only_before_the_renames() {
             assert!(reusable(&target));
         }
     }
+}
+
+#[test]
+fn streaming_copy_and_verify_handles_empty_multichunk_and_many_small_files() {
+    let mut f = Fixture::new("build");
+    let large: Vec<u8> = (0..(300 * 1024 + 137))
+        .map(|i| ((i * 31 + 17) & 0xff) as u8)
+        .collect();
+    let assets = f.source.game.join("assets/objects");
+    fs::create_dir_all(&assets).unwrap();
+    fs::write(assets.join("empty.bin"), b"").unwrap();
+    fs::write(assets.join("large.bin"), &large).unwrap();
+    for dir in 0..8 {
+        let sub = assets.join(format!("{dir:02x}"));
+        fs::create_dir_all(&sub).unwrap();
+        for file in 0..12 {
+            fs::write(
+                sub.join(format!("asset-{file:02}.dat")),
+                format!("payload-{dir}-{file}").as_bytes(),
+            )
+            .unwrap();
+        }
+    }
+    f.original = snapshot(&f.temp.0.join("source"));
+
+    let mut verified = 0usize;
+    let moved = migrate(&f.source, &f.target(), &f.bootstrap, |message| {
+        if message == progress::FILE {
+            verified += 1;
+        }
+    })
+    .unwrap();
+
+    // 3 fixture files + empty.bin + large.bin + 8 * 12 small files = 101 files.
+    assert_eq!(verified, 3 + 2 + 8 * 12);
+    assert_eq!(
+        fs::read(moved.game.join("assets/objects/large.bin")).unwrap(),
+        large
+    );
+    assert!(fs::read(moved.game.join("assets/objects/empty.bin"))
+        .unwrap()
+        .is_empty());
+    f.migrated(&moved);
 }

@@ -1,5 +1,9 @@
 //! The launcher's generated executable for trait mods.
-use super::{internals, Bundle};
+use super::{
+    internals,
+    stopped::{shown, shown_error},
+    Bundle,
+};
 use horizon_platform::mod_package::index::native::{
     all_dependencies, check_sdk_dependency, dependency_tables, has_mod_api_dependency,
 };
@@ -21,8 +25,8 @@ fn write(path: &Path, value: &toml::Table) -> Result<(), String> {
 }
 
 pub(super) const PACKAGE: &str = "horizon-native-game";
-/// The official game's package and executable (docs/layers.md, "How a Horizon crate plugs in"):
-/// horizon-client's game with Horizon's own parts, the one the release ships as `horizon-client`.
+/// The official game's package and executable (docs/layers.md, "How a KNG Client crate plugs in"):
+/// horizon-client's game with KNG Client's own parts, the one the release ships as `horizon-client`.
 pub(super) const OFFICIAL: &str = "horizon-official";
 
 /// Whether the staged revision has the official game. One from before it ships horizon-client's
@@ -45,7 +49,7 @@ pub(super) fn template(path: &Path) -> Result<String, String> {
     fs::read_to_string(path).ok()
         .filter(|template| ["/* MOD_ENTRIES */", "/* MOD_SLOTS */", "/* BUILT_MODS */"].iter()
             .all(|marker| template.matches(marker).count() == 1))
-        .ok_or_else(|| crate::i18n::tr("This game source has no native inventory entry template. Update Horizon and rebuild the mods against this game.").to_string())
+        .ok_or_else(|| crate::i18n::tr("This game source has no native inventory entry template. Update KNG Client and rebuild the mods against this game.").to_string())
 }
 
 pub(super) fn main_rs(template: &str, mods: &[&horizon_platform::mod_package::Manifest]) -> String {
@@ -130,10 +134,12 @@ pub(super) enum ProjectError {
 impl std::fmt::Display for ProjectError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use crate::i18n::trf;
+        // The reason quotes the mod's Cargo.toml.
         let message = match self {
-            Self::Cargo { mod_id, reason } => {
-                trf("{mod}: {error}", &[("mod", mod_id), ("error", reason)])
-            }
+            Self::Cargo { mod_id, reason } => trf(
+                "{mod}: {error}",
+                &[("mod", mod_id), ("error", &shown_error(reason))],
+            ),
             Self::PackageName { mod_id } => {
                 trf("{mod}: Cargo.toml has no package name.", &[("mod", mod_id)])
             }
@@ -143,7 +149,7 @@ impl std::fmt::Display for ProjectError {
             ),
             Self::GameDependency { mod_id, key } => trf(
                 "E_GAME_DEPENDENCY: {mod}: Cargo.toml depends on the game ({key}). Declare game internals through horizon-internals instead.",
-                &[("mod", mod_id), ("key", key)],
+                &[("mod", mod_id), ("key", &shown(key))],
             ),
         };
         f.write_str(&message)
@@ -163,15 +169,16 @@ impl<'a> Project<'a> {
 
     pub(super) fn read(bundle: &'a Bundle) -> Result<Self, ProjectError> {
         let mod_id = || bundle.manifest.id.clone();
-        let cargo = read(&bundle.dir.join("Cargo.toml")).map_err(|reason| ProjectError::Cargo {
-            mod_id: mod_id(),
-            reason,
-        })?;
+        let mut cargo =
+            read(&bundle.dir.join("Cargo.toml")).map_err(|reason| ProjectError::Cargo {
+                mod_id: mod_id(),
+                reason,
+            })?;
         for section in ["patch", "replace"] {
             if cargo.contains_key(section) {
                 return Err(ProjectError::Cargo {
                     mod_id: mod_id(),
-                    reason: format!("[{section}] is not allowed in a native mod"),
+                    reason: super::prebuilt::section_reason(section),
                 });
             }
         }
@@ -246,6 +253,7 @@ impl<'a> Project<'a> {
         if !has_mod_api_dependency(&cargo) {
             return Err(ProjectError::ApiDependency { mod_id: mod_id() });
         }
+        super::prebuilt::leave_out_unused(&mut cargo);
         Ok(Self {
             bundle,
             cargo,
@@ -613,6 +621,10 @@ mod tests {
                 Some("example: E_SDK_SOURCE: horizon-mod-api: the SDK is no longer named by git; write horizon-mod-api = { path = \".horizon/sdk/api/crates/horizon-mod-api\" }"),
             ),
             (
+                "'1'\n\"bad\\nother: refused\" = { git = 'x' }",
+                Some("example: bad\\nother: refused: git source is refused"),
+            ),
+            (
                 "'0.1'",
                 Some("example: E_SDK_SOURCE: horizon-mod-api: a version names no source, so Cargo would take horizon-mod-api from crates.io"),
             ),
@@ -738,7 +750,7 @@ mod tests {
                 &internals::Catalog::default(),
             )
             .unwrap_err();
-            assert!(error.contains("Update Horizon and rebuild"), "{error}");
+            assert!(error.contains("Update KNG Client and rebuild"), "{error}");
             assert!(!stage_dir.join(GAME).exists());
             assert!(!stage_dir.join("native-api").exists());
         }

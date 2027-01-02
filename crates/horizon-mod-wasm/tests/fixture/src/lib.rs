@@ -12,12 +12,53 @@ pub struct Mod;
 
 #[mod_api::horizon_mod]
 impl Hooks for Mod {
+    fn edit_creative_mode_tab_contents(
+        &self,
+        host: &dyn mod_api::Host,
+        event: &mut mod_api::EditCreativeModeTabContentsEvent<'_>,
+    ) {
+        creative_catalog::edit(host, event);
+    }
+
+    fn build_creative_mode_tab_contents(
+        &self,
+        host: &mut dyn mod_api::ClientHost,
+        event: &mut mod_api::BuildCreativeModeTabContentsEvent<'_>,
+    ) {
+        creative_catalog::legacy(host, event);
+    }
+
+    fn client_tick_pre(
+        &self,
+        host: &mut dyn mod_api::ClientHost,
+        _: &mut mod_api::ClientTickPreEvent,
+    ) {
+        creative_catalog::client_tick(host);
+    }
+
+    fn broadcast_message(
+        &self,
+        host: &dyn mod_api::Host,
+        event: &mut mod_api::BroadcastMessageEvent<'_>,
+    ) -> mod_api::Flow {
+        creative_catalog::acknowledge(host, event)
+    }
+
     fn entity_interact(
         &self,
         host: mod_api::HostSide<'_>,
         event: &mut mod_api::EntityInteractEvent<'_>,
     ) -> Option<mod_api::InteractionResult> {
         predicted_use::entity_interact(host, event)
+    }
+
+    #[listener(packets = "ping")]
+    fn client_packet_body(
+        &self,
+        _: &mut dyn mod_api::ClientHost,
+        event: &mut mod_api::ClientPacketBodyEvent<'_>,
+    ) {
+        assert_eq!(event.packet.id.path(), "ping");
     }
 
     fn client_packet_send(
@@ -46,6 +87,10 @@ impl Hooks for Mod {
         host: &dyn mod_api::ClientHost,
         event: &mut mod_api::TickTargetMillisEvent,
     ) {
+        if event.millis == -3.0 {
+            event.millis = objectives::client_score(host) as f32;
+            return;
+        }
         if event.millis == -2.0 {
             event.millis = strict_math_checks::check_vectors() as f32;
             return;
@@ -132,6 +177,7 @@ impl Hooks for Mod {
         event.commands.extend([
             mod_api::Command::new("wasmheal <targets:players>"),
             mod_api::Command::new("wasmentity <target:entity>"),
+            mod_api::Command::new("wasmlead <target:entity> <extend:boolean>"),
             mod_api::Command::new("wasmentities <targets:entities>"),
             mod_api::Command::new("wasmplayer <target:player>"),
             mod_api::Command::new("wasmcauldron"),
@@ -146,6 +192,25 @@ impl Hooks for Mod {
         event: &mut mod_api::RunModCommandEvent<'_>,
     ) -> mod_api::Flow {
         match event.command.literals.first().map(String::as_str) {
+            Some("wasmlead") => {
+                use mod_api::{CommandArgumentValue, LeashDistanceError};
+                let Some(CommandArgumentValue::Entity(target)) = event.command.argument("target")
+                else {
+                    panic!("expected a resolved entity");
+                };
+                let Some(CommandArgumentValue::Boolean(extend)) = event.command.argument("extend")
+                else {
+                    panic!("expected the lead mode");
+                };
+                target
+                    .set_leash_distance(host, extend.then_some((14.0, 16.0)))
+                    .unwrap();
+                assert_eq!(
+                    target.set_leash_distance(host, Some((16.0, 14.0))),
+                    Err(LeashDistanceError::SnapBeforeElastic)
+                );
+                return mod_api::Flow::Cancel;
+            }
             Some("wasmbulkfiles") => {
                 bulk_files::check(host);
                 return mod_api::Flow::Cancel;
@@ -258,6 +323,10 @@ impl Hooks for Mod {
     ) {
         runtime_environment::started(host);
         capability_registration::started(host);
+        creative_catalog::server_started(host);
+        if host.is_loaded("scoreboard_probe") {
+            objectives::server_started(host);
+        }
         if host.is_loaded("datapack_fixture") {
             datapack::read(host);
         }
@@ -273,8 +342,10 @@ impl Hooks for Mod {
         mod_api::Flow::Continue
     }
 
-    fn blocks(&self, _: &mod_api::RegistrationContext, event: &mut mod_api::BlocksEvent<'_>) {
-        part_state::blocks(event);
+    fn blocks(&self, cx: &mod_api::RegistrationContext, event: &mut mod_api::BlocksEvent<'_>) {
+        if cx.mods().get(part_state::PROBE).is_some() {
+            part_state::blocks(event);
+        }
     }
 
     fn register(&self, registrar: &mut dyn mod_api::Registrar, cx: &mod_api::RegistrationContext) {
@@ -287,7 +358,9 @@ impl Hooks for Mod {
         predicted_use::register(registrar);
         cauldron::register(registrar);
         tick_reply::register(registrar);
-        part_state::register(registrar);
+        if cx.mods().get(part_state::PROBE).is_some() {
+            part_state::register(registrar);
+        }
         registrar.register_custom_stat("steps").unwrap();
         if cx.mods().get("wasm_storage_attempt_observer").is_some() {
             storage_attempts::register(registrar);

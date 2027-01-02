@@ -3,15 +3,13 @@
 A content mod adds blocks, items, recipes, loot, models and textures with data files alone. In this page you
 make one block, see it in the game, and pack it as a `.hmod`.
 
-You need Rust 1.95 or newer (`cargo`) and the Horizon launcher with an instance to play in.
+You need Rust 1.95 or newer with Cargo and the Horizon launcher with an instance to play in.
 
 ## 1. Install the mod tool
 
-```sh
-cargo install --locked --git https://github.com/horizon-rust/horizon cargo-horizon-mod
-```
-
-This adds the `cargo horizon-mod` command.
+[Install and check `cargo horizon-mod`](../tutorials/01-setup.md#1-install-the-tool).
+Use the source instructions unless a separate tool release has a prebuilt archive for your platform.
+Content mods need no SDK.
 
 ## 2. Make the project
 
@@ -55,8 +53,8 @@ types to a world.
 cargo horizon-mod build
 ```
 
-This validates the content with the same checks the game uses and writes `target/horizon-mod/glowing_blocks.hmod`,
-the file you share.
+This checks the manifest, content declarations and internal references, removes any earlier
+`target/horizon-mod/glowing_blocks.hmod` first, and writes the new `.hmod` file you share.
 
 ## 4. Play it
 

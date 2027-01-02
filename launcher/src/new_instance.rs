@@ -1,9 +1,8 @@
-//! New instance's kinds (docs/design-system.md, "Night"; plan R0, screen 4): Horizon, Vanilla
+//! New instance's kinds (docs/design-system.md, "Night"; plan R0, screen 4): KNG Client, Vanilla
 //! (Minecraft: Java Edition as Mojang ships it) and Modded (with Fabric, Quilt, Forge or NeoForge). A Java kind picks
 //! its version from Mojang's public list (`minecraft_versions`), fetched once when the dialog first
 //! needs it; the game itself comes with the first Play, for an account that owns it.
 use super::*;
-use crate::plate::alpha;
 use crate::shell::{c, Action};
 use horizon_launcher::loaders::{self, Kind as Loader};
 use horizon_launcher::minecraft_versions::{Kind as VersionKind, Versions};
@@ -92,7 +91,7 @@ impl JavaChoice {
 /// `base`, or "base 2", "base 3"… when an instance already has it (names ignore case, as
 /// `instances::create` does).
 fn free_name(base: String, taken: &[&str]) -> String {
-    let free = |n: &String| !taken.iter().any(|t| t.eq_ignore_ascii_case(n));
+    let free = |n: &String| !taken.iter().any(|t| instances::folded_name_eq(t, n));
     if free(&base) {
         return base;
     }
@@ -118,7 +117,7 @@ impl Launcher {
     }
 
     /// The name a new instance gets for what it plays now (the mockup's `defaultName`): "My
-    /// Horizon", "Vanilla 1.21.4", "Fabric 1.21.4", numbered past the ones already taken.
+    /// KNG Client", "Vanilla 1.21.4", "Fabric 1.21.4", numbered past the ones already taken.
     fn default_name(&self) -> Option<String> {
         let j = &self.instances.dialog.as_ref()?.java;
         let versions = match &self.instances.versions {
@@ -126,7 +125,7 @@ impl Launcher {
             _ => None,
         };
         let base = match j.kind {
-            NewKind::Horizon => tr("My Horizon").to_string(),
+            NewKind::Horizon => tr("My KNG Client").to_string(),
             _ => j.default_name(&j.minecraft(versions)?),
         };
         let taken: Vec<&str> = self
@@ -134,6 +133,7 @@ impl Launcher {
             .list
             .iter()
             .map(|i| i.name.as_str())
+            .chain(self.instances.removed.as_deref())
             .collect();
         Some(free_name(base, &taken))
     }
@@ -236,13 +236,13 @@ impl Launcher {
         .detach();
     }
 
-    /// The tabs over a new instance's dialog: Horizon, Vanilla, Modded.
+    /// The tabs over a new instance's dialog: KNG Client, Vanilla, Modded.
     pub(super) fn kind_tabs(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let now = self.instances.dialog.as_ref().map(|d| d.java.kind);
         div().flex().gap(px(4.)).children(
             [
-                (NewKind::Horizon, "Horizon"),
+                (NewKind::Horizon, "KNG Client"),
                 (NewKind::Vanilla, "Vanilla"),
                 (NewKind::Modded, "Modded"),
             ]
@@ -335,19 +335,19 @@ impl Launcher {
                         .child(tr("No version matches.").to_string())
                         .into_any_element()
                 } else {
-                    div()
-                        .id("mc-versions")
-                        .flex()
-                        .flex_col()
-                        .h(px(6. * 32. + 8.))
-                        .p(px(4.))
-                        .overflow_y_scroll()
-                        .on_scroll(|_, _, cx| cx.stop_propagation())
-                        .rounded(px(night::RADIUS_CONTROL))
-                        .border_1()
-                        .border_color(alpha(n.stroke, n.stroke_alpha))
-                        .children(rows)
-                        .into_any_element()
+                    crate::pad_nav::viewport_scope(
+                        div()
+                            .id("mc-versions")
+                            .flex()
+                            .flex_col()
+                            .h(px(6. * 32. + 8.))
+                            .p(px(4.))
+                            .overflow_y_scroll()
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
+                            .rounded(px(night::RADIUS_CONTROL))
+                            .children(rows),
+                    )
+                    .into_any_element()
                 }
             }
         };
@@ -399,7 +399,6 @@ impl Launcher {
                 .h(px(48.))
                 .w(px(180.))
                 .justify_start()
-                .when(on, |d| d.border_2().border_color(c(n.accent_hi)))
                 .gap(px(10.))
                 .children(logo.map(|logo| instance_icons::centred(logo, 24., scale).relative()))
                 .child(
@@ -500,18 +499,18 @@ impl Launcher {
                 Some(l.version.clone()),
             )
         }));
-        div()
-            .id("loader-versions")
-            .flex()
-            .flex_col()
-            .h(px(4. * 28. + 8.))
-            .p(px(4.))
-            .overflow_y_scroll()
-            .rounded(px(night::RADIUS_CONTROL))
-            .border_1()
-            .border_color(alpha(n.stroke, n.stroke_alpha))
-            .children(rows)
-            .into_any_element()
+        crate::pad_nav::viewport_scope(
+            div()
+                .id("loader-versions")
+                .flex()
+                .flex_col()
+                .h(px(4. * 28. + 8.))
+                .p(px(4.))
+                .overflow_y_scroll()
+                .rounded(px(night::RADIUS_CONTROL))
+                .children(rows),
+        )
+        .into_any_element()
     }
 }
 
@@ -534,7 +533,7 @@ pub(super) fn create_java(
         .transpose()?;
     let made = instances::create_java(name, minecraft)?;
     match loader {
-        Some(loader) => instances::edit(&made.id, |m| {
+        Some(loader) => instances::edit_id(&made.id, |m| {
             m.java.get_or_insert_with(Default::default).loader = Some(loader)
         }),
         None => Ok(made),
@@ -577,10 +576,19 @@ mod tests {
 
     #[test]
     fn a_default_name_skips_the_ones_taken() {
-        assert_eq!(free_name("My Horizon".into(), &["Horizon"]), "My Horizon");
+        assert_eq!(free_name("My KNG Client".into(), &["KNG Client"]), "My KNG Client");
         assert_eq!(
-            free_name("My Horizon".into(), &["my horizon", "My Horizon 2"]),
-            "My Horizon 3"
+            free_name("My KNG Client".into(), &["my horizon", "My KNG Client 2"]),
+            "My KNG Client 3"
+        );
+        assert_eq!(
+            free_name("Мой Horizon".into(), &["мой Horizon"]),
+            "Мой Horizon 2"
+        );
+        // Taken names include the removed instance's reserved name as well.
+        assert_eq!(
+            free_name("Мой Horizon".into(), &["мой Horizon", "МОЙ HORIZON 2"]),
+            "Мой Horizon 3"
         );
     }
 }

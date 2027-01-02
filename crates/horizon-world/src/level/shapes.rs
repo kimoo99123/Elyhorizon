@@ -11,7 +11,7 @@ use horizon_core::{
 };
 use {
     super::{
-        LevelAccess, Sim,
+        Behaviours, LevelAccess, Sim,
         classes::Class,
         query::{axis_of, clockwise, counter_clockwise, is_horizontal},
         states::BlockId,
@@ -24,6 +24,86 @@ use {
 const GEYSER_ERUPTION_START: &str = "minecraft:block.potent_sulfur.geyser_eruption";
 /// `SoundEvents.GEYSER_CONTINUOUS_START`.
 const GEYSER_CONTINUOUS_START: &str = "minecraft:block.potent_sulfur.geyser_continuous_eruption";
+
+/// Per state: the distance of dry leaves, [`Self::KEEPS`] or [`Self::LOUD`]; and
+/// `LeavesBlock.getDistanceAt`.
+#[derive(Clone, Copy)]
+pub(super) struct QuietShape(i8, i8);
+impl QuietShape {
+    /// A shape update answers this state and does nothing else.
+    const KEEPS: i8 = -1;
+    /// Ask the block's own `updateShape`.
+    const LOUD: i8 = -2;
+}
+
+impl Behaviours {
+    /// `JukeboxBlockEntity.isInPlaylistMode`: the block above is a
+    /// `JUKEBOX_CONTAINERS` tag member holding a container block entity,
+    /// except a chest that is one half of a double chest.
+    pub fn jukebox_is_in_playlist_mode<L: LevelAccess + ?Sized>(
+        &self,
+        level: &L,
+        pos: BlockPos,
+    ) -> bool {
+        let above_pos = above(pos);
+        let above_state = level.block_state(above_pos);
+        self.in_set(above_state, &self.tags.jukebox_containers)
+            && level.block_entity_is_container(above_pos)
+            && !(self.instance_of(above_state, Class::Chest)
+                && self.table.text(above_state, self.props.kind) != "single")
+    }
+}
+
+impl Behaviours {
+    /// What a shape update of `state` next to `neighbour` does when it changes no block, outside
+    /// a mod's hooks: `Some(false)` nothing, `Some(true)` the dry leaves `state` schedule their
+    /// tick. None says nothing.
+    #[inline]
+    pub fn quiet_shape_update(&self, state: BlockStateId, neighbour: BlockStateId) -> Option<bool> {
+        let quiet = &self.quiet_shapes;
+        let quiet = quiet.get_or_init(|| {
+            let states = 0..self.table.state_count() as u32;
+            let row = |state| self.quiet_shape(BlockStateId(state));
+            states.map(row).collect()
+        });
+        match quiet[state.0 as usize].0 {
+            QuietShape::KEEPS => Some(false),
+            QuietShape::LOUD => None,
+            distance => Some(i32::from(distance) != i32::from(quiet[neighbour.0 as usize].1) + 1),
+        }
+    }
+    fn quiet_shape(&self, state: BlockStateId) -> QuietShape {
+        let data = self.data(state);
+        // Air, stone and logs have no `updateShape` of their own.
+        let plain =
+            |class: &Class| matches!(class, Class::Block | Class::Air | Class::RotatedPillar);
+        let distance = |distance: i32| i8::try_from(distance).ok().filter(|&d| d >= 0);
+        let own = if data.declared_waterlogged {
+            None
+        } else if data.chain.iter().all(plain) {
+            Some(QuietShape::KEEPS)
+        } else if data.chain.first() == Some(&Class::Leaves) && !self.is_waterlogged(state) {
+            distance(self.table.int(state, self.props.distance))
+        } else {
+            None
+        };
+        QuietShape(
+            own.unwrap_or(QuietShape::LOUD),
+            // Every leaf asks for its tick next to a distance no leaf can follow.
+            distance(self.leaf_distance_at(state)).unwrap_or(i8::MAX),
+        )
+    }
+    /// `LeavesBlock.getDistanceAt`.
+    fn leaf_distance_at(&self, state: BlockStateId) -> i32 {
+        if self.in_set(state, &self.tags.prevents_nearby_leaf_decay) {
+            0
+        } else if self.table.has(state, self.props.distance) {
+            self.table.int(state, self.props.distance)
+        } else {
+            7
+        }
+    }
+}
 
 impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     /// `BlockState.updateShape(level, ticks, pos, direction, neighbourPos, neighbourState, random)`.
@@ -54,9 +134,31 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             return new;
         }
         if suppressed || self.level.template_suppressed(state) {
+            self.level.send_block_updated(pos);
             return state;
         }
+        if self.b.data(state).declared_waterlogged {
+            self.waterlogged_tick(state, pos);
+        }
         self.update_shape_at(0, state, pos, direction, neighbour_pos, neighbour)
+    }
+
+    pub(crate) fn place_with_waterlogged(
+        &mut self,
+        block: BlockId,
+        ctx: &super::place::PlacementContext,
+    ) -> Option<BlockStateId> {
+        let state = self.placement_at(block, 0, ctx)?;
+        if self.b.block_data(block).declared_waterlogged {
+            let source = self.fluid_at(ctx.pos).kind() == FluidKind::Water;
+            Some(
+                self.b
+                    .table
+                    .set_bool(state, self.b.props.waterlogged, source),
+            )
+        } else {
+            Some(state)
+        }
     }
 
     pub(crate) fn schedule_water_tick(&mut self, pos: BlockPos) {
@@ -95,7 +197,6 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         state
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn update_shape_class(
         &mut self,
         class: Class,
@@ -142,8 +243,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     sup!()
                 }
             }
-            Class::AmethystCluster | Class::ShelfMushroom => {
-                if class == Class::AmethystCluster {
+            Class::AbstractCrystalCluster | Class::AmethystCluster | Class::ShelfMushroom => {
+                if matches!(
+                    class,
+                    Class::AbstractCrystalCluster | Class::AmethystCluster
+                ) {
                     self.waterlogged_tick(state, pos);
                 }
                 survive_or_air!(dir == b.facing(state).opposite())
@@ -163,7 +267,10 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             Class::BambooSapling => {
                 if !self.can_survive(state, pos) {
                     air
-                } else if dir == Direction::Up && b.is_block(nstate, n.bamboo) {
+                } else if dir == Direction::Up
+                    && b.is_block(nstate, n.bamboo)
+                    && self.can_survive(b.default_of(n.bamboo), pos)
+                {
                     b.default_of(n.bamboo)
                 } else {
                     sup!()
@@ -601,6 +708,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                     sup!()
                 }
             }
+            Class::Jukebox => table.set_bool(
+                state,
+                p.playlist_mode,
+                b.jukebox_is_in_playlist_mode(&*self.level, pos),
+            ),
             Class::Ladder => {
                 if dir.opposite() == b.facing(state) && !self.can_survive(state, pos) {
                     return Some(air);
@@ -611,7 +723,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             Class::Leaves => {
                 self.waterlogged_tick(state, pos);
                 let distance = self.leaf_distance_at(nstate) + 1;
-                if distance != 1 || table.int(state, p.distance) != distance {
+                if table.int(state, p.distance) != distance {
                     self.schedule_tick(pos, block, 1);
                 }
                 state
@@ -707,7 +819,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             Class::Repeater => {
                 if dir == Direction::Down && !self.can_support_rigid_block_on(npos, nstate) {
                     air
-                } else if axis_of(dir) != axis_of(b.facing(state)) {
+                } else if !self.level.is_client_side() && axis_of(dir) != axis_of(b.facing(state)) {
                     let locked = self.diode_is_locked(pos, state);
                     table.set_bool(state, p.locked, locked)
                 } else {
@@ -716,7 +828,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
             }
             Class::Scaffolding => {
                 self.waterlogged_tick(state, pos);
-                self.schedule_tick(pos, block, 1);
+                if !self.level.is_client_side() {
+                    self.schedule_tick(pos, block, 1);
+                }
                 state
             }
             Class::Seagrass => {
@@ -904,7 +1018,6 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         self.sound(pos, &sound.into(), 1.0, 1.0);
         self.game_event_state(pos, "minecraft:block_activate", state);
     }
-
     fn bed_neighbour_direction(&self, state: BlockStateId) -> Direction {
         let facing = self.b.facing(state);
         if self.b.table.text(state, self.b.props.part) == "foot" {
@@ -1052,7 +1165,16 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     ) -> BlockStateId {
         let b = self.b;
         let table = &b.table;
-        let cover = self.shape_info_at(top, top_pos).wall_cover;
+        // `WallBlock.updateShape`: a top block in `#wall_side_shape_override`
+        // covers by its outline shape (`getShape`), not its collision shape.
+        // The tag's member is the honey block, whose outline is the full cube
+        // (its collision is the inset 14x15x14 column), so its down face
+        // covers the post and every side test.
+        let cover = if b.in_set(top, &b.tags.wall_side_shape_override) {
+            0b11111
+        } else {
+            self.shape_info_at(top, top_pos).wall_cover
+        };
         let mut result = state;
         let directions = [
             Direction::North,
@@ -1159,14 +1281,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     }
     /// `LeavesBlock.getDistanceAt`.
     pub(crate) fn leaf_distance_at(&self, state: BlockStateId) -> i32 {
-        let b = self.b;
-        if b.in_set(state, &b.tags.prevents_nearby_leaf_decay) {
-            0
-        } else if b.table.has(state, b.props.distance) {
-            b.table.int(state, b.props.distance)
-        } else {
-            7
-        }
+        self.b.leaf_distance_at(state)
     }
     /// `ConcretePowderBlock.touchesLiquid`.
     pub(crate) fn concrete_touches_liquid(&self, pos: BlockPos) -> bool {
@@ -1268,8 +1383,9 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let p = b.props;
         let base = tip.opposite();
         let is_with = |state: BlockStateId, direction: Direction| {
-            b.tag("minecraft:speleothems")
-                .is_some_and(|tag| b.in_set(state, tag))
+            b.instance_of(state, Class::Speleothem)
+                && b.tag("minecraft:speleothems")
+                    .is_some_and(|tag| b.in_set(state, tag))
                 && b.table.dir(state, p.vertical_direction) == Some(direction)
         };
         let front = self.rel_state(pos, tip);

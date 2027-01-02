@@ -1,6 +1,4 @@
 //! Self-refusal uses its own process because point initialization is once per process.
-#[path = "support/no_hooks.rs"]
-mod no_hooks;
 use horizon_mod_package::manifest::Package;
 use horizon_mod_wasm::{WasmPackage, load};
 
@@ -38,7 +36,7 @@ fn real_member_self_refusal() {
         assert!(loaded.refused.is_empty(), "{:?}", loaded.refused);
         loaded.initialize(&[info, marker]).unwrap();
         let errors = mod_api::__private::install_parts(
-            &loaded.mods,
+            &loaded.into_mods(),
             &mod_api::__private::part_tests::rule_schema(),
             |_| false,
         )

@@ -25,6 +25,17 @@ pub fn start_visit(m: &mut Mob, reference: [i32; 3]) {
 /// `WanderingTraderSpawner`: how long a spawned trader stays.
 pub const DESPAWN_DELAY: i32 = 48000;
 const INVISIBILITY: &str = "minecraft:invisibility";
+/// The `Zombie` subclasses a trader flees from: the avoid goal registered for
+/// the Zombie class (8 blocks away) takes every subclass, a Frostbite through
+/// `RangedZombie`.
+const ZOMBIE_FAMILY: [Species; 6] = [
+    Species::Zombie,
+    Species::Husk,
+    Species::Drowned,
+    Species::Frostbite,
+    Species::ZombieVillager,
+    Species::ZombifiedPiglin,
+];
 
 pub fn register(m: &mut Mob) {
     let g = &mut m.ai.goals;
@@ -57,13 +68,7 @@ pub fn register(m: &mut Mob) {
     ] {
         // `Zombie.class` covers the zombie family.
         let list = if species == Species::Zombie {
-            vec![
-                Species::Zombie,
-                Species::Husk,
-                Species::Drowned,
-                Species::ZombieVillager,
-                Species::ZombifiedPiglin,
-            ]
+            ZOMBIE_FAMILY.to_vec()
         } else {
             vec![species]
         };
@@ -109,10 +114,13 @@ impl Goal for DrinkItem {
         if cx.w.dimension_type.has_fixed_time {
             return false;
         }
+        // `WanderingTrader.registerGoals`: `e.isInvisible()` is the shared
+        // flag, flipped from the effects at sync time
+        // (`LivingEntity.updateInvisibilityStatus`), not the effect itself.
         if self.dark {
-            !cx.w.daylight && !invisible(m)
+            !cx.w.daylight && !m.is_invisible()
         } else {
-            cx.w.daylight && invisible(m)
+            cx.w.daylight && m.is_invisible()
         }
     }
     fn can_continue(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
@@ -143,50 +151,65 @@ impl Goal for DrinkItem {
                 .push(MobEvent::Sound(self.finish_sound, at, 1.0, pitch));
         }
     }
-    fn every_tick(&self) -> bool {
-        true
+    // No `tick`: vanilla's `UseItemGoal` has none. The counting is
+    // `LivingEntity.updateUsingItem`, which runs before the AI step (see
+    // `update_using_item` below), so a use started this tick first counts
+    // next tick and its gulps draw before the goals' `canUse` draws.
+}
+
+/// `LivingEntity.updatingUsingItem` of the trader's drink, in
+/// `LivingEntity.tick` before the AI: `ItemStack.onUseTick`'s gulps
+/// (`Consumable.emitParticlesAndSounds`, 5 particles) on the ticks
+/// `shouldEmitParticlesAndSounds` picks, then `completeUsingItem` once
+/// the use has run its `consumeTicks`. The goal's `stop` (the finish
+/// sound) follows in the same tick's goal cleanup, on selector ticks.
+pub fn update_using_item(m: &mut Mob, cx: &mut Cx) {
+    if m.species() != Species::WanderingTrader || m.extra.using_item == 0 {
+        return;
     }
-    /// `LivingEntity.updateUsingItem` of the drink: `ItemStack.onUseTick`'s
-    /// gulps (`Consumable.emitParticlesAndSounds`, 5 particles) on the ticks
-    /// `shouldEmitParticlesAndSounds` picks, then `completeUsingItem` once
-    /// the use has run its `consumeTicks`.
-    fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        if m.extra.using_item == 0 {
+    // `LivingEntity.updatingUsingItem`: a hand that no longer holds the
+    // item being used stops the use (`stopUsingItem`), so `DrinkItem`'s
+    // `can_continue` fails and its `stop` (hand emptied, finish sound)
+    // follows in this tick's goal cleanup instead of the use hanging.
+    let Some(stack) = m.extra.main_hand_stack().cloned() else {
+        m.extra.using_item = 0;
+        return;
+    };
+    let dark = match &*stack.item {
+        "minecraft:potion" => true,
+        "minecraft:milk_bucket" => false,
+        _ => {
+            m.extra.using_item = 0;
             return;
         }
-        let stack = m
-            .extra
-            .main_hand_stack()
-            .cloned()
-            .unwrap_or_else(|| crate::items::ItemStack::new(self.item, 1));
-        let consumable = drink_consumable(cx.w, &stack);
-        // The ticks left (`getUseItemRemainingTicks`): the use began at 1.
-        let remaining = consumable.ticks().wrapping_sub(m.extra.using_item - 1);
-        if consumable.should_emit(remaining) {
-            emit(&consumable, m, cx, stack.clone(), 5);
+    };
+    let item = stack.item.clone();
+    let consumable = drink_consumable(cx.w, &stack);
+    // The ticks left (`getUseItemRemainingTicks`): the use began at 1.
+    let remaining = consumable.ticks().wrapping_sub(m.extra.using_item - 1);
+    if consumable.should_emit(remaining) {
+        emit(&consumable, m, cx, stack.clone(), 5);
+    }
+    super::spear_use::count_use_tick(m);
+    if m.extra.using_item > consumable.ticks() {
+        // `Consumable.onConsume`: one more gulp (16 particles), the potion's
+        // or the milk's effect, then `GameEvent.DRINK` at the trader.
+        emit(&consumable, m, cx, stack, 16);
+        if dark {
+            m.retain_effects(|e| e.id != INVISIBILITY);
+            m.add_effect(INVISIBILITY, 3600, 0);
+        } else {
+            m.retain_effects(|_| false);
         }
-        super::spear_use::count_use_tick(m);
-        if m.extra.using_item > consumable.ticks() {
-            // `Consumable.onConsume`: one more gulp (16 particles), the potion's
-            // or the milk's effect, then `GameEvent.DRINK` at the trader.
-            emit(&consumable, m, cx, stack, 16);
-            if self.dark {
-                m.retain_effects(|e| e.id != INVISIBILITY);
-                m.add_effect(INVISIBILITY, 3600, 0);
-            } else {
-                m.retain_effects(|_| false);
-            }
-            let event = if consumable.animation == horizon_core::use_animation::UseAnimation::Drink
-            {
-                "minecraft:drink"
-            } else {
-                "minecraft:eat"
-            };
-            push_game_event(m, cx, event);
-            // `completeUsingItem` → `stopUsingItem`: ITEM_INTERACT_FINISH.
-            m.extra.using_item = 0;
-            use_vibration(m, cx, self.item, "minecraft:item_interact_finish");
-        }
+        let event = if consumable.animation == horizon_core::use_animation::UseAnimation::Drink {
+            "minecraft:drink"
+        } else {
+            "minecraft:eat"
+        };
+        push_game_event(m, cx, event);
+        // `completeUsingItem` → `stopUsingItem`: ITEM_INTERACT_FINISH.
+        m.extra.using_item = 0;
+        use_vibration(m, cx, &item, "minecraft:item_interact_finish");
     }
 }
 /// `WanderingTrader.getConsumeSound` (`OverrideConsumeSound`): milk or potion,
@@ -211,7 +234,7 @@ fn drink_consumable(
         .unwrap_or_else(|| horizon_world::consumable::Consumable {
             seconds: 1.6,
             animation: horizon_core::use_animation::UseAnimation::Drink,
-            sound: "minecraft:entity.generic.drink".into(),
+            sound: Some("minecraft:entity.generic.drink".into()),
             particles: false,
             effects: Vec::new(),
         })
@@ -433,6 +456,14 @@ mod tests {
         assert_eq!(DESPAWN_DELAY, 2 * 24000);
     }
 
+    /// `WanderingTrader.registerGoals`: the `AvoidEntityGoal` built for the
+    /// Zombie class flees every Zombie subclass, the Frostbite included.
+    #[test]
+    fn the_trader_flees_every_zombie_kind() {
+        assert!(ZOMBIE_FAMILY.contains(&Species::Frostbite));
+        assert_eq!(ZOMBIE_FAMILY.len(), 6);
+    }
+
     /// `UseItemGoal` for the wandering trader: the End has a fixed time, so
     /// it is neither dark nor bright outside and the trader drinks nothing.
     #[test]
@@ -483,9 +514,9 @@ mod tests {
                     decide(&end_dark, &mut m, &mut potion, &mut milk),
                     (false, false)
                 );
-                m.extra
-                    .effects
-                    .push(crate::mobs::StoredEffect::new(INVISIBILITY, 3600, 0));
+                // `Entity.isInvisible`: the shared flag the sync flips from
+                // the effect, which the goal predicate reads.
+                m.invisible = true;
                 let mut day = w.clone();
                 day.daylight = true;
                 day.dimension_type = DimensionFacts::overworld();
@@ -571,14 +602,13 @@ mod use_overflow_tests {
                 m.extra.using_item = i32::MAX;
                 let mut world = w.clone();
                 world.player = Some(test_player(Vec3::new(2.5, 80.0, 0.5)));
-                let mut goal = DrinkItem {
-                    item: "minecraft:potion",
-                    finish_sound: "entity.wandering_trader.disappeared",
-                    dark: true,
-                };
+                m.extra.set_main_hand_stack(Some(
+                    crate::items::ItemStack::new("minecraft:potion", 1)
+                        .with_potion("minecraft:invisibility"),
+                ));
                 let mut fixture = crate::health::TestLevel::new(0);
                 let mut events = Vec::new();
-                goal.tick(
+                update_using_item(
                     &mut m,
                     &mut Cx {
                         w: &world,
@@ -595,6 +625,48 @@ mod use_overflow_tests {
 }
 
 #[cfg(test)]
+mod hand_swap_tests {
+    use super::*;
+    use crate::mobs::world::with_test_world;
+    use horizon_core::geometry::Vec3;
+    use std::sync::Arc;
+
+    /// `LivingEntity.updatingUsingItem`: when the hand no longer holds the
+    /// item being used (an administrator swaps it mid-drink), the use stops
+    /// instead of hanging with `using_item` set and no counting.
+    #[test]
+    #[ignore = "daily"]
+    fn a_drink_stops_when_the_hand_no_longer_holds_the_drink() {
+        assert!(with_test_world(&[], |w, types| {
+            let kind = Arc::new(types.types["minecraft:wandering_trader"].clone());
+            let mut m = Mob::new(1, kind, Vec3::new(0.5, 80.0, 0.5), 0.0);
+            let mut goal = DrinkItem {
+                item: "minecraft:potion",
+                finish_sound: "entity.wandering_trader.disappeared",
+                dark: true,
+            };
+            let mut fixture = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w,
+                level: &mut fixture.level(),
+                events: &mut events,
+            };
+            for hand in [
+                Some(crate::items::ItemStack::new("minecraft:stone", 1)),
+                None,
+            ] {
+                goal.start(&mut m, &mut cx);
+                assert_eq!(m.extra.using_item, 1);
+                m.extra.set_main_hand_stack(hand);
+                update_using_item(&mut m, &mut cx);
+                assert_eq!(m.extra.using_item, 0, "the use must stop, not hang");
+            }
+        }));
+    }
+}
+
+#[cfg(test)]
 mod drink_sound_tests {
     use super::*;
     use crate::mobs::world::with_test_world;
@@ -604,9 +676,11 @@ mod drink_sound_tests {
     /// `UseItemGoal` → `LivingEntity.updateUsingItem` → `ItemStack.onUseTick`:
     /// a 32-tick drink gulps at 24, 20, 16, 12, 8 and 4 ticks left and once
     /// more in `Consumable.onConsume`, each `getConsumeSound` at volume 0.5
-    /// and pitch `Mth.randomBetween(0.9, 1.0)` after a `nextBoolean` and a
-    /// `triangle`; the use raises ITEM_INTERACT_START, DRINK and
-    /// ITEM_INTERACT_FINISH at the trader.
+    /// and pitch `Mth.randomBetween(0.9, 1.0)`, a gulp's only draw; the use
+    /// raises ITEM_INTERACT_START, DRINK and ITEM_INTERACT_FINISH at the
+    /// trader. Loop tick 0 is the first tick after `startUsingItem`
+    /// (`updatingUsingItem` already ran on the start tick), so the first gulp
+    /// is loop tick 8 (24 left).
     #[test]
     #[ignore = "daily"]
     fn a_drinking_trader_gulps_seven_times_at_half_volume_and_raises_drink() {
@@ -647,7 +721,7 @@ mod drink_sound_tests {
                         break;
                     }
                     let before = cx.events.len();
-                    goal.tick(&mut m, &mut cx);
+                    update_using_item(&mut m, &mut cx);
                     for e in &cx.events[before..] {
                         if let MobEvent::SoundId(name, at, volume, pitch) = e {
                             gulps.push((tick, name.clone(), *at, *volume, *pitch));
@@ -659,9 +733,6 @@ mod drink_sound_tests {
                 let expected: Vec<_> = [8, 12, 16, 20, 24, 28, 31]
                     .into_iter()
                     .map(|tick| {
-                        r.next_boolean();
-                        r.next_float();
-                        r.next_float();
                         // `Mth.randomBetween`: `nextFloat * (max - min) + min` in float.
                         let pitch = r.next_float() * (1.0f32 - 0.9f32) + 0.9f32;
                         (tick, sound.to_owned(), [3.5, 70.0, -1.5], 0.5, pitch)

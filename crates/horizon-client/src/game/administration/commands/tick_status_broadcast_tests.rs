@@ -56,8 +56,9 @@ fn admin_line(message: serde_json::Value) -> serde_json::Value {
 }
 
 /// A LAN world the host opened, with one other operator (conn 7) connected.
-fn lan_game() -> (Game<'static>, mpsc::Receiver<horizon_client::lan::Out>) {
-    let resources = Box::leak(Box::new(None));
+fn lan_game<'a>(
+    resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>,
+) -> (Game<'a>, mpsc::Receiver<horizon_client::lan::Out>) {
     let mut game = crate::game::game_tests::tests::server_game(resources);
     game.build_registries();
     game.set_allow_commands(true);
@@ -110,6 +111,8 @@ fn lan_game() -> (Game<'static>, mpsc::Receiver<horizon_client::lan::Out>) {
     guest.placed = true;
     guest.loaded = true;
     guest.permission = 2;
+    // An operator is who `ops.json` lists (`PlayerList.isOp`).
+    game.lan.as_mut().unwrap().hub.ops.insert(7, 2);
     game.lan.as_mut().unwrap().hub.guests.push(guest);
     (game, rx)
 }
@@ -117,7 +120,8 @@ fn lan_game() -> (Game<'static>, mpsc::Receiver<horizon_client::lan::Out>) {
 #[test]
 #[ignore = "daily"]
 fn tick_status_lines_reach_the_other_operators() {
-    let (mut game, rx) = lan_game();
+    let mut resources = None;
+    let (mut game, rx) = lan_game(&mut resources);
     assert!(game.run_command("tick freeze"));
     assert_eq!(
         flush_to_operator(&mut game, &rx),
@@ -145,4 +149,26 @@ fn tick_status_lines_reach_the_other_operators() {
         flush_to_operator(&mut game, &rx),
         Vec::<serde_json::Value>::new()
     );
+
+    // With region workers the same numbers only describe the global thread.
+    let forced = &crate::game::regions::tests::REGIONS_FORCED;
+    let was_forced = forced.replace(true);
+    game.chat_capture = Some(Vec::new());
+    let ok = game.run_command("tick query");
+    forced.set(was_forced);
+    assert!(ok);
+    let lines = game.chat_capture.take().unwrap();
+    assert_eq!(
+        lines
+            .iter()
+            .filter_map(Text::translation_key)
+            .collect::<Vec<_>>(),
+        [
+            "horizon.health.tick_query.scope",
+            "commands.tick.status.sprinting",
+            "commands.tick.query.rate.sprinting",
+            "commands.tick.query.percentiles",
+        ]
+    );
+    assert!(flush_to_operator(&mut game, &rx).is_empty());
 }

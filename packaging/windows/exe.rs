@@ -1,9 +1,9 @@
 //! Windows executables' resources, shared by the build scripts of the game's executables
-//! (`crates/horizon-client/build.rs`, `crates/horizon-official/build.rs`, which include it with
-//! `#[path]`). Embeds Horizon's icon (`packaging/icons/horizon.ico`) as icon resource 1: Explorer
-//! and the task bar show it, and the window takes it as its icon. The optional Segment Heap
-//! manifest (`crates/horizon-client/windows-segment-heap.manifest`, the package's
-//! `windows-segment-heap` feature) is embedded in the same resource compilation.
+//! (`crates/horizon-client/build.rs`, `crates/horizon-game/build.rs`, and
+//! `crates/horizon-official/build.rs`, which include it with `#[path]`). The King Client
+//! executables embed `packaging/icons/king-client.ico`; other executables keep the Horizon icon.
+//! The optional Segment Heap manifest (`crates/horizon-client/windows-segment-heap.manifest`,
+//! the package's `windows-segment-heap` feature) is embedded in the same resource compilation.
 
 #[path = "../executable_link.rs"]
 pub mod executable_link;
@@ -11,12 +11,20 @@ pub mod executable_link;
 /// The resources and the stack size of the executable `bin` of the package being built; nothing
 /// for other targets than Windows.
 pub fn resources(bin: &str) {
+    let icon = match bin {
+        "horizon-client" | "horizon-official" => "king-client.ico",
+        _ => "horizon.ico",
+    };
+    resources_with_icon(bin, icon);
+}
+
+fn resources_with_icon(bin: &str, icon: &str) {
     let manifest_dir = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let ico = manifest_dir
         .join("../..")
-        .join("packaging/icons/horizon.ico");
-    let target_os =
-        std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo must provide the build target OS");
+        .join("packaging/icons")
+        .join(icon);
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo must provide the target OS");
     println!("cargo:rerun-if-changed={}", ico.display());
     println!(
         "cargo:rerun-if-changed={}",
@@ -48,7 +56,7 @@ pub fn resources(bin: &str) {
             // on a volume without 8.3 names, still builds (the launcher's native mod builds use
             // that toolchain), without the icon. CI never does.
             Err(e) if std::env::var_os("CI").is_none() => {
-                println!("cargo:warning=building without Horizon's icon: {e}");
+                println!("cargo:warning=building without the executable icon: {e}");
                 return;
             }
             Err(e) => panic!("{e}"),
@@ -76,7 +84,7 @@ pub fn resources(bin: &str) {
         if cfg!(windows) && target_env == "gnu" {
             unsafe { std::env::set_var("CARGO_MANIFEST_DIR", original_manifest_dir) };
         }
-        result.expect("embedding Horizon's icon in Windows resources");
+        result.expect("embedding the executable icon in Windows resources");
     }
 }
 

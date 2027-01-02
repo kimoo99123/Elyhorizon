@@ -74,7 +74,9 @@ impl Fixture {
         ModsState {
             selected: vec![horizon_mod_package::selection::SelectedPackage {
                 path: self.package.clone(),
-                package: horizon_mod_package::Package::read(&self.package).unwrap(),
+                package: horizon_mod_package::Package::read(&self.package)
+                    .unwrap()
+                    .into(),
             }]
             .into(),
             ..Default::default()
@@ -220,7 +222,14 @@ fn contributed_packs_are_discoverable_and_only_selected_resources_apply() {
             let world = fixture.root.join("world");
             fs::create_dir(&world).unwrap();
             let repository = data_repository(&world, &fixture.root, &data);
-            assert!(horizon_client::datapack::enabled_ids(&world, &repository, &[]).is_empty());
+            assert!(
+                horizon_client::datapack::enabled_ids(
+                    horizon_client::save::data_pack_selection(&world).as_ref(),
+                    &repository,
+                    &[],
+                )
+                .is_empty()
+            );
             fs::write(
                 world.join("datapacks.json"),
                 serde_json::json!({
@@ -380,8 +389,12 @@ fn required_packs_keep_their_priority_and_cannot_be_cleared() {
         let world = fixture.root.join("world");
         let repository = data_repository(&world, &fixture.root, &data);
         assert!(
-            horizon_client::datapack::enabled_ids(&world, &repository, &[])
-                .contains(&fixture.data_id())
+            horizon_client::datapack::enabled_ids(
+                horizon_client::save::data_pack_selection(&world).as_ref(),
+                &repository,
+                &[],
+            )
+            .contains(&fixture.data_id())
         );
     });
 }
@@ -450,6 +463,8 @@ fn registered_data_commands_respect_flags_required_packs_and_default_priority() 
                     ];
                     game.level.enabled_features = flags.clone().into();
                     game.reload_datapacks(false, &flags).unwrap();
+                    // The flag's own vanilla pack comes on by itself, the mod's when asked.
+                    assert!(game.run_command(&enable));
                     assert!(game.fns.enabled().contains(&fixture.data_id()));
                     assert!(!game.run_command(&disable));
                     assert!(game.fns.enabled().contains(&fixture.data_id()));
@@ -618,7 +633,14 @@ fn hidden_optional_data_pack_is_command_selectable_and_loads_its_function() {
                 .iter()
                 .any(|p| p.id == "mod/packmod:data/packmod/datapacks/optional")
         );
-        assert!(horizon_client::datapack::enabled_ids(&world, &repository, &[]).is_empty());
+        assert!(
+            horizon_client::datapack::enabled_ids(
+                horizon_client::save::data_pack_selection(&world).as_ref(),
+                &repository,
+                &[],
+            )
+            .is_empty()
+        );
         fs::write(
             world.join("datapacks.json"),
             r#"{"enabled":["mod/packmod:data/packmod/datapacks/optional"],"disabled":[]}"#,
@@ -732,4 +754,39 @@ fn a_replaced_package_that_names_another_mod_is_not_mounted() {
     ));
     assert!(found.is_err());
     assert!(reloaded.packs.is_empty());
+}
+
+/// Lists the player's packs from inside the hook, and counts how often it is asked.
+struct Asking(std::sync::Arc<std::sync::atomic::AtomicU32>);
+#[mod_api::__subscriptions]
+impl Hooks for Asking {
+    fn add_pack_finders(&self, host: HostSide<'_>, _: &mut AddPackFindersEvent<'_>) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let HostSide::Client(host) = host {
+            assert!(
+                host.resource_packs()
+                    .iter()
+                    .any(|pack| pack.id == "vanilla")
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_finder_that_lists_the_packs_is_not_asked_again() {
+    let asked = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let count = asked.clone();
+    with_mods(
+        vec![ModEntry::new("asking", Box::new(Asking(count)))].into(),
+        || {
+            crate::game::native_entity_refs::tests::with_client_game(|game| {
+                for _ in 0..2 {
+                    asked.store(0, std::sync::atomic::Ordering::Relaxed);
+                    game.discover_mod_packs(PackType::ClientResources);
+                    assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1);
+                }
+            });
+        },
+    );
 }

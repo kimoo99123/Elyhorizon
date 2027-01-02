@@ -2,13 +2,14 @@
 //! blocking consumer sharing a byte budget.
 //!
 //! Charge each value's owned heap allocations (for a `Vec`, its capacity, not length).
-//! The channel adds inline value and queue-node storage to that charge. Allocator
-//! metadata is not included, but both allocated bytes and node count are bounded.
+//! The channel adds inline value and queue-slot storage to that charge. Allocator
+//! metadata is not included, but both allocated bytes and queued entries are bounded.
+//! Unused ring slots are retained only while existing charges and free budget cover them.
 //! Values held before sending or after ordinary receiving are outside the budget.
 //! Owned receiving transfers the original charge to a lease retained by the consumer.
 //! One control value at a time ([`Sender::reserve_over_budget`]) is charged to its own
 //! allowance beside the budget, so it never narrows the room ordinary values have.
-use std::collections::LinkedList;
+use std::collections::VecDeque;
 use std::sync::mpsc::{RecvError, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -82,7 +83,7 @@ impl<T> Drop for ReceiveLease<T> {
             if self.charge.control {
                 state.control_held -= self.charge.bytes;
             }
-            state.release(self.charge);
+            state.release(self.charge, self.shared.capacity);
             state.room_waiters > 0
         };
         if notify {
@@ -93,8 +94,11 @@ impl<T> Drop for ReceiveLease<T> {
 
 struct State<T> {
     pending_bytes: usize,
+    pending_items: usize,
     held_bytes: usize,
-    queue: LinkedList<(T, Charge)>,
+    /// One slot is already paid for by every permit, queued value and receive lease.
+    reserved_items: usize,
+    queue: VecDeque<(T, Charge)>,
     stats: Stats,
     senders: usize,
     receiver_alive: bool,
@@ -111,10 +115,38 @@ impl<T> State<T> {
     fn room(&self, capacity: usize) -> usize {
         capacity.saturating_sub(self.stats.reserved_bytes - self.control_bytes)
     }
-    fn release(&mut self, charge: Charge) {
+    fn queue_slot_limit(&self, capacity: usize) -> usize {
+        self.reserved_items + self.room(capacity) / size_of::<(T, Charge)>()
+    }
+    fn shrink_queue(&mut self, capacity: usize) {
+        let limit = self.queue_slot_limit(capacity);
+        if self.queue.capacity() > limit {
+            self.queue.shrink_to(limit);
+            debug_assert!(self.queue.capacity() <= limit);
+        }
+    }
+    fn push(&mut self, entry: (T, Charge), capacity: usize) {
+        let len = self.queue.len();
+        if len == self.queue.capacity() {
+            // The current permit already pays for one more slot. Use free budget
+            // for geometric growth instead of letting push_back grow past it.
+            let limit = self.queue_slot_limit(capacity);
+            let target = len.saturating_mul(2).max(1).min(limit);
+            debug_assert!(target > len);
+            self.queue.reserve_exact(target - len);
+            debug_assert!(self.queue.capacity() <= limit);
+        }
+        self.queue.push_back(entry);
+        self.stats.queued_items += 1;
+    }
+    fn release(&mut self, charge: Charge, capacity: usize) {
         self.stats.reserved_bytes -= charge.bytes;
+        self.reserved_items -= 1;
         if charge.control {
             self.control_bytes -= charge.bytes;
+            // Refunding an ordinary charge returns at least a slot's worth to
+            // ordinary room. Refunding a control charge only returns its allowance.
+            self.shrink_queue(capacity);
         }
     }
 }
@@ -136,7 +168,7 @@ pub struct Sender<T>(Arc<Shared<T>>);
 /// Single consumer; queued values are freed when it is dropped.
 pub struct Receiver<T>(Arc<Shared<T>>);
 
-/// Fixed per-message charge, including list links, inline value and byte charge.
+/// Fixed per-message charge, including queue storage, inline value and byte charge.
 /// This is nonzero even for zero-sized values and empty payloads.
 pub const fn message_overhead<T>() -> usize {
     size_of::<((T, Charge), [usize; 2])>()
@@ -151,8 +183,10 @@ pub fn channel<T>(capacity: usize) -> Result<(Sender<T>, Receiver<T>), InvalidCa
         capacity,
         state: Mutex::new(State {
             pending_bytes: 0,
+            pending_items: 0,
             held_bytes: 0,
-            queue: LinkedList::new(),
+            reserved_items: 0,
+            queue: VecDeque::new(),
             stats: Stats {
                 reserved_bytes: 0,
                 peak_reserved_bytes: 0,
@@ -176,32 +210,78 @@ impl<T> Sender<T> {
     /// Never waits for capacity. Overflowing charges are refused as full.
     /// `owned_bytes` must cover all heap storage retained by `value`.
     pub fn try_send(&self, value: T, owned_bytes: usize) -> Result<(), TrySendError<T>> {
-        match self.reserve(owned_bytes) {
-            Ok(permit) => permit.publish(value).map_err(TrySendError::Disconnected),
-            Err(ReserveError::Full) => Err(TrySendError::Full(value)),
-            Err(ReserveError::Disconnected) => Err(TrySendError::Disconnected(value)),
-        }
+        let state = self.0.lock();
+        let bytes = self.ordinary_charge(&state, owned_bytes);
+        self.enqueue(value, bytes.map(|bytes| (state, bytes)))
     }
-    /// Charges owned heap bytes plus inline value and node overhead immediately.
-    /// Never waits for capacity. The future value must fit this declared charge.
-    pub fn reserve(&self, owned_bytes: usize) -> Result<Permit<T>, ReserveError> {
-        let mut state = self.0.lock();
+
+    /// Wait for ordinary room and publish in the same critical section.
+    /// Returns `Full` with the value on an oversized charge or an overflow of
+    /// the total reserved bytes, as in [`Self::reserve_waiting`].
+    pub fn send_waiting(&self, value: T, owned_bytes: usize) -> Result<(), TrySendError<T>> {
+        self.enqueue(value, self.wait_for_room(owned_bytes))
+    }
+
+    // No caller work separates accepting the charge from publication.
+    // Failed reservations keep the value with the producer. Notify a
+    // blocked reader only after releasing the lock.
+    fn enqueue(
+        &self,
+        value: T,
+        room: Result<(MutexGuard<'_, State<T>>, usize), ReserveError>,
+    ) -> Result<(), TrySendError<T>> {
+        let (mut state, bytes) = match room {
+            Ok(room) => room,
+            Err(ReserveError::Full) => return Err(TrySendError::Full(value)),
+            Err(ReserveError::Disconnected) => return Err(TrySendError::Disconnected(value)),
+        };
+        let Ok(charge) = self.charge(&mut state, bytes, false) else {
+            return Err(TrySendError::Full(value));
+        };
+        state.push((value, charge), self.0.capacity);
+        let notify = state.ready_waiters > 0;
+        drop(state);
+        if notify {
+            self.0.ready.notify_one();
+        }
+        Ok(())
+    }
+    fn ordinary_charge(&self, state: &State<T>, owned_bytes: usize) -> Result<usize, ReserveError> {
         if !state.receiver_alive {
             return Err(ReserveError::Disconnected);
         }
-        let charge = owned_bytes
+        owned_bytes
             .checked_add(message_overhead::<T>())
-            .ok_or(ReserveError::Full)?;
-        if charge > state.room(self.0.capacity) {
-            return Err(ReserveError::Full);
-        }
+            .filter(|&bytes| bytes <= state.room(self.0.capacity))
+            .ok_or(ReserveError::Full)
+    }
+    /// Charges owned heap bytes plus inline value and queue overhead immediately.
+    /// Never waits for capacity. The future value must fit this declared charge.
+    pub fn reserve(&self, owned_bytes: usize) -> Result<Permit<T>, ReserveError> {
+        let mut state = self.0.lock();
+        let charge = self.ordinary_charge(&state, owned_bytes)?;
         self.take(&mut state, charge, false)
+    }
+    /// Whether a value owning `owned_bytes` could ever be reserved: its charge is within the
+    /// whole capacity, so refusing it is only pressure that releases can end.
+    pub fn fits(&self, owned_bytes: usize) -> bool {
+        owned_bytes
+            .checked_add(message_overhead::<T>())
+            .is_some_and(|charge| charge <= self.0.capacity)
     }
     /// Like [`Self::reserve`], but waits until released charges make room. Waits
     /// without a deadline, so the consumer must keep receiving and dropping leases.
-    /// `Full` here means the charge exceeds the whole capacity and could never fit;
+    /// `Full` means the charge exceeds the whole capacity or adding it to the
+    /// total, including control bytes, would overflow.
     /// `Disconnected` means the receiver closed, before or while waiting.
     pub fn reserve_waiting(&self, owned_bytes: usize) -> Result<Permit<T>, ReserveError> {
+        let (mut state, charge) = self.wait_for_room(owned_bytes)?;
+        self.take(&mut state, charge, false)
+    }
+    fn wait_for_room(
+        &self,
+        owned_bytes: usize,
+    ) -> Result<(MutexGuard<'_, State<T>>, usize), ReserveError> {
         let charge = owned_bytes
             .checked_add(message_overhead::<T>())
             .filter(|&charge| charge <= self.0.capacity)
@@ -212,7 +292,7 @@ impl<T> Sender<T> {
                 return Err(ReserveError::Disconnected);
             }
             if charge <= state.room(self.0.capacity) {
-                return self.take(&mut state, charge, false);
+                return Ok((state, charge));
             }
             state.room_waiters += 1;
             state = self.0.room.wait(state).unwrap_or_else(|e| e.into_inner());
@@ -243,12 +323,13 @@ impl<T> Sender<T> {
             state.room_waiters -= 1;
         }
     }
-    fn take(
+    #[inline]
+    fn charge(
         &self,
         state: &mut State<T>,
         bytes: usize,
         control: bool,
-    ) -> Result<Permit<T>, ReserveError> {
+    ) -> Result<Charge, ReserveError> {
         // Checked before any counter moves: the control allowance can take the total
         // past the capacity.
         let reserved = state
@@ -257,15 +338,30 @@ impl<T> Sender<T> {
             .checked_add(bytes)
             .ok_or(ReserveError::Full)?;
         state.stats.reserved_bytes = reserved;
-        state.pending_bytes += bytes;
+        state.reserved_items += 1;
         if control {
             state.control_bytes += bytes;
-            state.control_pending += bytes;
+        } else {
+            state.shrink_queue(self.0.capacity);
         }
         state.stats.peak_reserved_bytes = state.stats.peak_reserved_bytes.max(reserved);
+        Ok(Charge { bytes, control })
+    }
+    fn take(
+        &self,
+        state: &mut State<T>,
+        bytes: usize,
+        control: bool,
+    ) -> Result<Permit<T>, ReserveError> {
+        let charge = self.charge(state, bytes, control)?;
+        state.pending_bytes += bytes;
+        state.pending_items += 1;
+        if control {
+            state.control_pending += bytes;
+        }
         Ok(Permit {
             shared: self.0.clone(),
-            charge: Charge { bytes, control },
+            charge,
         })
     }
     pub fn stats(&self) -> Stats {
@@ -280,12 +376,12 @@ impl<T> Permit<T> {
             if !state.receiver_alive || state.senders == 0 {
                 return Err(value);
             }
-            state.queue.push_back((value, self.charge));
+            state.push((value, self.charge), self.shared.capacity);
             state.pending_bytes -= self.charge.bytes;
+            state.pending_items -= 1;
             if self.charge.control {
                 state.control_pending -= self.charge.bytes;
             }
-            state.stats.queued_items += 1;
             self.charge.bytes = 0;
             state.ready_waiters > 0
         };
@@ -297,14 +393,20 @@ impl<T> Permit<T> {
 }
 impl<T> Drop for Permit<T> {
     fn drop(&mut self) {
+        // A successful publish moved the charge into the queue. There
+        // is no pending reservation to cancel or room to signal.
+        if self.charge.bytes == 0 {
+            return;
+        }
         let notify = {
             let mut state = self.shared.lock();
-            if state.receiver_alive && state.senders != 0 && self.charge.bytes != 0 {
+            if state.receiver_alive && state.senders != 0 {
                 state.pending_bytes -= self.charge.bytes;
+                state.pending_items -= 1;
                 if self.charge.control {
                     state.control_pending -= self.charge.bytes;
                 }
-                state.release(self.charge);
+                state.release(self.charge, self.shared.capacity);
                 state.room_waiters > 0
             } else {
                 false
@@ -328,8 +430,13 @@ impl<T> Drop for Sender<T> {
         let closed = state.senders == 0;
         if closed {
             state.stats.reserved_bytes -= state.pending_bytes;
+            state.reserved_items -= state.pending_items;
             state.control_bytes -= state.control_pending;
             state.pending_bytes = 0;
+            state.pending_items = 0;
+            if state.control_pending != 0 {
+                state.shrink_queue(self.0.capacity);
+            }
             state.control_pending = 0;
         }
         drop(state);
@@ -340,9 +447,9 @@ impl<T> Drop for Sender<T> {
     }
 }
 impl<T> Receiver<T> {
-    fn pop(state: &mut State<T>) -> Option<T> {
+    fn pop(&self, state: &mut State<T>) -> Option<T> {
         let (value, charge) = state.queue.pop_front()?;
-        state.release(charge);
+        state.release(charge, self.0.capacity);
         state.stats.queued_items -= 1;
         Some(value)
     }
@@ -371,6 +478,17 @@ impl<T> Receiver<T> {
             TryRecvError::Empty
         })
     }
+    /// Everything queued now, as repeated [`Self::try_recv_owned`] would give it, under
+    /// one lock. One by one, the receiver fights a busy sender for the lock at every
+    /// value: 49,000 packets took 66 ms instead of 3.
+    pub fn try_recv_queued_owned(&self) -> Vec<OwnedReceipt<T>> {
+        let mut state = self.0.lock();
+        let mut taken = Vec::with_capacity(state.queue.len());
+        while let Some(receipt) = self.pop_owned(&mut state) {
+            taken.push(receipt);
+        }
+        taken
+    }
     /// Blocking owned receive. Last-sender drop still permits draining published values;
     /// held receipts remain charged independently of producer/receiver lifetime.
     pub fn recv_owned(&self) -> Result<OwnedReceipt<T>, RecvError> {
@@ -393,7 +511,7 @@ impl<T> Receiver<T> {
     pub fn try_recv(&self) -> Result<T, TryRecvError> {
         let (value, notify) = {
             let mut state = self.0.lock();
-            let value = Self::pop(&mut state).ok_or(if state.senders == 0 {
+            let value = self.pop(&mut state).ok_or(if state.senders == 0 {
                 TryRecvError::Disconnected
             } else {
                 TryRecvError::Empty
@@ -409,7 +527,7 @@ impl<T> Receiver<T> {
     pub fn recv(&self) -> Result<T, RecvError> {
         let mut state = self.0.lock();
         loop {
-            if let Some(value) = Self::pop(&mut state) {
+            if let Some(value) = self.pop(&mut state) {
                 let notify = state.room_waiters > 0;
                 drop(state);
                 if notify {
@@ -464,6 +582,8 @@ impl<T> Drop for Receiver<T> {
             let mut state = self.0.lock();
             state.receiver_alive = false;
             state.pending_bytes = 0;
+            state.reserved_items -= state.pending_items + state.stats.queued_items;
+            state.pending_items = 0;
             state.stats.reserved_bytes = state.held_bytes;
             state.control_pending = 0;
             state.control_bytes = state.control_held;
@@ -480,6 +600,88 @@ impl<T> Drop for Receiver<T> {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn ring_growth_fits_a_channel_without_room_to_double() {
+        let capacity = 17 * message_overhead::<Vec<u8>>();
+        let (tx, rx) = channel(capacity).unwrap();
+        for _ in 0..17 {
+            tx.try_send(Vec::<u8>::new(), 0).unwrap();
+        }
+        assert!(matches!(tx.reserve(0), Err(ReserveError::Full)));
+        let ring_bytes = tx.0.lock().queue.capacity() * size_of::<(Vec<u8>, Charge)>();
+        assert!(
+            ring_bytes <= capacity,
+            "{ring_bytes} ring bytes for a {capacity}-byte channel"
+        );
+        for _ in 0..17 {
+            assert_eq!(rx.try_recv().unwrap().capacity(), 0);
+        }
+    }
+
+    #[test]
+    fn a_nearly_drained_ring_releases_storage_for_a_large_permit() {
+        let overhead = message_overhead::<Vec<u8>>();
+        let capacity = 64 * overhead;
+        let (tx, rx) = channel(capacity).unwrap();
+        for _ in 0..64 {
+            tx.try_send(Vec::<u8>::new(), 0).unwrap();
+        }
+        let leased = rx.try_recv_owned().unwrap();
+        for _ in 0..62 {
+            drop(rx.try_recv().unwrap());
+        }
+        // Full pressure from one remaining value, one lease and the new permit.
+        let payload = vec![7; capacity - 3 * overhead];
+        let permit = tx.reserve(payload.capacity()).unwrap();
+        let ring_bytes = tx.0.lock().queue.capacity() * size_of::<(Vec<u8>, Charge)>();
+        assert!(ring_bytes + payload.capacity() <= capacity);
+        assert_eq!(tx.stats().reserved_bytes, capacity);
+        permit.publish(payload).unwrap();
+        assert_eq!(rx.try_recv().unwrap().capacity(), 0);
+        assert_eq!(rx.try_recv().unwrap(), [7].repeat(capacity - 3 * overhead));
+        drop(leased);
+        assert_eq!(tx.stats().reserved_bytes, 0);
+    }
+
+    #[test]
+    fn releasing_a_control_lease_returns_its_ring_storage_at_full_pressure() {
+        let payload_bytes = 47;
+        let capacity = 2 * (payload_bytes + message_overhead::<Vec<u8>>());
+        let (tx, rx) = channel(capacity).unwrap();
+        for _ in 0..2 {
+            tx.try_send(vec![0; payload_bytes], payload_bytes).unwrap();
+        }
+        tx.reserve_over_budget(0)
+            .unwrap()
+            .publish(Vec::new())
+            .unwrap();
+        for _ in 0..2 {
+            assert_eq!(rx.try_recv().unwrap().len(), payload_bytes);
+            tx.try_send(vec![0; payload_bytes], payload_bytes).unwrap();
+        }
+        let control = rx.try_recv_owned().unwrap();
+        assert!(control.value.is_empty());
+        drop(control);
+        let ring_bytes = tx.0.lock().queue.capacity() * size_of::<(Vec<u8>, Charge)>();
+        assert!(ring_bytes + 2 * payload_bytes <= capacity);
+        assert_eq!(tx.stats().reserved_bytes, capacity);
+    }
+
+    #[test]
+    fn a_queued_drain_gives_every_value_in_order_and_keeps_its_credit() {
+        let (tx, rx) = channel::<u32>(4096).unwrap();
+        for value in 0..5 {
+            tx.try_send(value, 0).unwrap();
+        }
+        let held = tx.stats().reserved_bytes;
+        let taken = rx.try_recv_queued_owned();
+        assert_eq!(rx.stats().queued_items, 0);
+        assert_eq!(tx.stats().reserved_bytes, held);
+        let values: Vec<u32> = taken.into_iter().map(|r| r.into_parts().0).collect();
+        assert_eq!(values, [0, 1, 2, 3, 4]);
+        assert_eq!(tx.stats().reserved_bytes, 0);
+    }
 
     #[test]
     fn owned_dequeue_keeps_credit_until_lease_drop() {
@@ -720,6 +922,53 @@ mod tests {
         assert_eq!(tx.stats().reserved_bytes, 0);
     }
 
+    // Keep the result bounded even if a missed wake leaves the writer asleep.
+    fn waiting_send(
+        tx: &Sender<u32>,
+        bytes: usize,
+        value: u32,
+    ) -> std::sync::mpsc::Receiver<Result<(), TrySendError<u32>>> {
+        let (done, result) = std::sync::mpsc::channel();
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(tx.send_waiting(value, bytes));
+        });
+        result
+    }
+
+    #[test]
+    fn direct_sends_respect_held_bytes_and_preserve_refused_values() {
+        let budget = message_overhead::<u32>() + 4;
+        let (tx, rx) = channel::<u32>(budget).unwrap();
+        let timeout = Duration::from_secs(5);
+        tx.send_waiting(1, 4).unwrap();
+        let held = rx.recv_timeout_owned(timeout).unwrap();
+        assert_eq!(tx.try_send(2, 4), Err(TrySendError::Full(2)));
+        assert_eq!(tx.send_waiting(3, 5), Err(TrySendError::Full(3)));
+        let until_waiting = || {
+            let start = std::time::Instant::now();
+            while tx.0.lock().room_waiters == 0 {
+                assert!(start.elapsed() < timeout);
+                std::thread::yield_now();
+            }
+        };
+        let sent = waiting_send(&tx, 4, 4);
+        until_waiting();
+        drop(held);
+        assert_eq!(rx.recv_timeout(timeout), Ok(4));
+        assert_eq!(sent.recv_timeout(timeout), Ok(Ok(())));
+        assert_eq!(tx.stats().reserved_bytes, 0);
+        tx.try_send(5, 4).unwrap();
+        let refused = waiting_send(&tx, 4, 6);
+        until_waiting();
+        drop(rx);
+        assert_eq!(
+            refused.recv_timeout(timeout),
+            Ok(Err(TrySendError::Disconnected(6)))
+        );
+        assert_eq!(tx.stats().reserved_bytes, 0);
+    }
+
     #[test]
     fn waiting_reserve_wakes_when_room_returns_or_the_receiver_closes() {
         let charge = message_overhead::<u32>() + 4;
@@ -803,6 +1052,15 @@ mod tests {
         drop(held);
         assert_eq!(control(&tx, most, 7).recv_timeout(woken), Ok(Ok(true)));
         assert!(matches!(tx.reserve(most), Err(ReserveError::Full)));
+        assert_eq!(
+            waiting(&tx, 0, 8).recv_timeout(woken),
+            Ok(Err(ReserveError::Full))
+        );
+        assert_eq!(
+            waiting_send(&tx, 0, 9).recv_timeout(woken),
+            Ok(Err(TrySendError::Full(9)))
+        );
+        assert_eq!(tx.stats().reserved_bytes, usize::MAX);
         assert_eq!(rx.recv_timeout(woken), Ok(7));
         assert_eq!(tx.stats().reserved_bytes, 0);
     }

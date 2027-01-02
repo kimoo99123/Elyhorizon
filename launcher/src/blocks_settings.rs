@@ -35,12 +35,36 @@ impl Launcher {
                 cx.notify();
             }),
         );
-        let horizon = match (&self.updates.horizon, &self.update_error) {
-            (Some(r), _) => trf("{version} available", &[("version", update_name(r))]),
-            (None, Some(e)) => e.clone(),
-            (None, None) if self.checked.is_some() => tr("Up to date").to_string(),
-            _ => tr("Checking…").to_string(),
-        };
+        // macOS: the launcher's command line tool on the PATH (`horizon_launcher::cli_path`).
+        let cli_path = switch("cli-path", self.settings.cli_path(), &t).on_click(cx.listener(
+            |this, _: &ClickEvent, _, cx| {
+                let on = !this.settings.cli_path();
+                this.settings.cli_path = Some(on);
+                this.save_settings();
+                let done = if on {
+                    horizon_launcher::cli_path::install(backend::exe_path()).map(|_| ())
+                } else {
+                    horizon_launcher::cli_path::remove().map(|_| ())
+                };
+                if let Err(error) = done {
+                    // The switch shows what happened, not what was asked: the old
+                    // preference comes back and the error says why, so a click retries.
+                    this.settings.cli_path = Some(!on);
+                    this.save_settings();
+                    crate::glass_toast::say(trf(
+                        "Could not change the command line tool: {error}",
+                        &[("error", &error)],
+                    ));
+                }
+                cx.notify();
+            },
+        ));
+        let horizon = horizon_row_status(
+            self.updates.horizon.as_ref().map(update_name),
+            self.update_error.as_deref(),
+            self.checked.is_some(),
+            self.checking_updates,
+        );
         let horizon_action = self
             .updates
             .horizon
@@ -54,8 +78,10 @@ impl Launcher {
                     }))
                     .into_any_element()
             });
-        let launcher = match &self.self_update {
-            SelfUpdate::Downloading(v, p) => {
+        use launcher_update::UpdatePresentation::*;
+        let update = self.launcher_update();
+        let launcher = match update {
+            Notice(UpdateNotice::Downloading(v, p)) => {
                 let done = format!("{:.0}", p * 100.);
                 let said = trf(
                     "downloading {version}, {percent}%",
@@ -63,113 +89,73 @@ impl Launcher {
                 );
                 format!("{}  ·  {said}", backend::VERSION)
             }
-            SelfUpdate::Ready(v) => format!(
+            Notice(UpdateNotice::Ready { version: v, .. }) => format!(
                 "{}  ·  {}",
                 backend::VERSION,
                 if horizon_launcher::update_handoff::installs_on_close() {
                     trf(
-                        "{version} installs when you close Horizon",
+                        "{version} installs when you close KNG Client",
                         &[("version", v)],
                     )
                 } else {
                     trf("{version} available", &[("version", v)])
                 }
             ),
-            SelfUpdate::Stuck(Some(e)) => format!(
-                "{}  ·  {}",
-                backend::VERSION,
-                trf("the update failed: {error}", &[("error", e)])
-            ),
-            SelfUpdate::Stuck(None) => format!(
-                "{}  ·  {}",
-                backend::VERSION,
-                self.launcher_update_help(None)
-            ),
-            SelfUpdate::Failed(e) => format!(
-                "{}  ·  {}",
-                backend::VERSION,
-                trf("the update failed: {error}", &[("error", e)])
-            ),
-            SelfUpdate::Idle => match &self.updates.launcher {
-                Some(r) => format!(
+            Notice(UpdateNotice::Recovery { error, .. }) => {
+                format!(
                     "{}  ·  {}",
                     backend::VERSION,
-                    trf(
-                        "{version} available",
-                        &[(
-                            "version",
-                            backend::launcher_version(&r.tag).unwrap_or_default()
-                        )]
-                    )
-                ),
-                None if self.checked.is_some() && self.update_error.is_none() => {
-                    format!("{}  ·  {}", backend::VERSION, tr("up to date"))
-                }
-                None => backend::VERSION.to_string(),
-            },
-        };
-        let launcher_action = match &self.self_update {
-            SelfUpdate::Ready(_) => Some(
-                button("update-settings", "Update now", Kind::Secondary, &t)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.apply_launcher_update(cx);
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            ),
-            SelfUpdate::Stuck(_) if self.launcher_download_available() => {
-                let url = backend::download_page(&self.links.website);
-                Some(
-                    button("download-settings", "Download again", Kind::Secondary, &t)
-                        .on_click(move |_, _, cx| cx.open_url(&url))
-                        .into_any_element(),
+                    self.launcher_update_help(error)
                 )
             }
-            SelfUpdate::Downloading(..) | SelfUpdate::Stuck(_) => None,
-            // A newer launcher is known: the button gets it, rather than checking again.
-            SelfUpdate::Idle if self.updates.launcher.is_some() => {
-                let release = self.updates.launcher.clone();
-                let version = release
+            Failed(e) => format!(
+                "{}  ·  {}",
+                backend::VERSION,
+                trf("the update failed: {error}", &[("error", e)])
+            ),
+            Idle(_) => launcher_idle_status(
+                self.updates
+                    .launcher
                     .as_ref()
-                    .and_then(|r| backend::launcher_version(&r.tag))
-                    .unwrap_or_default();
-                let label = trf("Update to {version}", &[("version", version)]);
-                let get = button("update-launcher", label, Kind::Secondary, &t);
-                Some(if backend::self_update_allowed() {
-                    get.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if let Some(release) = release.clone() {
-                            this.update_launcher(release);
-                        }
-                        cx.notify();
-                    }))
-                    .into_any_element()
-                } else {
-                    // This copy doesn't replace itself (a development build, or updates
-                    // switched off): the download page has the new one.
-                    let url = backend::download_page(&self.links.website);
-                    get.on_click(move |_, _, cx| cx.open_url(&url))
-                        .into_any_element()
-                })
-            }
-            _ => Some(
-                // The glass look's Updates tile has the mockup's filled button.
-                button(
+                    .map(|r| backend::launcher_version(&r.tag).unwrap_or_default()),
+                self.checked.is_some(),
+                self.checking_updates,
+                self.update_error.is_some(),
+            ),
+        };
+        let launcher_action = update.settings_action().map(|action| {
+            let control = match action {
+                UpdateAction::Apply => button("update-settings", "Update now", Kind::Secondary, &t),
+                UpdateAction::DownloadAgain => {
+                    button("download-settings", "Download again", Kind::Secondary, &t)
+                }
+                UpdateAction::Download | UpdateAction::Fetch => {
+                    let version = self
+                        .updates
+                        .launcher
+                        .as_ref()
+                        .and_then(|r| backend::launcher_version(&r.tag))
+                        .unwrap_or_default();
+                    let label = trf("Update to {version}", &[("version", version)]);
+                    button("update-launcher", label, Kind::Secondary, &t)
+                }
+                UpdateAction::Check => button(
                     "check",
-                    "Check now",
+                    if self.checking_updates {
+                        "Checking…"
+                    } else {
+                        "Check now"
+                    },
                     if t.glass {
                         Kind::Secondary
                     } else {
                         Kind::Ghost
                     },
                     &t,
-                )
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.check_updates();
-                    cx.notify();
-                }))
-                .into_any_element(),
-            ),
-        };
+                ),
+            };
+            self.update_button(control, action, cx).into_any_element()
+        });
         let mono = |s: String| div().font_family(theme::MONO).child(s).into_any_element();
         let plain = |s: &str| div().child(tr(s).to_string()).into_any_element();
         if t.glass {
@@ -178,6 +164,7 @@ impl Launcher {
                     install: toggle,
                     prune,
                     menu_entry,
+                    cli_path,
                     horizon,
                     horizon_action,
                     launcher,
@@ -206,7 +193,7 @@ impl Launcher {
                     .child(group("Account", "user").mt_0())
                     .child(accounts)
                     .child(group("Updates", "reload"))
-                    .child(index_row(n + 1, "Horizon", Some(plain(&horizon)), horizon_action, &t))
+                    .child(index_row(n + 1, "KNG Client", Some(plain(&horizon)), horizon_action, &t))
                     .child(index_row(
                         n + 1,
                         tr("Launcher"),
@@ -241,6 +228,19 @@ impl Launcher {
                         Some(prune.into_any_element()),
                         &t,
                     ))
+                    .child(index_row(
+                        n + 3,
+                        tr("Show outdated Minecraft versions"),
+                        Some(
+                            div()
+                                .child(tr(
+                                    "Show older Minecraft versions in Versions and Instance Settings. Older versions are unsupported and do not receive security or bug fixes.",
+                                ))
+                                .into_any_element(),
+                        ),
+                        Some(show_outdated.into_any_element()),
+                        &t,
+                    ))
                     .child(group("Launcher", "monitor"))
                     .child(self.launcher_theme_row(cx))
                     .child(self.accent_row(cx))
@@ -249,6 +249,7 @@ impl Launcher {
                     .child(self.while_playing_row(n + 3, cx))
                     .child(group("Network", "globe"))
                     .child(self.proxy_row(n + 4, cx))
+                    .child(self.cert_row(n + 5, cx))
                     .child(group("Game", "gamepad"))
                     .child(self.game_architecture_row(n + 5, cx))
                     .child(self.game_args_row(n + 6, cx))
@@ -280,17 +281,62 @@ impl Launcher {
                             n + 11,
                             tr("Applications menu"),
                             Some(plain(if self.settings.desktop_entry() {
-                                "Horizon and its icon are in your desktop's menu."
+                                "KNG Client and its icon are in your desktop's menu."
                             } else {
                                 "Not in your desktop's menu."
                             })),
                             Some(menu_entry.into_any_element()),
                             &t,
                         ))
+                    })
+                    .when(cfg!(target_os = "macos"), |d| {
+                        d.child(index_row(
+                            n + 11,
+                            tr("Command line"),
+                            Some(plain(if self.settings.cli_path() {
+                                "Horizon sets up the command line tool automatically."
+                            } else {
+                                "Horizon does not set up the command line tool."
+                            })),
+                            Some(cli_path.into_any_element()),
+                            &t,
+                        ))
                     }),
             )
             .child(self.collection_section(cx))
             .children(self.agents_section(cx))
+    }
+
+    pub(crate) fn native_mod_named(
+        &self,
+        mod_id: &str,
+        manifest_name: Option<&str>,
+    ) -> native_consent::NamedMod {
+        if let Some(row) = self
+            .instance_mods
+            .list
+            .iter()
+            .find(|r| r.native_id() == Some(mod_id))
+        {
+            // Only a row the browser tracks (`entry`) may show the registry title as-is: a
+            // hand-dropped `.hmod` reusing a registry id has no entry, so its manifest name
+            // stays untracked (`Name (id)`) and cannot pass as the registry mod.
+            if let Some(entry) = &row.entry {
+                if !entry.title.trim().is_empty() {
+                    return native_consent::NamedMod::new(mod_id, &entry.title);
+                }
+            }
+            let name = row
+                .native
+                .as_ref()
+                .map(|n| n.display_name())
+                .unwrap_or(row.name.as_str());
+            return native_consent::NamedMod::untracked(mod_id, name);
+        }
+        if let Some(name) = manifest_name.map(str::trim).filter(|n| !n.is_empty()) {
+            return native_consent::NamedMod::untracked(mod_id, name);
+        }
+        native_consent::NamedMod::untracked(mod_id, mod_id)
     }
 
     pub(crate) fn request_native_build_consent(&mut self) {
@@ -327,7 +373,8 @@ impl Launcher {
     /// Cancel and Escape share the transition; neither can execute a pending action.
     pub(crate) fn cancel_native_consent(&mut self) {
         self.play_after_build = None;
-        self.native_consent_build = None;
+        // Release any staged update, leaving the installed selection unchanged.
+        let _along = self.native_along.take();
         if let Err(error) = native_consent::resolve(
             &mut self.pending_consent,
             false,
@@ -347,7 +394,22 @@ impl Launcher {
         let name = self
             .pending_consent
             .as_ref()
-            .map(PendingConsent::name)
+            .map(|pending| match pending {
+                // The Installed variant carries only (source, id), so its title cannot come
+                // from `InstallRequest::display_name` (every other variant carries its
+                // Project); it is looked up in the registry entries this sheet can see.
+                PendingConsent::Install(crate::mods_page::InstallRequest::Installed(
+                    source,
+                    id,
+                )) => self
+                    .mods
+                    .installed
+                    .iter()
+                    .find(|e| e.source == *source && e.project == *id && !e.title.trim().is_empty())
+                    .map(|e| e.title.trim().to_owned())
+                    .unwrap_or_else(|| pending.name()),
+                _ => pending.name(),
+            })
             .filter(|name| !name.is_empty());
         let build = matches!(self.pending_consent, Some(PendingConsent::Build(..)));
         let bytes = horizon_launcher::rust_toolchain::host().map(|host| host.download_bytes());
@@ -355,12 +417,13 @@ impl Launcher {
             .map(storage::format_bytes)
             .unwrap_or_else(|| tr("Unavailable on this platform").into());
         div().absolute().inset_0().occlude().flex().items_center().justify_center().bg(crate::glass_ui::scrim())
-            .child(plate(&t).w(px(520.)).p(px(28.)).bg(t.surface).rounded(px(16.)).border_1().border_color(t.rule).shadow_lg().flex().flex_col().gap(px(18.))
+            .child(plate(&t).w(px(520.)).p(px(28.)).bg(t.surface).rounded(px(16.)).shadow_lg().flex().flex_col().gap(px(18.))
                 .child(div().size(px(48.)).rounded(px(12.)).bg(t.warn.opacity(0.12)).flex().items_center().justify_center().child(crate::glass_ui::icon("information-circle", 26., t.warn)))
                 .child(div().text_size(px(24.)).font_weight(FontWeight::BOLD).child(tr("Allow native mods?")))
-                .children(name.map(|name| div().font_weight(FontWeight::BOLD).child(name)))
+                .children(name.map(|name| div().w_full().font_weight(FontWeight::BOLD).child(name)))
+                .children(pages)
                 .child(tr("These mods are programs that run inside your game. Like any program you install, they can read and change your files. Allow them only if you trust who made them."))
-                .children(horizon_launcher::rust_toolchain::installed().is_none().then(|| trf("Horizon will first download a compiler ({size}) to build them.", &[("size", &size)])))
+                .children(horizon_launcher::rust_toolchain::installed().is_none().then(|| trf("KNG Client will first download a compiler ({size}) to build them.", &[("size", &size)])))
                 .children(bytes.is_some().then(|| {
                     div().flex().flex_col().gap(px(4.))
                         .child(crate::location_page::data_path(tr("Build data"), &backend::build_dir()))
@@ -380,7 +443,17 @@ impl Launcher {
                             disabled(allow)
                         } else {
                             allow.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let target = match &this.pending_consent {
+                            Some(PendingConsent::Build(build)) => Some(build.request.0.clone()),
+                            _ => None,
+                        };
                         match native_consent::resolve(&mut this.pending_consent, true, true, &mut this.settings, &this.mods.home()) {
+                            Err(error) if this.pending_consent.is_none() => {
+                                this.cancel_native_consent();
+                                if let Some(id) = target {
+                                    this.refuse_native_build(id, error);
+                                }
+                            }
                             Err(error) => this.consent_error = Some(error),
                             Ok(Some(action)) => { this.consent_error = None; this.storage_revoke_error = None; match action {
                                 PendingConsent::Build(..) => {
@@ -390,8 +463,8 @@ impl Launcher {
                                 PendingConsent::Toggle(entry) => this.mods_switch(&entry),
                                 PendingConsent::Install(request) => this.mods_install(request),
                                 PendingConsent::Github(found, only) => this.github_install(found, only),
-                                PendingConsent::Local(id) => {
-                                    this.mods.message = horizon_launcher::browser::java::set_enabled(&this.mods.home(), &id, true).err().map(Err);
+                                PendingConsent::Local(m) => {
+                                    this.mods.message = horizon_launcher::browser::java::set_enabled(&this.mods.home(), &m.id, true).err().map(Err);
                                     this.instance_mods_changed();
                                 }
                             } }
@@ -432,7 +505,7 @@ impl Launcher {
                         // The release and update lists contain the selected game's assets.
                         this.releases = Load::Loading;
                         this.updates = backend::Updates::default();
-                        this.fetch_startup_releases();
+                        this.check_updates(ReleaseCheck::Load);
                         cx.notify();
                     });
                 }
@@ -465,10 +538,12 @@ impl Launcher {
             .w(px(300.))
             .h(px(30.))
             .px(px(12.))
-            .overflow_hidden()
-            .border_2()
-            .border_color(if focused { t.accent } else { t.outline })
-            .bg(t.well)
+            .cut_straight()
+            .bg(if focused {
+                t.accent.opacity(0.12)
+            } else {
+                t.well
+            })
             .font_family(theme::MONO)
             .text_size(px(12.))
             .cursor_text()
@@ -538,10 +613,12 @@ impl Launcher {
             .w(px(300.))
             .h(px(30.))
             .px(px(12.))
-            .overflow_hidden()
-            .border_2()
-            .border_color(if focused { t.accent } else { t.outline })
-            .bg(t.well)
+            .cut_straight()
+            .bg(if focused {
+                t.accent.opacity(0.12)
+            } else {
+                t.well
+            })
             .font_family(theme::MONO)
             .text_size(px(12.))
             .cursor_text()
@@ -602,13 +679,117 @@ impl Launcher {
         )
     }
 
+    /// Settings' Custom Certificate row: the path to a self-signed cert.
+    pub(crate) fn cert_row(&self, n: usize, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let focused = self.cert_focused;
+        let glass = glass_ui::flat();
+        let placeholder = tr("Path to certificate (PEM/DER)");
+        let field = div()
+            .id("cert-path")
+            .track_focus(&self.cert_focus)
+            .flex()
+            .items_center()
+            .w(px(300.))
+            .h(px(30.))
+            .px(px(12.))
+            .cut_straight()
+            .bg(if focused {
+                t.accent.opacity(0.12)
+            } else {
+                t.well
+            })
+            .font_family(theme::MONO)
+            .text_size(px(12.))
+            .cursor_text()
+            .child(if glass {
+                line_edit::content_in_width(&self.cert_input, &t, focused, placeholder)
+            } else {
+                line_edit::content_with(
+                    &self.cert_input,
+                    &t,
+                    focused,
+                    false,
+                    false,
+                    placeholder.into(),
+                )
+            })
+            .child(crate::pad_nav::field(&self.cert_focus))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                window.focus(&this.cert_focus, cx);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                match line_edit::handle(&mut this.cert_input, ev, cx) {
+                    line_edit::Key::Pass => return,
+                    line_edit::Key::Escape => window.blur(cx),
+                    line_edit::Key::Edited => this.save_cert(),
+                    _ => {}
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }));
+        let field = line_edit::mouse(field, cx, |this| &mut this.cert_input);
+        let detail = match (&self.cert_error, focused) {
+            (Some(err), false) => div()
+                .text_color(t.danger)
+                .child(err.clone())
+                .into_any_element(),
+            _ => div()
+                .child(tr(
+                    "Path to a custom certificate file to trust (e.g. for a local proxy). \
+     WARNING: This certificate will be trusted for ALL launcher HTTPS requests, including Microsoft sign-in. \
+     Empty means none: SSL_CERT_FILE is used instead when the launcher was started with one.",
+                ))
+                .into_any_element(),
+        };
+
+        if glass {
+            return glass_ui::setting_row_stacked(
+                tr("Custom Certificate"),
+                Some(detail),
+                glass_ui::wide_field(field, focused).into_any_element(),
+            );
+        }
+        index_row(
+            n,
+            tr("Custom Certificate"),
+            Some(detail),
+            Some(field.into_any_element()),
+            &t,
+        )
+    }
+
     /// Keeps the Proxy field in `settings.json`, and tells the parts that build their own agents
     /// (`horizon-port-pack`) which proxy to use.
     pub(crate) fn save_proxy(&mut self) {
         let value = self.proxy_input.text().trim().to_owned();
         self.settings.proxy = (!value.is_empty()).then_some(value);
         self.save_settings();
-        horizon_launcher::proxy::announce(self.settings.proxy.clone());
+        horizon_launcher::proxy::announce(
+            self.settings.proxy.clone(),
+            self.settings.custom_cert_path.clone(),
+        );
+    }
+
+    /// Keeps the Certificate field in `settings.json` and validates the path.
+    pub(crate) fn save_cert(&mut self) {
+        let value = self.cert_input.text().trim().to_owned();
+        self.cert_error = None;
+
+        if !value.is_empty() {
+            if let Err(err) = horizon_launcher::proxy::validate_cert_file(&value) {
+                self.cert_error = Some(tr(&err).to_string());
+                return;
+            }
+        }
+
+        self.settings.custom_cert_path = (!value.is_empty()).then_some(value);
+        self.save_settings();
+        horizon_launcher::proxy::announce(
+            self.settings.proxy.clone(),
+            self.settings.custom_cert_path.clone(),
+        );
     }
 
     /// Settings' Microsoft accounts: who is signed in and plays, the sign-in with its code. The
@@ -715,7 +896,6 @@ impl Launcher {
                     };
                     let (tx, uuid) = (this.tx.clone(), uuid.clone());
                     std::thread::spawn(move || {
-                        let mut accounts = Accounts::load();
                         let _ = tx.send(Msg::AccountProgress(
                             uuid.clone(),
                             generation,
@@ -732,7 +912,10 @@ impl Launcher {
             });
             n += 1;
             rows = rows.child(account_row(
-                Some(self.profile_heads.draw(Some(&a.uuid), 32., self.scale, &t)),
+                Some(
+                    self.profile_heads
+                        .draw(Some(&a.uuid), 32., slot_radius(), self.scale, &t),
+                ),
                 a.name.clone(),
                 Some(
                     div()
@@ -757,7 +940,65 @@ impl Launcher {
                 &t,
             ));
         }
+        #[cfg(target_os = "linux")]
+        if let Some(player) = self.accounts.selected() {
+            rows = rows.child(self.sign_in_storage(player, cx));
+        }
         (rows, n)
+    }
+
+    /// Keep a storage change separate from signing in and from adding a shortcut.
+    #[cfg(target_os = "linux")]
+    fn sign_in_storage(&self, player: &account::Account, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let pending = matches!(self.storage_note, Some((_, None)));
+        let action = |id: &'static str, label: &'static str, keep: bool, cx: &mut Context<Self>| {
+            let item = button(id, label, Kind::Secondary, &t);
+            let uuid = player.uuid.clone();
+            if pending || self.auth_busy.contains_key(&uuid) {
+                return disabled(item);
+            }
+            item.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if matches!(this.storage_note, Some((_, None))) {
+                    return;
+                }
+                let Some(generation) = this.begin_auth_job(&uuid) else {
+                    return;
+                };
+                this.storage_note = Some((uuid.clone(), None));
+                let (tx, uuid) = (this.tx.clone(), uuid.clone());
+                std::thread::spawn(move || {
+                    let store = account::store();
+                    let message = match store.keep_for_game_mode(&uuid, keep) {
+                        Err(error) => error,
+                        Ok(()) if keep => tr("Saved for Game Mode.").into(),
+                        Ok(()) => tr("Using the default keyring policy.").into(),
+                    };
+                    // A wallet deletion warning can also mean the file was saved.
+                    let status = account::session::status(store, &uuid);
+                    let _ = tx.send(Msg::AccountStorage(uuid, generation, message, status));
+                });
+                cx.notify();
+            }))
+        };
+        let mut row = div().flex().flex_col().gap(px(8.)).py(px(8.))
+            .child(text(theme::CAPTION).text_color(t.muted).child(trf(
+                "Game Mode may not unlock your keyring. Save {name}’s sign-in in an encrypted file on this device instead? Other apps running as you could read it.",
+                &[("name", &player.name)])))
+            .child(div().flex().flex_wrap().gap(px(4.))
+                .child(action("keep-sign-in", "Save for Game Mode", true, cx))
+                .child(action("restore-sign-in", "Use keyring", false, cx)));
+        if let Some((_, note)) = self
+            .storage_note
+            .as_ref()
+            .filter(|(id, note)| id == &player.uuid || note.is_none())
+        {
+            row = row.child(
+                text(theme::CAPTION)
+                    .child(note.clone().unwrap_or_else(|| tr("Saving sign-in…").into())),
+            );
+        }
+        row
     }
 
     /// Adding a Microsoft account, or signing one in again: what the row is called, what is
@@ -766,6 +1007,7 @@ impl Launcher {
         &self,
         cx: &mut Context<Self>,
     ) -> (String, Div, Option<AnyElement>) {
+        use microsoft::CodeAction;
         let t = self.theme;
         let configured = account::client_id().is_some();
         let busy = matches!(
@@ -793,32 +1035,47 @@ impl Launcher {
                     &[("link", &code.verification_uri)],
                 ))
                 .child(
-                    text(theme::HEADING)
-                        .font_family(theme::MONO)
-                        .text_color(t.ink)
-                        .child(code.user_code.clone()),
-                )
-                .when(!microsoft::has_private_window(), |col| {
-                    col.child(tr("Open this link in a private window to pick another account."))
-                })
-                .child({
-                    let uri = code.verification_uri.clone();
-                    div().flex().child(
-                        button(
-                            "sign-in-other",
-                            "Use a different Microsoft account",
-                            Kind::Ghost,
-                            &t,
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            text(theme::HEADING)
+                                .font_family(theme::MONO)
+                                .text_color(t.ink)
+                                .child(code.user_code.clone()),
                         )
-                        .on_click(move |_, _, cx| microsoft::use_different_account(&uri, cx)),
-                    )
-                }),
+                        .child(
+                            button("sign-in-copy", "Copy code", Kind::Secondary, &t)
+                                .on_click(CodeAction::CopyCode.click(cx)),
+                        ),
+                )
+                .child(microsoft::account_hint())
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.))
+                        .when(microsoft::has_private_window(), |row| {
+                            row.child(
+                                button("sign-in-private", "Open in private window", Kind::Secondary, &t)
+                                    .on_click(CodeAction::Private.click(cx)),
+                            )
+                        })
+                        .child(
+                            button("sign-in-copy-link", "Copy link", Kind::Secondary, &t)
+                                .on_click(CodeAction::CopyLink.click(cx)),
+                        ),
+                ),
             Some(SignInState::Done(Ok(a))) => {
                 div().child(trf("Signed in as {name}.", &[("name", &a.name)]))
             }
-            Some(SignInState::Done(Err(e))) => div().text_color(t.danger).child(e.clone()),
+            Some(SignInState::Done(Err(e))) => div()
+                .text_color(t.danger)
+                .child(self.sign_in_error(e)),
             None if self.accounts.accounts.is_empty() => div().child(tr(
-                "Horizon needs a Microsoft account that owns Minecraft: Java Edition, like other launchers. It also plays online servers with your name and skin.",
+                "KNG Client needs a Microsoft account that owns Minecraft: Java Edition, like other launchers. It also plays online servers with your name and skin.",
             )),
             None => div().child(tr("Add another account.")),
         };
@@ -846,43 +1103,15 @@ impl Launcher {
         };
         let action = if !configured {
             None
-        } else if let Some(SignInState::Code(code)) = &self.sign_in_state {
-            let (uri, user_code) = (code.verification_uri.clone(), code.user_code.clone());
-            let (private_uri, link_uri) = (uri.clone(), uri.clone());
-            // A private window picks the account; without one the link is for the player to carry over.
-            let private = if microsoft::has_private_window() {
-                button(
-                    "sign-in-private",
-                    "Open in private window",
-                    Kind::Secondary,
-                    &t,
-                )
-                .on_click(move |_, _, cx| microsoft::open_private(&private_uri, cx))
-            } else {
-                button("sign-in-copy-link", "Copy link", Kind::Secondary, &t).on_click(
-                    move |_, _, cx| {
-                        copy_to_clipboard(cx, gpui::ClipboardItem::new_string(link_uri.clone()))
-                    },
-                )
-            };
+        } else if matches!(self.sign_in_state, Some(SignInState::Code(_))) {
             Some(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap(px(4.))
                     .child(
-                        button("sign-in-copy", "Copy code", Kind::Secondary, &t).on_click(
-                            move |_, _, cx| {
-                                copy_to_clipboard(
-                                    cx,
-                                    gpui::ClipboardItem::new_string(user_code.clone()),
-                                )
-                            },
-                        ),
-                    )
-                    .child(private)
-                    .child(
                         button("sign-in-open", "Open link", Kind::Secondary, &t)
-                            .on_click(move |_, _, cx| cx.open_url(&uri)),
+                            .on_click(CodeAction::Open.click(cx)),
                     )
                     .child(
                         button("sign-in-cancel", "Cancel", Kind::Ghost, &t).on_click(cx.listener(
@@ -899,6 +1128,15 @@ impl Launcher {
                 button("sign-in-cancel-working", "Cancel", Kind::Ghost, &t)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.cancel_sign_in();
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            )
+        } else if self.sign_in_needs_restart() {
+            Some(
+                button("sign-in-restart", "Restart now", Kind::Secondary, &t)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.restart_for_sign_in(cx);
                         cx.notify();
                     }))
                     .into_any_element(),
@@ -940,5 +1178,83 @@ impl Launcher {
             None => tr("Another account").to_owned(),
         };
         (title, detail, action)
+    }
+}
+
+/// The Horizon row's status: an available update wins, then an in-flight
+/// check, then the last error, then the last check's outcome.
+fn horizon_row_status(
+    available: Option<&str>,
+    error: Option<&str>,
+    checked: bool,
+    checking: bool,
+) -> String {
+    match available {
+        Some(version) => trf("{version} available", &[("version", version)]),
+        None if checking => tr("Checking…").to_string(),
+        None => match error {
+            Some(e) => e.to_string(),
+            None if checked => tr("Up to date").to_string(),
+            None => tr("Checking…").to_string(),
+        },
+    }
+}
+
+/// The launcher row's status while no self-update is running: an available
+/// update wins, then an in-flight check, then the last check's outcome.
+fn launcher_idle_status(
+    available_version: Option<&str>,
+    checked: bool,
+    checking: bool,
+    has_error: bool,
+) -> String {
+    match available_version {
+        Some(version) => format!(
+            "{}  ·  {}",
+            backend::VERSION,
+            trf("{version} available", &[("version", version)])
+        ),
+        None if checking => format!("{}  ·  {}", backend::VERSION, tr("Checking…")),
+        None if checked && !has_error => {
+            format!("{}  ·  {}", backend::VERSION, tr("up to date"))
+        }
+        None => backend::VERSION.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{horizon_row_status, launcher_idle_status};
+    use crate::backend;
+
+    #[test]
+    fn an_in_flight_check_says_checking_not_the_last_outcome() {
+        // #24102's shape: a check already completed once (checked), a new
+        // one is running, and no update was found yet. The tiles must say
+        // so instead of repeating the previous "up to date".
+        assert_eq!(horizon_row_status(None, None, true, true), "Checking…");
+        assert_eq!(
+            launcher_idle_status(None, true, true, false),
+            format!("{}  ·  Checking…", backend::VERSION)
+        );
+        // A stale error does not mask the in-flight check either.
+        assert_eq!(
+            horizon_row_status(None, Some("boom"), true, true),
+            "Checking…"
+        );
+    }
+
+    #[test]
+    fn a_finished_check_says_its_outcome() {
+        assert_eq!(horizon_row_status(None, None, true, false), "Up to date");
+        assert_eq!(horizon_row_status(None, Some("boom"), false, false), "boom");
+        assert_eq!(
+            launcher_idle_status(Some("v0.2.110"), true, false, false),
+            format!("{}  ·  v0.2.110 available", backend::VERSION)
+        );
+        assert_eq!(
+            launcher_idle_status(None, true, false, true),
+            backend::VERSION.to_string()
+        );
     }
 }

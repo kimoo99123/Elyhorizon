@@ -1,8 +1,12 @@
+import contextlib
 import datetime as dt
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import textwrap
+import time
 import tomllib
 from pathlib import Path
 import tempfile
@@ -13,6 +17,32 @@ from tools import release_train as train
 
 sys.path.insert(0, str(train.ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
 import yaml  # noqa: E402
+
+# The bash on PATH, as tests/test_pr_ready.py resolves it (#5383, #16860): a bare "bash" on Windows can be
+# WSL's stub (System32 or a WindowsApps alias), which cannot run the workflow's shell at all.
+BASH = shutil.which("bash")
+POSIX_BASH = BASH is not None and not (
+    os.name == "nt" and os.path.basename(os.path.dirname(os.path.normcase(BASH))) in ("system32", "windowsapps"))
+# The decide step reads a successful decision back with jq (only past python3 exiting 0).
+JQ_IN_BASH = POSIX_BASH and subprocess.run(
+    [BASH, "-c", "command -v jq"], capture_output=True).returncode == 0
+
+
+@contextlib.contextmanager
+def scratch_dir():
+    """A temp folder removed on exit, retrying while a just-exited shell child still holds it (Windows)."""
+    folder = tempfile.mkdtemp()
+    try:
+        yield Path(folder)
+    finally:
+        for attempt in range(50):
+            try:
+                shutil.rmtree(folder)
+                break
+            except PermissionError:
+                if attempt == 49:
+                    raise
+                time.sleep(0.1)
 
 
 def owning_workspace(folder):
@@ -65,7 +95,7 @@ def launcher_path_crates():
 NOW = dt.datetime(2026, 10, 15, 12, 0, tzinfo=dt.timezone.utc)
 
 
-def pr(number, title="Fix a thing", labels=(), paths=("crates/horizon-client/src/game.rs",), issues=(), author="ludovic111",
+def pr(number, title="Fix a thing", labels=(), paths=("crates/horizon-client/src/game.rs",), issues=(), author="dev",
        merged=dt.timedelta(hours=9)):
     return {"number": number, "title": title, "labels": list(labels), "paths": list(paths), "issues": list(issues),
             "author": author, "url": f"https://github.com/horizon-rust/horizon/pull/{number}", "merged_at": NOW - merged}
@@ -78,8 +108,9 @@ def merged_node(number, commit):
             "labels": {"nodes": []}, "closingIssuesReferences": {"nodes": []}}
 
 
-def metadata_page(nodes):
-    return {"data": {"repository": {"pullRequests": {"nodes": nodes}}}}
+def metadata_page(nodes, more=False):
+    return {"data": {"repository": {"pullRequests": {
+        "nodes": nodes, "pageInfo": {"hasNextPage": more, "endCursor": f"after-{nodes[-1]['number']}" if nodes else "x"}}}}}
 
 
 class ReleaseTrainTests(unittest.TestCase):
@@ -89,15 +120,16 @@ class ReleaseTrainTests(unittest.TestCase):
                     mock.patch.object(train, "run", return_value="root"), \
                     mock.patch.object(train, "merged_pull_requests", return_value=[
                         (27, "imported"), (28, "collision"), (28, "own")]), \
-                    mock.patch.object(train, "gh_json", return_value=[metadata_page([]),
+                    mock.patch.object(train, "gh_json", side_effect=[metadata_page([], more=True),
                         metadata_page([merged_node(28, "own")])]) as api, \
                     mock.patch.object(train, "changed_paths", return_value=["launcher/src/main.rs"]):
                 last, prs = train.gather("launcher", "head", releases=[])
                 self.assertIsNone(last)
                 self.assertEqual([p["number"] for p in prs], [28])
-                api.assert_called_once()
+                # An imported pair is in no page, so the lookup reads to the last one.
+                self.assertEqual(api.call_count, 2)
                 args = api.call_args.args
-                self.assertEqual(args[:4], ("api", "graphql", "--paginate", "--slurp"))
+                self.assertEqual(args[:2], ("api", "graphql"))
                 self.assertIn(f"owner={repository.split('/')[0]}", args)
                 self.assertIn("name=horizon", args)
                 release, _ = train.decision("launcher", prs, NOW)
@@ -109,7 +141,7 @@ class ReleaseTrainTests(unittest.TestCase):
     def test_first_fork_release_with_only_imported_history(self):
         with mock.patch.object(train, "run", return_value="root"), \
                 mock.patch.object(train, "merged_pull_requests", return_value=[(27, "imported")]), \
-                mock.patch.object(train, "gh_json", return_value=[metadata_page([])]):
+                mock.patch.object(train, "gh_json", return_value=metadata_page([])):
             last, prs = train.gather("launcher", "head", releases=[])
             self.assertIsNone(last)
             self.assertEqual(prs, [])
@@ -127,7 +159,7 @@ class ReleaseTrainTests(unittest.TestCase):
         broken = merged_node(28, "own")
         broken["mergedAt"] = "invalid date"
         with mock.patch.object(train, "merged_pull_requests", return_value=[(28, "own")]), \
-                mock.patch.object(train, "gh_json", return_value=[metadata_page([broken])]):
+                mock.patch.object(train, "gh_json", return_value=metadata_page([broken])):
             with self.assertRaises(ValueError):
                 train.merged_between("launcher", "base", "head")
 
@@ -136,12 +168,14 @@ class ReleaseTrainTests(unittest.TestCase):
         nodes[0]["author"] = None
         nodes[0]["labels"]["nodes"] = [{"name": "bug"}]
         nodes[0]["closingIssuesReferences"]["nodes"] = [{"number": 9}, {"number": 3}]
-        pages = [metadata_page(nodes[i:i + 100]) for i in range(0, 300, 100)]
+        # Newest first, as the query orders them; the 300 wanted ones are on the first three of four pages.
+        older = [merged_node(n, f"old-{n}") for n in range(1001, 1101)]
+        pages = [metadata_page(nodes[i:i + 100], more=True) for i in range(0, 300, 100)] + [metadata_page(older)]
         # Support the old N+1 implementation too: it returns the same records but must
         # fail the request-count assertion, rather than failing on a changed fixture shape.
         def response(*args):
             if args[1] == "graphql":
-                return pages
+                return pages.pop(0)
             if args[0] == "api":
                 return [[{"number": n["number"], "merge_commit_sha": n["mergeCommit"]["oid"],
                           "merged_at": n["mergedAt"]} for n in nodes]]
@@ -161,8 +195,10 @@ class ReleaseTrainTests(unittest.TestCase):
         self.assertEqual(prs[0]["author"], "")
         self.assertEqual(prs[-1]["number"], 300)
         self.assertEqual(prs[-1]["merged_at"], NOW - dt.timedelta(hours=9))
-        api.assert_called_once()
-        self.assertEqual(api.call_args.args[:4], ("api", "graphql", "--paginate", "--slurp"))
+        # One request a page, and none past the last wanted pull request.
+        self.assertEqual(api.call_count, 3)
+        self.assertEqual(len(pages), 1)
+        self.assertIn("endCursor=after-200", api.call_args.args)
 
     def test_the_launcher_paths_are_every_crate_the_launcher_builds_in(self):
         listed = {path for path in train.LAUNCHER_PATHS if path.startswith("crates/")}
@@ -235,14 +271,16 @@ class ReleaseTrainTests(unittest.TestCase):
                          {path + "**" for path in train.LAUNCHER_PATHS} | {".github/workflows/launcher.yml"},
                          "launcher.yml's push paths must be tools/release_train.py's LAUNCHER_PATHS")
 
+    @unittest.skipUnless(POSIX_BASH, "needs a bash that is not WSL's")
     def test_launcher_decision_shell_fails_closed_and_succeeds_normally(self):
         workflow = (train.ROOT / ".github/workflows/launcher.yml").read_text()
         step = workflow.split("      - id: decide\n", 1)[1].split("\n  build:", 1)[0]
         script = textwrap.dedent(step.split("        run: |\n", 1)[1])
         script = script.replace("${{ steps.mode.outputs.dry_run }}", "true")
         for status in (23, 0):
-            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
+            with self.subTest(status=status), scratch_dir() as root:
+                if status == 0 and not JQ_IN_BASH:
+                    raise unittest.SkipTest("the decide step reads a successful decision with jq, which this bash lacks")
                 (root / "tools").mkdir()
                 # Execute the workflow's real pipeline with a controlled decision subprocess.
                 (root / "tools/release_train.py").write_text(
@@ -254,10 +292,21 @@ class ReleaseTrainTests(unittest.TestCase):
                     "    out.write('tag=launcher@0.2.0\\n')\n")
                 output = root / "output"
                 output.touch()
-                result = subprocess.run(["bash", "-e", "-c", script], cwd=root, capture_output=True,
-                                        text=True, env={**os.environ, "GITHUB_OUTPUT": str(output),
-                                        "GITHUB_STEP_SUMMARY": str(root / "summary"), "GITHUB_SHA": "head",
-                                        "HEAD_SHA": "head", "FORCE": ""})
+                env = {**os.environ, "GITHUB_OUTPUT": str(output),
+                       "GITHUB_STEP_SUMMARY": str(root / "summary"), "GITHUB_SHA": "head",
+                       "HEAD_SHA": "head", "FORCE": ""}
+                # python3 as a runner resolves it: on Windows the name can be the Store stub, so a
+                # python3 script that runs this interpreter (and the harness bash folder) go first on
+                # PATH. A copy of python.exe would not start where its folder is off PATH (its DLL stays
+                # there) or the install is not registered.
+                harness = root / "harness-bin"
+                harness.mkdir()
+                if os.name == "nt":
+                    with open(harness / "python3", "w", newline="\n", encoding="utf-8") as shim:
+                        shim.write(f'#!/bin/sh\nexec {shlex.quote(Path(sys.executable).as_posix())} "$@"\n')
+                env["PATH"] = os.pathsep.join([str(harness), str(Path(BASH).parent), env["PATH"]])
+                result = subprocess.run([BASH, "-e", "-c", script], cwd=root, capture_output=True,
+                                        text=True, env=env)
                 if status:
                     self.assertEqual(result.returncode, status, result.stderr)
                     self.assertEqual(output.read_text(), "")
@@ -290,6 +339,17 @@ class ReleaseTrainTests(unittest.TestCase):
         found = train.exporters()
         self.assertIn(train.EXPORTERS + "VanillaMobDataExporter.java", found)
         self.assertTrue(all(path.endswith(".java") for path in found))
+
+    def test_the_exporters_are_read_as_utf8_whatever_the_code_page(self):
+        def read_text(path, encoding=None, **_):
+            return path.read_bytes().decode(encoding or "cp932")
+
+        with scratch_dir() as root, mock.patch.object(train, "ROOT", root), \
+                mock.patch.object(Path, "read_text", read_text):
+            sources = root / "crates/horizon-prepare/src"
+            sources.mkdir(parents=True)
+            (sources / "java.rs").write_bytes('// Runs it — once.\nconst EXPORTER: &str = "MobExporter.java";\n'.encode("utf-8"))
+            self.assertEqual(train.exporters(), {train.EXPORTERS + "MobExporter.java"})
 
     def test_game_tags_count_up_within_a_day(self):
         today = dt.date(2026, 10, 15)
@@ -406,39 +466,22 @@ class ReleaseTrainTests(unittest.TestCase):
         self.assertFalse(train.decision("game", [], NOW, new_line="0.3", blockers=[7])[0])
         self.assertTrue(train.decision("game", [pr(1)], NOW, blockers=[])[0])
 
-    @mock.patch.object(train, "REPO", "someone/horizon")
-    def test_game_releases_ship_only_what_parity_main_passed(self):
-        def runs(parity, checks):
-            def gh_json(*arguments):
-                table = parity if "parity-main" in arguments else checks
-                if "--commit" in arguments:
-                    sha = arguments[arguments.index("--commit") + 1]
-                    return [{"status": s, "conclusion": c} for h, s, c in table if h == sha]
-                if "--status" in arguments:
-                    wanted = arguments[arguments.index("--status") + 1]
-                    table = [(h, s, c) for h, s, c in table if c == wanted]
-                return [{"headSha": h, "status": s, "conclusion": c} for h, s, c in table]
-            return mock.patch.object(train, "gh_json", gh_json)
-        checks = [("c", "in_progress", ""), ("b", "completed", "success"), ("a", "completed", "success")]
-        with runs([("c", "queued", ""), ("b", "completed", "cancelled"), ("a", "completed", "success")], checks):
-            self.assertEqual(train.green_main_head(), "b", "checks alone: the newest green checks")
-            self.assertEqual(train.green_main_head(parity=True), "a", "a superseded parity-main run counts for nothing")
-            self.assertTrue(train.passed_on("parity-main", "a"))
-            self.assertFalse(train.passed_on("parity-main", "b"))
-        with runs([("b", "completed", "failure"), ("a", "completed", "success")], checks):
-            self.assertEqual(train.green_main_head(parity=True), "a",
-                             "a later failed batch holds only its own merges, not the commit before it")
-        with runs([("c", "completed", "success")], checks):
-            self.assertIsNone(train.green_main_head(parity=True), "its checks must pass too")
-        with runs([("c", "completed", "success"), ("a", "completed", "success")], checks):
-            self.assertEqual(train.green_main_head(parity=True), "a", "the newest green commit whose checks passed")
-        with runs([("c", "completed", "failure"), ("b", "completed", "cancelled")], checks):
-            self.assertIsNone(train.green_main_head(parity=True), "nothing parity-main passed")
-        with runs([("c", "completed", "success")], [("c", "completed", "success")]):
-            self.assertEqual(train.green_main_head(), "c")
-        with runs([], [("c", "completed", "failure"), ("b", "completed", "success")]):
-            self.assertIsNone(train.green_main_head(), "checks alone: main's newest finished checks must pass")
+    def test_a_release_takes_mains_newest_finished_checks(self):
+        def checks(table):
+            return mock.patch.object(train, "gh_json", lambda *_: [
+                {"headSha": head, "status": status, "conclusion": ended} for head, status, ended in table])
+        with checks([("c", "in_progress", ""), ("b", "completed", "cancelled"), ("a", "completed", "success")]):
+            self.assertEqual(train.green_main_head(), "a")
+        with checks([("c", "completed", "failure"), ("b", "completed", "success")]):
+            self.assertIsNone(train.green_main_head(), "main's newest finished checks must pass")
 
+    def test_a_game_release_needs_the_vanilla_harnesses_and_the_checks_at_one_commit(self):
+        gate, green = train.parity_gate(), {"a", "b"}
+        with mock.patch.object(gate, "newest_green", lambda also, going: next((sha for sha in "cba" if also(sha)), None)), \
+                mock.patch.object(train, "passed_on", lambda workflow, sha: workflow == "checks" and sha in green):
+            self.assertEqual(train.green_main_head(parity=True), "b")
+            green.clear()
+            self.assertIsNone(train.green_main_head(parity=True))
 
     def test_a_release_is_published_only_after_its_smoke_test_and_with_no_blocker(self):
         drew = {"error": None, "frames": 12710, "chunks": 81, "meshed_sections": 550, "player": [160.5, 71.0, 156.5]}
@@ -451,6 +494,58 @@ class ReleaseTrainTests(unittest.TestCase):
         for broken in ({**drew, "frames": 1499}, {**drew, "chunks": 0}, {**drew, "meshed_sections": 0},
                        {**drew, "player": None}, {}):
             self.assertEqual(train.smoke_problem(broken), "the smoke run did not draw a world", broken)
+
+    def test_a_smoke_report_of_the_wrong_shape_does_not_pass_the_gate(self):
+        # The game writes unsigned counters, player [x, y, z], error a string or null; truthy stand-ins for
+        # those (a string count, NaN frames, "nobody") are not a world drawn, however they compare.
+        drew = {"error": None, "frames": 1500, "chunks": 1, "meshed_sections": 1, "player": [0, 64, 0]}
+        self.assertIsNone(train.smoke_problem(drew), "exactly 1500 frames, integer coordinates")
+        self.assertIsNone(train.smoke_problem({k: v for k, v in drew.items() if k != "error"}), "no error field")
+        broken = [[], "drew", 1500, True,
+                  {**drew, "error": ""}, {**drew, "error": 0}, {**drew, "error": False},
+                  {**drew, "error": []}, {**drew, "error": {}},
+                  {**drew, "frames": 1500.0}, {**drew, "frames": "1500"}, {**drew, "frames": True},
+                  {**drew, "frames": float("nan")}, {**drew, "frames": float("inf")},
+                  {**drew, "frames": -1500}, {**drew, "frames": 2**64},
+                  {**drew, "chunks": -5}, {**drew, "chunks": "81"}, {**drew, "chunks": True},
+                  {**drew, "chunks": 1.0}, {**drew, "meshed_sections": -1},
+                  {**drew, "meshed_sections": "x"}, {**drew, "meshed_sections": True},
+                  {**drew, "player": "nobody"}, {**drew, "player": {}}, {**drew, "player": []},
+                  {**drew, "player": [0, 64]}, {**drew, "player": [0, 64, 0, 0]},
+                  {**drew, "player": [0, "64", 0]}, {**drew, "player": [0, True, 0]},
+                  {**drew, "player": [0, float("nan"), 0]}, {**drew, "player": [0, float("inf"), 0]},
+                  {k: v for k, v in drew.items() if k != "frames"},
+                  {k: v for k, v in drew.items() if k != "player"}]
+        for report in broken:
+            self.assertEqual(train.smoke_problem(report), "the smoke run did not draw a world", report)
+
+    def test_a_smoke_report_is_parsed_as_strict_json(self):
+        drew = '{"error": null, "frames": 1500, "chunks": 1, "meshed_sections": 1, "player": [0, 64.0, 0]}'
+        self.assertIsNone(train.smoke_problem(train.smoke_report(drew)))
+        for text in ('{"error": "boom", "error": null, "frames": 1500, "chunks": 1,'
+                     ' "meshed_sections": 1, "player": [0, 64, 0]}',  # a later key must not hide the error
+                     '{"frames": 1500, "player": {"x": 1, "x": 2}}',  # duplicate keys at any depth
+                     '{"frames": NaN}', '{"frames": Infinity}', '{"frames": -Infinity}',
+                     '{"player": [0, 1e999, 0]}',  # a number that overflows a float
+                     '[]', '"drew"', '1500', 'null', '{', '[' * 10000 + ']' * 10000):
+            with self.assertRaises(ValueError, msg=text):
+                train.smoke_report(text)
+
+    def test_the_gate_command_refuses_a_malformed_smoke_report(self):
+        with tempfile.TemporaryDirectory() as folder:
+            smoke = Path(folder) / "smoke-test.json"
+            gate = [sys.executable, str(train.ROOT / "tools/release_train.py"), "gate", "--kind", "game",
+                    "--smoke", str(smoke)]
+            smoke.write_text('{"error": "boom", "error": null, "frames": NaN, "chunks": -5,'
+                             ' "meshed_sections": "x", "player": "nobody"}')
+            refused = subprocess.run(gate, text=True, capture_output=True)
+            self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+            self.assertIn("Not publishing: smoke-test.json is not a valid smoke report", refused.stdout)
+            smoke.write_text('{"error": null, "frames": 1500, "chunks": 1, "meshed_sections": 1,'
+                             ' "player": [0, 64, 0]}')
+            passed = subprocess.run(gate, text=True, capture_output=True)
+            self.assertEqual(passed.returncode, 0, passed.stdout + passed.stderr)
+            self.assertIn("Ready to publish", passed.stdout)
 
     def test_notes_never_call_a_release_alpha_or_beta(self):
         _, body = train.notes("game", "v0.2.12", [pr(1)], [])
@@ -470,7 +565,7 @@ class ReleaseTrainTests(unittest.TestCase):
         self.assertIn("### Known issues\n- Sound cuts out after an hour.", body)
         self.assertNotIn("#7", body)
         self.assertNotIn("#8", body)
-        self.assertIn("### Contributors\nThanks to @cosmic.", body)
+        self.assertIn("### Contributors\nThanks to @cosmic, @dev.", body)
         self.assertTrue(body.endswith("---\n" + train.DISCLAIMER + "\n"), body)
         self.assertLess(body.index("### New"), body.index("### Fixed"))
         title, _ = train.notes("game", "v2026.10.15.2", [pr(9, "Horizon's mark", labels=["feature"]),
@@ -566,6 +661,15 @@ class NightlyTrainTests(unittest.TestCase):
         self.assertEqual(train.nightly_decision(True, "release-now: #2", urgent, None, 12), (True, "release-now: #2", True))
         self.assertTrue(train.nightly_decision(True, "forced", self.PRS, None, 30, force=True)[0])
         self.assertFalse(train.nightly_decision(True, "forced", self.PRS, 7, 0, force=True)[0])
+
+    def test_skip_release_does_not_make_another_nightly_urgent(self):
+        excluded = {"number": 2, "labels": ["release-now", "skip-release"], "paths": ["crates/hidden.rs"]}
+        release, reason, urgent = train.nightly_decision(
+            True, "an older change is ready", [*self.PRS, excluded], None, train.NIGHTLY_CAP,
+        )
+        self.assertFalse(release)
+        self.assertFalse(urgent)
+        self.assertIn(f"{train.NIGHTLY_CAP} Nightlies today", reason)
 
     def listing(self, runs):
         """`gh run list` over `runs` (newest first), as GitHub answers it; records each call."""

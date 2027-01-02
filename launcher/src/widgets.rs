@@ -1,5 +1,6 @@
 //! The blocky look's building blocks and the hover tracking every look shares.
 use super::*;
+use crate::a11y::A11yName;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Kind {
@@ -8,17 +9,13 @@ pub(crate) enum Kind {
     Ghost,
 }
 
-/// The element under the pointer and the one it just left, with when that happened. Hover
-/// backgrounds ease in and out from these rather than snapping.
+/// The element under the pointer. Hover looks ease in and out from it ([`motion::toward`])
+/// rather than snapping.
 pub(crate) struct HoverState {
-    on: Option<(SharedString, Instant)>,
-    off: Option<(SharedString, Instant)>,
+    on: Option<SharedString>,
 }
 
-pub(crate) static HOVER: Mutex<HoverState> = Mutex::new(HoverState {
-    on: None,
-    off: None,
-});
+pub(crate) static HOVER: Mutex<HoverState> = Mutex::new(HoverState { on: None });
 
 pub(crate) fn track_hover(el: Stateful<Div>, id: SharedString) -> Stateful<Div> {
     el.on_hover(move |hovered, window, _| note_hover(&id, *hovered, window))
@@ -35,7 +32,7 @@ fn hover_is_in(hover: &Mutex<HoverState>, id: &SharedString) -> bool {
         .unwrap_or_else(|e| e.into_inner())
         .on
         .as_ref()
-        .is_some_and(|(h, _)| h == id)
+        .is_some_and(|h| h == id)
 }
 
 /// Records that `id` is now hovered or not, for [`hover_fade`]: an element whose own hover
@@ -44,12 +41,8 @@ pub(crate) fn note_hover(id: &SharedString, hovered: bool, window: &mut Window) 
     let mut state = HOVER.lock().unwrap_or_else(|e| e.into_inner());
     let is_on = state.on.as_ref().is_some_and(|(h, _)| h == id);
     if hovered && !is_on {
-        state.off = state.on.take();
-        let at = Instant::now();
-        state.on = Some((id.clone(), at));
-        glass_ui::note_hover_since(id, at);
+        state.on = Some(id.clone());
     } else if !hovered && is_on {
-        state.off = Some((id.clone(), Instant::now()));
         state.on = None;
     }
     window.refresh();
@@ -81,7 +74,8 @@ pub(crate) fn hover_fade(
     hover_ease(id, layer, paint, horizon_theme::QUICK)
 }
 
-/// [`hover_fade`] on any motion: the spring for the site's moving parts, QUICK for colour.
+/// [`hover_fade`] on any motion: the spring for the site's moving parts, QUICK for colour. A
+/// leave partway through turns back from wherever the layer had got to ([`motion::toward`]).
 pub(crate) fn hover_ease(
     id: &SharedString,
     layer: impl FnOnce() -> Div,
@@ -101,23 +95,13 @@ pub(crate) fn hover_ease(
             .with_animation(key("in", *at), ease(), paint)
             .into_any_element();
     }
-    if let Some((_, at)) = state
-        .off
-        .as_ref()
-        .filter(|(h, at)| h == id && at.elapsed() < on.duration())
-    {
-        return layer()
-            .with_animation(key("out", *at), ease(), move |d, t| paint(d, 1. - t))
-            .into_any_element();
-    }
-    // Not hovered: nothing to draw (out of the flow, so it takes no gap either).
-    div().absolute().into_any_element()
+    paint(layer(), t).into_any_element()
 }
 
 /// The element `el` itself — not a layer inside it — eased between its rest and hovered looks on
 /// the spring, as the site's cards lift: `paint` draws it at a strength from 0 (rest) to 1
-/// (hovered), and the change plays out in reverse when the pointer leaves. `el` is made
-/// `relative()`, so a `top` offset moves it without moving its neighbours.
+/// (hovered), and a leave turns back from wherever it had got to. `el` is made `relative()`, so a
+/// `top` offset moves it without moving its neighbours.
 pub(crate) fn hover_move(
     id: &SharedString,
     el: Stateful<Div>,
@@ -132,24 +116,31 @@ pub(crate) fn hover_move(
             (at - start).as_micros() as usize,
         )
     };
-    let spring = motion::eased(motion::SPRING);
-    if let Some((_, at)) = state.on.as_ref().filter(|(h, _)| h == id) {
+    let now = Instant::now();
+    let still = motion::still();
+    if !still && state.is_animating(now) {
+        // GPUI schedules frames. Use elapsed time from the input event for painting and
+        // reversing so the two paths agree even if the first repaint is delayed.
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let start = *START.get_or_init(|| state.changed);
+        let key = ElementId::named_usize(
+            format!("{id}-press"),
+            state.changed.saturating_duration_since(start).as_nanos() as usize,
+        );
         return el
-            .relative()
-            .with_animation(key("in", *at), spring, paint)
+            .with_animation(
+                key,
+                gpui::Animation::new(horizon_theme::QUICK.duration()),
+                move |d, _| paint(d, state.strength_at(Instant::now(), false)),
+            )
             .into_any_element();
     }
-    if let Some((_, at)) = state
-        .off
-        .as_ref()
-        .filter(|(h, at)| h == id && at.elapsed() < motion::SPRING.duration())
-    {
-        return el
-            .relative()
-            .with_animation(key("out", *at), spring, move |d, t| paint(d, 1. - t))
-            .into_any_element();
+    let strength = state.strength_at(now, still);
+    if strength == 0. {
+        el.into_any_element()
+    } else {
+        paint(el, strength).into_any_element()
     }
-    el.into_any_element()
 }
 
 /// Text set in one step of the type scale: headings (heading, title, display) in the pixel face.
@@ -183,7 +174,7 @@ pub(crate) fn version_tag(tag: &str) -> Div {
         )
 }
 
-/// Horizon's mark: two stems, their reflection below, and the horizon across in the accent.
+/// KNG Client's mark: two stems, their reflection below, and the horizon across in the accent.
 pub(crate) fn mark(size: f32, t: &Theme) -> Div {
     let u = size / 16.;
     let stem = |x: f32, y: f32, color: Hsla| {
@@ -281,17 +272,29 @@ pub(crate) fn button(
     let id: SharedString = id.into();
     let label: SharedString = label.into();
     let label = SharedString::from(tr(&label).to_string());
+    let name = label.clone();
+    let a11y_id = id.clone();
     if t.glass {
         return glass_ui::button(id, label, kind, t);
     }
     let t = *t;
+    // The hover fill rides GPUI's own `:hover` style (composited over the face here), not a
+    // tracked overlay layer: the layer is only drawn while tracked hover says the pointer is
+    // on the button, and that state flipping under a still pointer flickers the button
+    // (#23838). A `:hover` background never changes the button's size.
     let hover = match kind {
         Kind::Primary => t.on_face.opacity(0.10),
         Kind::Secondary => t.bevel.opacity(if t.glass { 0.10 } else { 0.35 }),
         Kind::Ghost => t.raised,
     };
-    let base = div()
-        .id(id.clone())
+    let hover_bg = match kind {
+        Kind::Primary => t.face.blend(hover.opacity(hover.a)),
+        Kind::Secondary => t.button.blend(hover.opacity(hover.a)),
+        Kind::Ghost => hover.opacity(hover.a),
+    };
+    // The face moves inside the stateful button, so the press can ease it down and back without
+    // changing the button's layout or the element callers attach `on_click` to.
+    let face = div()
         .relative()
         .flex()
         .flex_none()
@@ -301,26 +304,24 @@ pub(crate) fn button(
         .px(px(14.))
         .font_family(theme::PIXEL)
         .text_size(px(15.))
-        .font_weight(FontWeight::MEDIUM)
-        .cursor_pointer()
-        .child(hover_layer(&id, hover, 0., 0.));
-    let base = match kind {
-        Kind::Primary => base
-            .border_2()
-            .border_color(t.outline)
+        .font_weight(FontWeight::MEDIUM);
+    let face = match kind {
+        Kind::Primary => face
             .children(blocks::edges(t.face_bevel, t.face_lip, theme::LIP))
             .bg(t.face)
+            .hover(move |s| s.bg(hover_bg))
             .text_color(t.on_face),
-        Kind::Secondary => base
-            .border_2()
-            .border_color(t.outline)
+        Kind::Secondary => face
             .children(blocks::edges(t.button_bevel, t.lip, theme::LIP))
             .bg(t.button)
+            .hover(move |s| s.bg(hover_bg))
             .text_color(t.ink),
-        Kind::Ghost => base.text_color(t.muted).hover(move |s| s.text_color(t.ink)),
+        Kind::Ghost => face
+            .text_color(t.muted)
+            .hover(move |s| s.bg(hover_bg).text_color(t.ink)),
     };
     // The label sits on the block's face, above its lip; pressing pushes it down.
-    let base = base.child(
+    let face = face.child(
         div()
             .relative()
             .flex()
@@ -329,7 +330,45 @@ pub(crate) fn button(
             .pb(px(if kind == Kind::Ghost { 0. } else { 2. }))
             .child(label),
     );
-    keyboard(track_hover(base, id), &t).active(|s| s.opacity(theme::PRESSED).top(px(1.)))
+    let face = press_fade(&id, face, move |d, p| {
+        d.top(px(motion::PRESS * p))
+            .opacity(1. - (1. - theme::PRESSED) * p)
+    });
+    let base = div()
+        .id(id.clone())
+        .relative()
+        .flex()
+        .flex_none()
+        .cursor_pointer()
+        .child(face);
+    crate::a11y::control(
+        a11y_id,
+        keyboard(track_hover(track_press(base, id.clone()), id), &t),
+        gpui::Role::Button,
+        name,
+    )
+}
+
+/// Bytes of a copied single line shown whole in a confirmation toast; a longer line is cut
+/// to a preview of at most this many bytes.
+const COPY_PREVIEW_BYTES: usize = 80;
+
+/// What copying `text` says in the toast: short single-line text whole, as before; a long
+/// single line as a short preview cut on a char boundary; multi-line text by its line count.
+/// Only the wording is shortened — the caller still copies the full text.
+pub(crate) fn copied_message(text: &str) -> String {
+    let lines = text.lines().count();
+    if lines > 1 {
+        return trf("Copied {count} lines", &[("count", &lines.to_string())]);
+    }
+    if text.len() <= COPY_PREVIEW_BYTES {
+        return trf("Copied {text}", &[("text", text)]);
+    }
+    let mut cut = COPY_PREVIEW_BYTES;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    trf("Copied {text}…", &[("text", &text[..cut])])
 }
 
 /// Bytes of a copied single line shown whole in a confirmation toast; a longer line is cut
@@ -372,6 +411,105 @@ pub(crate) fn copy_to_clipboard_quietly(cx: &mut App, item: gpui::ClipboardItem)
     #[cfg(target_os = "linux")]
     if let Some(text) = item.text() {
         sync_system_clipboard(text);
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(gpui::ClipboardEntry::Image(image)) = item.entries().first() {
+        sync_windows_clipboard_image(&image.bytes, image.format);
+    }
+}
+
+/// Copies to the clipboard, or into `HORIZON_LAUNCHER_CLIPBOARD` when a test run sets it
+/// (`horizon_launcher::desktop_seams`).
+pub(crate) fn copy_to_clipboard(cx: &mut App, item: gpui::ClipboardItem) {
+    match item.text() {
+        Some(text) => glass_toast::say(copied_message(&text)),
+        None => glass_toast::say(tr("Copied the picture")),
+    }
+    copy_to_clipboard_quietly(cx, item);
+}
+
+/// GPUI's Windows clipboard only writes custom registered formats (`"PNG"`, `"JFIF"`), omitting
+/// standard `CF_DIB`. Without `CF_DIB`, Windows does not synthesize `CF_BITMAP`, so Chromium/
+/// Electron apps, browsers, Discord, Paint and most Windows apps see no image on paste.
+/// Write `CF_DIB` alongside the original registered format so every Windows app can paste it.
+#[cfg(target_os = "windows")]
+fn sync_windows_clipboard_image(bytes: &[u8], format: gpui::ImageFormat) {
+    use std::ptr::{copy_nonoverlapping, null_mut};
+    use std::time::Duration;
+    use windows_sys::Win32::Foundation::{GlobalFree, HANDLE};
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
+    use windows_sys::Win32::System::Ole::CF_DIB;
+
+    let Some(dib) = horizon_launcher::screenshots::encode_dib(bytes) else {
+        return;
+    };
+
+    unsafe fn set_bytes(format_id: u32, data: &[u8]) -> bool {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, data.len());
+        if hmem.is_null() {
+            return false;
+        }
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() {
+            GlobalFree(hmem);
+            return false;
+        }
+        copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), data.len());
+        GlobalUnlock(hmem);
+        if SetClipboardData(format_id, hmem as HANDLE).is_null() {
+            GlobalFree(hmem);
+            return false;
+        }
+        true
+    }
+
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseClipboard();
+            }
+        }
+    }
+
+    let mut opened = false;
+    for attempt in 0..5 {
+        if unsafe { OpenClipboard(null_mut()) } != 0 {
+            opened = true;
+            break;
+        }
+        if attempt < 4 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    if !opened {
+        return;
+    }
+    let _guard = ClipboardGuard;
+
+    unsafe {
+        if EmptyClipboard() == 0 {
+            return;
+        }
+        let _ = set_bytes(u32::from(CF_DIB), &dib);
+        let native_name: Option<&[u16]> = match format {
+            gpui::ImageFormat::Png => Some(&[b'P' as u16, b'N' as u16, b'G' as u16, 0]),
+            gpui::ImageFormat::Jpeg => {
+                Some(&[b'J' as u16, b'F' as u16, b'I' as u16, b'F' as u16, 0])
+            }
+            _ => None,
+        };
+        if let Some(name) = native_name {
+            let registered = RegisterClipboardFormatW(name.as_ptr());
+            if registered != 0 {
+                let _ = set_bytes(registered, bytes);
+            }
+        }
     }
 }
 
@@ -438,15 +576,14 @@ pub(crate) fn switch_face(id: impl Into<SharedString>, on: bool, t: &Theme) -> S
     }
     let t = *t;
     let id: SharedString = id.into();
+    let a11y_id = id.clone();
     let knob = if on { t.on_face } else { t.muted };
-    div()
+    let d = div()
         .id(id.clone())
         .relative()
         .flex_none()
         .w(px(44.))
         .h(px(24.))
-        .border_2()
-        .border_color(t.outline)
         .cursor_pointer()
         .bg(if on { t.face } else { t.well })
         .child(
@@ -469,7 +606,8 @@ pub(crate) fn switch_face(id: impl Into<SharedString>, on: bool, t: &Theme) -> S
                     Animation::new(theme::MOVE).with_easing(ease_out_quint()),
                     move |d, p| d.left(px(if on { 2. + 20. * p } else { 22. - 20. * p })),
                 ),
-        )
+        );
+    crate::a11y::switch(a11y_id, d, on)
 }
 
 /// A section's title inside a page: a pixel icon in the accent and the name in the pixel face.
@@ -507,8 +645,6 @@ pub(crate) fn segments<T: Copy + PartialEq + 'static>(
         .flex_none()
         .p(px(2.))
         .gap(px(2.))
-        .border_2()
-        .border_color(t.outline)
         .bg(t.well)
         .children(options.iter().map(|&(value, label)| {
             let active = current == value;
@@ -663,8 +799,8 @@ pub(crate) fn selected_game_state<'a>(
 }
 
 /// Looks up the active instance `id` in `instances`, returning its trimmed non-empty display name
-/// and whether that instance has its own selectable Home view (`Default` or `Own`) where Stop
-/// already lives.
+/// and whether its Home view can be selected to reach Stop. Copied registry packs with
+/// ambiguous IDs still need Stop on the current page.
 pub(crate) fn other_game_info<'a>(
     instances: &'a [instances::Instance],
     id: Option<&str>,
@@ -673,10 +809,13 @@ pub(crate) fn other_game_info<'a>(
         return (None, false);
     };
     let name = Some(instance.name.trim()).filter(|s| !s.is_empty());
-    let has_home = matches!(
-        instance.kind,
-        instances::Kind::Default | instances::Kind::Own
-    );
+    let has_home = match instance.kind {
+        instances::Kind::Default | instances::Kind::Own => true,
+        instances::Kind::Pack => {
+            crate::instances_page::registry_pack_on_home(instances, &instance.work).is_some()
+        }
+        instances::Kind::Port => false,
+    };
     (name, has_home)
 }
 
@@ -796,7 +935,16 @@ pub(crate) fn index_row(
     slot_row(None, name, detail, right, t)
 }
 
-/// A row with an icon slot (`blocks::slot`) on its left: a project in the Mods page's lists.
+/// The corners of a [`slot_row`]'s slot.
+pub(crate) fn slot_radius() -> f32 {
+    if glass_ui::flat() {
+        8.
+    } else {
+        0.
+    }
+}
+
+/// A row with an icon slot (`blocks::slot`, round at [`slot_radius`]) on its left: a project in the Mods page's lists.
 pub(crate) fn slot_row(
     slot: Option<Div>,
     name: impl IntoElement,
@@ -811,11 +959,10 @@ pub(crate) fn slot_row(
             .gap(px(14.))
             .px(px(16.))
             .py(px(12.))
-            .children(slot.map(|s| s.rounded(px(8.)).overflow_hidden()))
+            .children(slot)
             .child(
                 glass_ui::setting_row(name, detail, right)
                     .p_0()
-                    .border_0()
                     .bg(gpui::transparent_black())
                     .flex_1(),
             );
@@ -881,7 +1028,9 @@ pub(crate) fn tab_action(
     t: &Theme,
 ) -> Stateful<Div> {
     let label: SharedString = label.into();
-    shell::action(id, shell::Action::Raised, t).child(shell::label(tr(&label).to_string()))
+    shell::action(id, shell::Action::Raised, t)
+        .a11y_name(tr(&label).to_string())
+        .child(shell::label(tr(&label).to_string()))
 }
 
 /// Floating text with no background
@@ -893,7 +1042,18 @@ pub(crate) fn quiet_note(text_: impl Into<SharedString>, t: &Theme) -> Div {
 }
 
 /// Something went wrong: a dot in the danger colour, then what happened.
+/// The Copy button's id in a [`notice`]: two notices can share a page, so the id follows
+/// the text (the same error twice is the same banner anyway).
+pub(crate) fn notice_copy_id(text: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    format!("notice-copy-{:x}", hasher.finish())
+}
+
 pub(crate) fn notice(text_: String, t: &Theme) -> Div {
+    let copied = text_.clone();
+    let copy_id = notice_copy_id(&text_);
     plate(t)
         .flex()
         .gap(px(12.))
@@ -913,6 +1073,11 @@ pub(crate) fn notice(text_: String, t: &Theme) -> Div {
         )
         .child(blocks::icon("info-box", 20., t.danger))
         .child(div().flex_1().min_w_0().child(text_))
+        .child(
+            button(copy_id, "Copy error", Kind::Ghost, t).on_click(move |_, _, cx| {
+                copy_to_clipboard(cx, gpui::ClipboardItem::new_string(copied.clone()));
+            }),
+        )
 }
 
 /// An empty state: a short sentence, and the one thing to do about it.
@@ -962,7 +1127,7 @@ pub(crate) fn short(path: &std::path::Path) -> String {
 /// address and the system's error code; any other error stays as it is.
 pub(crate) fn download_error(error: &str) -> String {
     if error.starts_with("No connection") {
-        tr("Horizon couldn't reach the internet. Check your connection, then try again.")
+        tr("KNG Client couldn't reach the internet. Check your connection, then try again.")
             .to_string()
     } else {
         error.to_string()
@@ -999,7 +1164,7 @@ pub(crate) fn progress_bar(fraction: Option<(f32, f32)>, t: &Theme) -> Div {
         .flex_1()
         .h(px(6.))
         .bg(plate::alpha(n.card_hi, n.card_hi_alpha))
-        .overflow_hidden()
+        .cut_straight()
         .when(t.glass, |d| {
             d.h(px(4.))
                 .rounded_full()

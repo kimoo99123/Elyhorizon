@@ -2,7 +2,7 @@ use crate::support::common::tag;
 use horizon_core::random::{LegacyRandom, RandomSource, WorldgenRandom, XoroshiroRandom};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     io::{self, Write},
     path::Path,
@@ -17,7 +17,7 @@ use {
         block_survival::{BlockSurvivalRegistry, SurvivalDefinitions, SurvivalRule, SurvivalWorld},
         fluid::{FluidKind, FluidStateTable},
         heightmap::HeightmapType,
-        registry::{BlockRegistry, BlockStateId},
+        registry::{BlockRegistry, BlockStateId, StateSet},
         worldgen::{
             anchor::WorldGenerationContext,
             biome::BiomeId,
@@ -30,14 +30,14 @@ use {
     },
 };
 struct World<'a, W> {
-    support: &'a BlockSupportRegistry<'a>,
-    survival: &'a BlockSurvivalRegistry<'a>,
+    support: &'a BlockSupportRegistry,
+    survival: &'a BlockSurvivalRegistry,
     out: &'a mut W,
     fallback: BlockStateId,
     biome: BiomeId,
     unobstructed: bool,
     brightness: i32,
-    tags: &'a BTreeMap<String, BTreeSet<BlockStateId>>,
+    tags: &'a BTreeMap<String, StateSet>,
     calls: i32,
     fail: i32,
     queries: i32,
@@ -208,15 +208,15 @@ impl<W: Write> PlacementContext for World<'_, W> {
             .wrapping_sub(1))
     }
     fn height(&mut self, _: HeightmapType, _: i32, _: i32) -> Result<i32, PlacementQueryError> {
-        Err(PlacementQueryError::Unavailable)
+        self.query("height", self.bounds[1])
     }
 }
 fn fixture(
     f: &Value,
-    bindings: &StateProviderBindings<'_>,
+    bindings: &StateProviderBindings,
     catalog: &StateProviderCatalog,
-    tags: &BTreeMap<String, BTreeSet<BlockStateId>>,
-    support: (&BlockSupportRegistry<'_>, &BlockSurvivalRegistry<'_>),
+    tags: &BTreeMap<String, StateSet>,
+    support: (&BlockSupportRegistry, &BlockSurvivalRegistry),
     mut random: impl RandomSource,
     out: &mut impl Write,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -291,6 +291,10 @@ fn fixture(
     writeln!(out, "tail {}", random.next_long())?;
     Ok(())
 }
+/// The fluid's 26.4 registry entry, which vanilla prints: a flowing kind is a level of its fluid.
+fn registry_name(kind: FluidKind) -> &'static str {
+    FluidKind::REGISTRY[kind.registry_id().expect("a vanilla fluid") as usize].name()
+}
 pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arg = crate::args().nth(1).expect("private fixture directory");
     let dir = Path::new(&arg);
@@ -319,7 +323,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let built =
         definitions.build(|name, _| registry.default_state(name).map(|_| name.to_owned()))?;
     assert!(built.missing.is_empty());
-    let tag_states: BTreeMap<String, BTreeSet<BlockStateId>> = built
+    let tag_states: BTreeMap<String, StateSet> = built
         .tags
         .iter()
         .map(|(tag, names)| {
@@ -463,7 +467,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         &fluid_tags.tags,
         // These probes run with no worldgen hooks installed, so no state's parts answer
         // and the ground question changes nothing here.
-        BTreeSet::new(),
+        horizon_world::registry::StateSet::new(),
     )?;
     let bindings = StateProviderBindings::new(&registry, integers, &built.tags)?
         .with_block_properties(&properties)?
@@ -479,7 +483,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         writeln!(
             out,
             "fluid {i} {} {} {} {} {}",
-            fluid.kind().name(),
+            registry_name(fluid.kind()),
             fluid.amount(),
             fluid.falling(),
             fluid.is_source(),

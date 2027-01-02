@@ -1,7 +1,8 @@
-//! How the launcher reaches Horizon's signed lists and the files they pin (docs/security.md,
+//! How the launcher reaches KNG Client's signed lists and the files they pin (docs/security.md,
 //! "Signed lists"): its record folder, the bases lists are asked from, bounded https fetches, and
 //! downloads that try each base until the pinned bytes arrive.
 use crate::backend;
+use crate::download_retry::Failure;
 use horizon_release_sign::{dist, dist_store};
 use std::ffi::OsStr;
 use std::io::Read;
@@ -111,7 +112,7 @@ impl<R: Read> Read for AtMost<R> {
 }
 
 /// `url`'s body, through the player's proxy, following redirects to https only; None on a 404.
-pub(crate) fn open(url: &str) -> Result<Option<ureq::Response>, String> {
+pub(crate) fn open(url: &str) -> Result<Option<ureq::Response>, Failure> {
     // Tests serve plain http on the loopback.
     open_with(&agent(url, !cfg!(test)), url)
 }
@@ -129,12 +130,14 @@ fn agent(url: &str, https_only: bool) -> ureq::Agent {
     .build()
 }
 
-fn open_with(agent: &ureq::Agent, url: &str) -> Result<Option<ureq::Response>, String> {
+fn open_with(agent: &ureq::Agent, url: &str) -> Result<Option<ureq::Response>, Failure> {
     match crate::download_retry::get(&agent.get(url)).map_err(|e| *e) {
         Ok(response) => Ok(Some(response)),
         Err(ureq::Error::Status(404, _)) => Ok(None),
-        Err(ureq::Error::Status(code, _)) => Err(format!("{url} answered {code}")),
-        Err(ureq::Error::Transport(t)) => Err(format!("No connection: {t}")),
+        Err(ureq::Error::Status(code, _)) => {
+            Err(Failure::Http(code, format!("{url} answered {code}")))
+        }
+        Err(ureq::Error::Transport(t)) => Err(Failure::Offline(format!("No connection: {t}"))),
     }
 }
 
@@ -149,11 +152,11 @@ pub fn starting_roles() -> Result<dist::Roles, String> {
 
 /// Asks the bases for newer roles and lists ([`dist_store::refresh`]); what was verified before
 /// stays.
-pub fn refresh() -> Result<(), String> {
+pub fn refresh() -> Result<dist_store::Refreshed, String> {
     let built_in = built_in_bases()?;
     let refreshed = dist_store::refresh(&store()?, &Anchor::built_in(), &built_in, fetch_capped);
     remember(refreshed.as_ref().ok().map(|r| &r.snapshot));
-    refreshed.map(drop)
+    refreshed
 }
 
 /// `url`'s body for a refresh, cut one byte past `cap`: the list's parser refuses a body that long
@@ -167,24 +170,27 @@ fn fetch_capped(url: &str, cap: usize) -> Result<Vec<u8>, String> {
     Ok(body)
 }
 
-/// What the last refresh refused, by state folder: the records are read again after it
-/// ([`snapshot`]), and a list that arrived and was refused must not read as no host answering.
-static REFUSED: std::sync::Mutex<Option<(PathBuf, Refused)>> = std::sync::Mutex::new(None);
+/// What the last refresh couldn't get, by state folder: the records are read again after it
+/// ([`snapshot`]), and a list that was refused, or a host's own refusal, must not read as no host
+/// answering.
+static MISSED: std::sync::Mutex<Option<(PathBuf, Missed, Missed)>> = std::sync::Mutex::new(None);
 
-/// A refresh's refused list copies: of which kind, and why ([`Snapshot::refused`]).
-type Refused = Vec<(dist::Kind, String)>;
+/// List copies a refresh didn't get: of which kind, and why ([`Snapshot::refused`],
+/// [`Snapshot::failed`]).
+type Missed = Vec<(dist::Kind, String)>;
 
-/// Keeps what `refreshed` refused for the snapshots read after it; a failed refresh forgets it.
+/// Keeps what `refreshed` missed for the snapshots read after it; a failed refresh forgets it.
 fn remember(refreshed: Option<&Snapshot>) {
-    *REFUSED.lock().unwrap_or_else(|e| e.into_inner()) =
-        refreshed.map(|s| (s.dir.clone(), s.refused.clone()));
+    *MISSED.lock().unwrap_or_else(|e| e.into_inner()) =
+        refreshed.map(|s| (s.dir.clone(), s.refused.clone(), s.failed.clone()));
 }
 
-/// `snapshot` with what the last refresh of its folder refused.
+/// `snapshot` with what the last refresh of its folder missed.
 fn recall(mut snapshot: Snapshot) -> Snapshot {
-    if let Some((dir, refused)) = &*REFUSED.lock().unwrap_or_else(|e| e.into_inner()) {
+    if let Some((dir, refused, failed)) = &*MISSED.lock().unwrap_or_else(|e| e.into_inner()) {
         if *dir == snapshot.dir {
             snapshot.refused = refused.clone();
+            snapshot.failed = failed.clone();
         }
     }
     snapshot
@@ -211,7 +217,7 @@ pub fn with_snapshot<T>(then: impl FnOnce(Result<Snapshot, String>) -> T) -> T {
     }
 }
 
-/// [`dist_store::with_snapshot`] on `dir`, with what the last refresh of it refused ([`recall`]).
+/// [`dist_store::with_snapshot`] on `dir`, with what the last refresh of it missed ([`recall`]).
 fn with_snapshot_in<T>(
     dir: &Path,
     anchor: &Anchor,
@@ -286,7 +292,7 @@ pub fn stale_notice(issued_at: Option<&str>, now: u64) -> Option<String> {
     let days = age / 86_400;
     (age > STALE_DAYS * 86_400).then(|| {
         crate::i18n::trf(
-            "Horizon's update list is {days} days old.",
+            "KNG Client's update list is {days} days old.",
             &[("days", &days.to_string())],
         )
     })
@@ -330,7 +336,7 @@ pub fn open_from(
         match open(&url) {
             Ok(Some(response)) => return Ok(Some((url, response))),
             Ok(None) => {}
-            Err(e) => failed = Some(e),
+            Err(e) => failed = Some(String::from(e)),
         }
     }
     failed.map_or(Ok(None), Err)
@@ -395,7 +401,7 @@ pub fn download(
     match fetch(bases, tag, pin, to, progress, stop)? {
         Got::Saved => Ok(()),
         Got::Nowhere => Err(format!(
-            "{tag}/{} is on none of Horizon's download hosts.",
+            "{tag}/{} is on none of KNG Client's download hosts.",
             pin.0
         )),
     }

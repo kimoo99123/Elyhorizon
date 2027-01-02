@@ -275,10 +275,11 @@ impl Info {
     }
 }
 
-/// One `GameTestBatch`.
+/// One `GameTestBatch`: vanilla's `BatchKey(environment, dimension)`.
 pub(super) struct Batch {
     pub(super) index: i32,
     pub(super) environment: String,
+    pub(super) dim: Dim,
     pub(super) infos: Vec<Info>,
 }
 
@@ -309,7 +310,9 @@ impl RunnerOptions {
     }
 
     /// `/test verify`: `batcher(fromGameTestInfo(100))`, the grid for
-    /// existing tests too, `haltOnError`, `clearBetweenBatches`.
+    /// existing tests too, `haltOnError`, `clearBetweenBatches`. The caller
+    /// binds `summary_source` to the command source (see
+    /// `track_and_start_verify`).
     pub(super) fn verify(grid: Grid) -> Self {
         Self {
             halt_on_error: true,
@@ -331,33 +334,37 @@ struct Tracked {
     failed: bool,
 }
 
-/// `GameTestBatchFactory.fromGameTestInfo(size)`: one batch per environment
-/// (and dimension), `size` to a batch.
+/// `GameTestBatchFactory.fromGameTestInfo(size)`: batches keyed by
+/// `BatchKey(environment, dimension)`, `size` to a batch, so one batch
+/// never mixes dimensions (the environment activates in the batch's
+/// level).
 fn batch_infos(infos: Vec<Info>, size: usize) -> Vec<Batch> {
     let mut batches: Vec<Batch> = Vec::new();
-    let mut counts: Vec<(String, i32)> = Vec::new();
+    let mut counts: Vec<((String, Dim), i32)> = Vec::new();
     for info in infos {
         let env = info.def.environment.clone();
+        let dim = info.dim;
         let open = batches
             .iter_mut()
-            .find(|b| b.environment == env && b.infos.len() < size);
+            .find(|b| b.environment == env && b.dim == dim && b.infos.len() < size);
         if let Some(batch) = open {
             batch.infos.push(info);
             continue;
         }
-        let index = match counts.iter_mut().find(|(e, _)| *e == env) {
+        let index = match counts.iter_mut().find(|(k, _)| *k == (env.clone(), dim)) {
             Some((_, n)) => {
                 *n += 1;
                 *n
             }
             None => {
-                counts.push((env.clone(), 0));
+                counts.push(((env.clone(), dim), 0));
                 0
             }
         };
         batches.push(Batch {
             index,
             environment: env,
+            dim,
             infos: vec![info],
         });
     }
@@ -388,6 +395,7 @@ pub(super) fn verify_batches(infos: &[Info], mut next_id: impl FnMut() -> u32) -
             batches.push(Batch {
                 index: ordinal as i32,
                 environment: info.def.environment.clone(),
+                dim: info.dim,
                 infos: copies,
             });
         }
@@ -570,6 +578,24 @@ pub(super) struct GameTests {
 }
 
 impl GameTests {
+    /// Whether tests are still running or waiting to run (a stopped runner and pending
+    /// output are not active work).
+    fn has_active_work(&self) -> bool {
+        self.runner.as_ref().is_some_and(|r| !r.stopped) || !self.ticker.is_empty()
+    }
+
+    /// Whether the shell holds any test state at all.
+    fn has_state(&self) -> bool {
+        self.runner.is_some()
+            || self.environment.is_some()
+            || !self.ticker.is_empty()
+            || !self.outbox.is_empty()
+            || !self.failed.is_empty()
+            || self.command_start
+            || self.ticking
+            || self.halting
+    }
+
     /// A test of the runner (placed or still to place) is in `dim`.
     pub(super) fn has_tests_in(&self, dim: Dim) -> bool {
         self.ticker.iter().any(|i| i.dim == dim)
@@ -589,9 +615,12 @@ impl GameTests {
 }
 
 impl Game<'_> {
-    /// `TestCommand.trackAndStartRunner`: command summaries retain their
-    /// original source. Test-block actions and verify keep their existing path.
-    pub(super) fn track_and_start_command_runner(&mut self, infos: Vec<Info>, grid: Grid) {
+    /// The source `trackAndStartRunner` binds its batch and summary
+    /// displayers to: the command's own source (the issuer, not an `execute
+    /// as` actor), with the player or guest who issued it as the recipient.
+    /// A block or cart source is no command-response recipient, so it
+    /// keeps the console path.
+    fn command_summary_source(&self) -> Option<SummarySource> {
         let mut source = self.command_source.unwrap_or_else(|| self.player_source());
         let recipient = if self.console_broadcast.is_some() {
             None
@@ -605,14 +634,66 @@ impl Game<'_> {
         {
             source.entity = Some(Target::Guest(conn));
         }
+        (source.block.is_none() && source.cart.is_none())
+            .then_some(SummarySource { source, recipient })
+    }
+
+    /// `TestCommand.trackAndStartRunner`: command summaries retain their
+    /// original source. Test-block actions keep their existing path.
+    pub(super) fn track_and_start_command_runner(&mut self, infos: Vec<Info>, grid: Grid) {
         let mut options = RunnerOptions::new(false, Some(grid), true);
-        // Block/cart output destinations retain the previous path; they are
-        // not player/console command-response recipients in this slice.
-        options.summary_source = (source.block.is_none() && source.cart.is_none())
-            .then_some(SummarySource { source, recipient });
+        options.summary_source = self.command_summary_source();
         self.track_and_start_batches(batch_infos(infos, 50), options);
     }
+
+    /// `TestCommand.verify`'s `trackAndStartRunner`: as a command runner's,
+    /// its summary displayers go to the command source.
+    pub(super) fn track_and_start_verify(&mut self, batches: Vec<Batch>, grid: Grid) {
+        let mut options = RunnerOptions::verify(grid);
+        options.summary_source = self.command_summary_source();
+        self.track_and_start_batches(batches, options);
+    }
     // ---- GameTestRunner / GameTestTicker ----
+
+    /// Whether this game has a test runner in flight or tests waiting to run.
+    pub(in crate::game) fn has_active_game_tests(&self) -> bool {
+        self.game_tests.has_active_work()
+    }
+
+    /// Moves a retreating region's game tests and runner state into this game with its chunks.
+    /// Region merges with two active runners wait; a landing with a busy destination keeps the
+    /// destination's runner and moves the completed output and failures across.
+    pub(in crate::game) fn take_game_tests_back(&mut self, source: &mut Game<'_>) {
+        if !source.game_tests.has_state() {
+            return;
+        }
+        let mut incoming = std::mem::take(&mut source.game_tests);
+        self.game_tests.next_id = self.game_tests.next_id.max(incoming.next_id);
+        self.game_tests.outbox.append(&mut incoming.outbox);
+        self.game_tests.failed.append(&mut incoming.failed);
+        if self.game_tests.has_active_work() {
+            if incoming.has_active_work() {
+                log::warn!(
+                    "region with an active game-test runner merged into a game with one already active"
+                );
+            }
+            return;
+        }
+        if incoming.has_active_work() {
+            self.game_tests.ticker.append(&mut incoming.ticker);
+            self.game_tests.runner = incoming.runner.take();
+            self.game_tests.ticking = incoming.ticking;
+            self.game_tests.halting = incoming.halting;
+            self.game_tests.command_start = incoming.command_start;
+            self.game_tests.environment = incoming.environment.take();
+        }
+    }
+
+    /// Clears every test field and active environment before a shell goes back to the spares pool.
+    pub(in crate::game) fn reset_game_tests_on_recycle(&mut self) {
+        self.end_test_environment();
+        self.game_tests = GameTests::default();
+    }
 
     /// `GameTestTicker.clear`: a pass in progress halts at its end.
     pub(super) fn clear_game_tests(&mut self) {
@@ -733,7 +814,12 @@ impl Game<'_> {
             return;
         };
         let mut infos = std::mem::take(&mut batch.infos);
-        let (environment, batch_number) = (batch.environment.clone(), batch.index);
+        let (environment, batch_number, batch_dim) =
+            (batch.environment.clone(), batch.index, batch.dim);
+        // The batch's level: its dimension (`BatchKey`), for the
+        // environment's `withLevel` functions. Batches never mix
+        // dimensions (`batch_infos` keys by (environment, dimension);
+        // verify batches are copies of one test).
         // createStructuresForBatch: `StructureSpawner.IN_PLACE`.
         let mut spawned = Vec::new();
         for mut info in infos.drain(..) {
@@ -749,7 +835,7 @@ impl Game<'_> {
         self.end_test_environment();
         match self.test_environment(&environment) {
             Some(definition) => {
-                let activation = self.activate_test_environment(definition);
+                let activation = self.activate_test_environment(definition, batch_dim);
                 self.game_tests.environment = Some(activation);
             }
             None => log::error!("Missing test environment {environment}"),
@@ -1250,7 +1336,7 @@ impl Game<'_> {
 
     /// `BlockBasedTestInstance.findTestBlocks`.
     fn find_test_blocks(&self, info: &Info, mode: TestBlockMode) -> Vec<Pos> {
-        let registry = self.pack.assets.registry;
+        let registry = &self.pack.assets.registry;
         self.test_relative_positions(info)
             .into_iter()
             .filter(|&relative| {
@@ -1738,6 +1824,86 @@ impl Game<'_> {
     }
 }
 
+#[cfg(test)]
+impl Game<'_> {
+    /// Installs one in-place `minecraft:always_pass` game test for a worker-region tick test.
+    pub(in crate::game) fn install_region_game_test(&mut self) {
+        let pos = (0, 64, 0);
+        self.world.block_entities.insert(
+            pos,
+            BlockEntity::TestInstanceBlock(Box::<TestInstanceBlock>::default()),
+        );
+        let mut def = TestDef::sample(false, 10, 0);
+        def.function = Some("minecraft:always_pass".into());
+        let mut info = Info::new(
+            self.game_tests.next_id(),
+            "test:always_pass".into(),
+            def,
+            Some(pos),
+            self.dim,
+            Rotation::None,
+        );
+        info.placed = true;
+        let id = info.id;
+        self.game_tests.runner = Some(Runner {
+            batches: Vec::new(),
+            current: 0,
+            batch_pending: 1,
+            tracked: vec![Tracked {
+                id,
+                required: true,
+                done: false,
+                failed: false,
+            }],
+            halt_on_error: false,
+            batch_size: 50,
+            clear_between_batches: false,
+            grid_for_existing: false,
+            last_batch: Vec::new(),
+            grid: None,
+            reports: Vec::new(),
+            scheduled: Vec::new(),
+            stopped: false,
+            summary_source: None,
+            summary_dimensions: Vec::new(),
+        });
+        self.game_tests.ticker.push(info);
+    }
+
+    /// Whether the installed region game test ran to a pass and left the ticker.
+    pub(in crate::game) fn region_game_test_passed(&self) -> bool {
+        self.game_tests.ticker.is_empty()
+            && self.game_tests.failed.is_empty()
+            && self
+                .game_tests
+                .runner
+                .as_ref()
+                .is_some_and(|r| r.tracked.len() == 1 && r.tracked[0].done && !r.tracked[0].failed)
+    }
+
+    /// Whether tests are still running or waiting to run.
+    pub(in crate::game) fn region_has_active_game_tests_for_test(&self) -> bool {
+        self.has_active_game_tests()
+    }
+
+    /// Whether a shell kept no test runner, ticker, output or failed-test list.
+    pub(in crate::game) fn region_game_tests_empty_for_test(&self) -> bool {
+        !self.game_tests.has_state()
+    }
+
+    /// The player-visible lines queued for the next test-output flush.
+    pub(in crate::game) fn region_game_test_result_lines_for_test(&self) -> Vec<String> {
+        self.game_tests
+            .outbox
+            .iter()
+            .filter_map(|out| match out {
+                Out::Players(text) => Some(text.plain()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 /// `ReportGameListener.handleRetry`'s line: the counters, then the test's
 /// result.
 fn retry_line(info: &Info, retry: Retry, attempts: i32, successes: i32, passed: bool) -> String {
@@ -1770,36 +1936,11 @@ pub(in crate::game) mod tests {
             std::env::var_os("HORIZON_TEST_RESOURCES")
                 .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
         );
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
+        let mut game = loaded_game(
+            resources,
+            root,
             execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = execution_role::ExecutionRole::IntegratedServer;
-        let res = resources.insert(loaded.resources);
-        let mut game = Game::new(
-            res,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
         game.reset_entity_residency();
         game.native_lifecycle
             .begin_open(mod_api::Authority::IntegratedServer);
@@ -1810,6 +1951,52 @@ pub(in crate::game) mod tests {
             std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
         );
         game
+    }
+
+    /// A game over the prepared resources at `root`, loaded with `role` for both
+    /// the resource load and the game's execution role, borrowing the caller's
+    /// resource slot. The caller declares the slot (as its first local) before
+    /// the returned game, so the loaded resources and the game drop together at
+    /// the end of the caller's scope instead of leaking for the life of the
+    /// test process. Tests that need a different load role than execution role,
+    /// or options tweaked before the game is made, load their resources
+    /// themselves and insert them into the same kind of slot.
+    pub(in crate::game) fn loaded_game<'a>(
+        resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>,
+        root: std::path::PathBuf,
+        role: crate::game::execution_role::ExecutionRole,
+    ) -> Game<'a> {
+        use crate::game::*;
+        let settings = Settings::default();
+        let loaded = load_resources(
+            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
+            Vec::new(),
+            None,
+            &root,
+            &settings,
+            std::time::Instant::now(),
+            false,
+            role,
+            &Progress::new(),
+            &mut |_, _| unreachable!(),
+        )
+        .unwrap();
+        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
+        options.resources = root.clone();
+        options.execution_role = role;
+        let res = resources.insert(loaded.resources);
+        Game::new(
+            res,
+            loaded.pack,
+            loaded.gui.unwrap(),
+            options,
+            settings,
+            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
+                root,
+            )),
+            None,
+        )
+        .unwrap()
     }
 
     fn info(block_based: bool, max_ticks: i32, setup_ticks: i32) -> Info {
@@ -1961,6 +2148,11 @@ mod completed_test_coordinate_feedback_tests {
         let mut resources = None;
         let mut game = tests::server_game(&mut resources);
         game.build_registries();
+        // The run needs the packs' test instances and their structures.
+        let world = tempfile::tempdir().unwrap();
+        game.world_root = world.path().to_path_buf();
+        game.ensure_datapacks();
+        game.snapshot_test_defs().unwrap();
         game.set_allow_commands(true);
         game.level.player_uuid = Some([0, 0, 0, 77]);
         game.level.health = 20.0;
@@ -2015,6 +2207,11 @@ mod completed_test_coordinate_feedback_tests {
         let runner = game.game_tests.runner.as_ref().unwrap();
         assert_eq!(runner.tracked.len(), 1);
         assert!(runner.tracked.iter().all(|t| t.done && !t.failed));
+        assert_eq!(game.dim, Dim::Nether);
+        assert!(
+            game.streaming.forced.contains(&(0, 0)),
+            "only the test's level releases its forced chunks"
+        );
         messages.extend(
             game.chat_capture
                 .take()
@@ -2147,7 +2344,7 @@ mod registered_game_test_tests {
             let mods = vec![mod_api::ModEntry::new("example", hooks)];
             mod_platform::testing::with_mods(mods.into(), || {
                 game.native_register_game_tests(&mut functions);
-                game.snapshot_test_defs();
+                game.snapshot_test_defs().unwrap();
                 let registered = game.test_def("example:passing").unwrap();
                 assert!(registered.callback.is_some());
                 assert_eq!(registered.max_ticks, 100);

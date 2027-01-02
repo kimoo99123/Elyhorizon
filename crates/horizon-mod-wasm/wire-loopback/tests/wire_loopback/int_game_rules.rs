@@ -50,6 +50,7 @@ impl Hooks for Register {
 struct World;
 impl mod_api::Backend for World {}
 mod_api::impl_backend_areas!(World, except(levels));
+impl mod_api::prelude::LevelsClientBackend for World {}
 impl LevelsBackend for World {
     fn level_game_rule_int(
         &self,
@@ -72,7 +73,8 @@ fn a_wasm_mod_reads_its_int_game_rule_by_key() {
     let mods: mod_api::Mods = vec![mod_api::ModEntry::new("example", Box::new(Register))].into();
     mod_api::testing::with_mods(mods.clone(), || {
         mod_api::__private::part_tests::install_parts_fixture(&mods).unwrap();
-        let decl = mod_api::__private::game_rules()
+        let rules = mod_api::__private::game_rules();
+        let decl = rules
             .iter()
             .find(|rule| rule.name == "example:cap")
             .unwrap();

@@ -4,21 +4,20 @@
 
 use crate::backend::NotReady;
 use crate::i18n::trf;
-use crate::instances::{Channel, Instance};
+use crate::instances::Instance;
 
 /// What a waiting build was started with and depends on. Taken when it starts waiting and
 /// again whenever it looks again: any difference drops it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub instance: String,
-    /// The instance's saved pin and channel, raw: a pin moved between two releases that aren't
+    /// The instance's saved pin, raw: a pin moved between two releases that aren't
     /// installed resolves to the same nothing.
     pub pin: Option<String>,
-    pub channel: Channel,
     /// The version it plays, as the window resolves it.
     pub plays: Option<String>,
     pub base: String,
-    pub back_up: bool,
+    pub back_up: super::BackUp,
     /// Whether native mods are allowed.
     pub consent: bool,
 }
@@ -28,13 +27,12 @@ impl Snapshot {
         instance: &Instance,
         plays: Option<String>,
         base: String,
-        back_up: bool,
+        back_up: super::BackUp,
         consent: bool,
     ) -> Self {
         Self {
             instance: instance.id.clone(),
             pin: instance.version.clone(),
-            channel: instance.channel,
             plays,
             base,
             back_up,
@@ -51,6 +49,21 @@ pub struct Waiting {
     pub needs: String,
     /// The preparation running now was started by this build (its Stop stops it too).
     pub started: bool,
+}
+
+impl Waiting {
+    /// Whether this build started `base`'s preparation or needs `base`'s prepared files.
+    pub fn depends_on(&self, base: &str) -> bool {
+        self.started || self.needs == base
+    }
+}
+
+/// A build can be waiting its turn behind an unrelated preparation. Only
+/// cancel one that started this preparation or needs the same files.
+pub fn cancel_for(waiting: &mut Option<Waiting>, base: &str) -> bool {
+    waiting
+        .take_if(|request| request.depends_on(base))
+        .is_some()
 }
 
 /// What the window is doing when a waiting build looks again.
@@ -124,10 +137,9 @@ mod tests {
         Snapshot {
             instance: "a".into(),
             pin: pin.map(Into::into),
-            channel: Channel::default(),
             plays: plays.map(Into::into),
             base: "v1".into(),
-            back_up: true,
+            back_up: crate::native_mods::BackUp::All,
             consent,
         }
     }
@@ -178,6 +190,19 @@ mod tests {
         // A base to reinstall is no preparation: the build says so itself.
         let reinstall = |_: &str| Err(NotReady::Reinstall("reinstall v1".into()));
         assert_eq!(next(&w, &now(), reinstall), Next::Build);
+    }
+
+    #[test]
+    fn cancelling_a_preparation_drops_its_build_even_if_the_files_are_ready() {
+        let prepared = Cell::new(true);
+        let mut pending = Some(waiting());
+        assert!(!cancel_for(&mut pending, "v2"));
+        assert_eq!(
+            next(pending.as_ref().unwrap(), &now(), disk(&prepared)),
+            Next::Build
+        );
+        assert!(cancel_for(&mut pending, "v1"));
+        assert!(pending.is_none());
     }
 
     #[test]

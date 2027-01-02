@@ -1,4 +1,4 @@
-//! The Wardrobe's link to Horizon's cosmetics service ([docs/cosmetics.md](../../docs/cosmetics.md)):
+//! The Wardrobe's link to KNG Client's cosmetics service ([docs/cosmetics.md](../../docs/cosmetics.md)):
 //! the catalogue, the account's own items and purchase history, what each slot wears and whether
 //! others see it, and whether the Wardrobe has anything to show yet (`Service::shop`). Buying and
 //! claiming happen on the website ([`SHOP_URL`]), except the founder set's free claim for players
@@ -43,7 +43,7 @@ impl Error {
     pub fn message(&self) -> String {
         match self {
             Self::Offline => {
-                tr("Could not reach Horizon's cosmetics service. Check your internet connection.")
+                tr("Could not reach KNG Client's cosmetics service. Check your internet connection.")
                     .into()
             }
             Self::Account(e) => tr(e).into(),
@@ -66,7 +66,7 @@ impl Error {
             })
             .into(),
             Self::Service(_) => {
-                tr("Horizon's cosmetics service had a problem. Try again later.").into()
+                tr("KNG Client's cosmetics service had a problem. Try again later.").into()
             }
         }
     }
@@ -331,6 +331,20 @@ pub enum Change {
     Visible(bool),
 }
 
+impl Change {
+    /// Put this change last in `waiting`, in place of an older one of the same slot (or of
+    /// visibility).
+    pub fn wait_in(self, waiting: &mut Vec<Change>) {
+        let same = |c: &Change| match (c, &self) {
+            (Change::Equip { slot: a, .. }, Change::Equip { slot: b, .. }) => a == b,
+            (Change::Visible(_), Change::Visible(_)) => true,
+            _ => false,
+        };
+        waiting.retain(|c| !same(c));
+        waiting.push(self);
+    }
+}
+
 impl Me {
     /// What the outfit looks like with `change` made, before the service confirms it.
     pub fn apply(&mut self, change: &Change) {
@@ -374,12 +388,43 @@ impl Saved {
     pub fn save(&self, dir: &Path, uuid: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
         let path = Self::path(dir, uuid);
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(
-            &tmp,
-            serde_json::to_vec(self).map_err(std::io::Error::other)?,
-        )?;
-        std::fs::rename(tmp, path)
+        // A private temporary file, not one fixed name per account: a click saved
+        // by the window and a trip saving its clone in the background must not
+        // truncate each other's file and rename a half-written one into place.
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        use std::io::Write as _;
+        tmp.write_all(&serde_json::to_vec(self).map_err(std::io::Error::other)?)?;
+        tmp.as_file().sync_all()?;
+        // On Windows, replacing a file another thread is also replacing can
+        // transiently report access denied; retry the same temporary file
+        // with bounded backoff so concurrent saves still leave one whole file.
+        let mut delay = Duration::from_millis(2);
+        for attempt in 0..10 {
+            match tmp.persist(&path) {
+                Ok(_) => return Ok(()),
+                Err(err)
+                    if err.error.kind() == std::io::ErrorKind::PermissionDenied
+                        && attempt + 1 < 10 =>
+                {
+                    tmp = err.file;
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(Duration::from_millis(50));
+                }
+                Err(err) => return Err(err.error),
+            }
+        }
+        unreachable!("the last persist attempt always returns")
+    }
+
+    /// Keeps the changes made after the trip started (`meanwhile`): the reply was
+    /// built from a clone taken before them, so they are put back — shown on the
+    /// account they were applied to — and wait for the next sync. One that equals
+    /// a change the trip sent counts too: the player made it again after another,
+    /// and the service may have refused the first.
+    pub fn absorb(&mut self, meanwhile: &[Change]) {
+        for change in meanwhile {
+            self.change(change.clone());
+        }
     }
 
     /// Make `change` here: the outfit shows it at once and it waits to be sent. A newer change of
@@ -388,13 +433,7 @@ impl Saved {
         if let Some(me) = &mut self.me {
             me.apply(&change);
         }
-        let same = |c: &Change| match (c, &change) {
-            (Change::Equip { slot: a, .. }, Change::Equip { slot: b, .. }) => a == b,
-            (Change::Visible(_), Change::Visible(_)) => true,
-            _ => false,
-        };
-        self.pending.retain(|c| !same(c));
-        self.pending.push(change);
+        change.wait_in(&mut self.pending);
     }
 }
 
@@ -588,7 +627,12 @@ impl Service {
                 Change::Visible(on) => self.set_visible(session, *on),
             };
             match sent {
-                Ok(me) => saved.me = Some(me),
+                Ok(mut me) => {
+                    for waiting in &saved.pending[1..] {
+                        me.apply(waiting);
+                    }
+                    saved.me = Some(me);
+                }
                 Err(e) if e.retry_later() || e == Error::SignedOut => return Err(e),
                 Err(_) => {}
             }

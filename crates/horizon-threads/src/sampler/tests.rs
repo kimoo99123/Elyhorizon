@@ -4,7 +4,7 @@ use std::thread;
 use std::time::Duration;
 
 use super::test_support::{
-    cpu_count, cpu_hz, cpu_ms_for_samples, ensure, first_passing_run, spin_share_permille,
+    cpu_count, cpu_ms_for_samples, ensure, first_passing_run, spin_share_permille,
 };
 use super::*;
 
@@ -92,7 +92,7 @@ fn sampled<T: Send + 'static>(
     go.send(()).unwrap();
     let mut records = Vec::new();
     while !worker.is_finished() {
-        thread::sleep(Duration::from_millis(20));
+        thread::yield_now();
         session.drain(|_, r| records.push(*r));
     }
     let value = worker.join().unwrap();
@@ -101,7 +101,6 @@ fn sampled<T: Send + 'static>(
 }
 
 fn start_session(config: Config, name: &'static str) -> Session {
-    cpu_hz();
     start(config, |n| n == name).expect("start sampling")
 }
 
@@ -111,35 +110,39 @@ fn cpu(records: &[Record]) -> Vec<&Record> {
 
 #[test]
 fn cpu_rate_uses_cpu_time_and_counts_signals_even_when_the_ring_is_full() {
-    let (ready, wait) = mpsc::channel();
-    let (go, start) = mpsc::channel::<()>();
-    let worker = thread::spawn(move || {
-        assert!(sampled_thread("t-rate"));
-        ready.send(()).unwrap();
-        start.recv().unwrap();
-        on_deep_stack(|| {
-            spin_known(150);
-            thread::sleep(Duration::from_millis(150));
-            spin_known(150);
+    first_passing_run(|| {
+        let (ready, wait) = mpsc::channel();
+        let (go, start) = mpsc::channel::<()>();
+        let worker = thread::spawn(move || {
+            assert!(sampled_thread("t-rate"));
+            ready.send(()).unwrap();
+            start.recv().unwrap();
+            on_deep_stack(|| {
+                spin_known(150);
+                thread::sleep(Duration::from_millis(150));
+                spin_known(150);
+            });
         });
+        wait.recv().unwrap();
+        let session = start_session(
+            Config {
+                hz: 100,
+                ring_samples: 1,
+                wall: true,
+                ..COPY_1K
+            },
+            "t-rate",
+        );
+        go.send(()).unwrap();
+        worker.join().unwrap();
+        let stats = session.stop(|_, _| {});
+        // 100 Hz is below the CPU-timer ceiling of both the 250 Hz and 1 kHz kernels.
+        // Sleeping and wall samples must not dilute or inflate the rate, nor must lost records.
+        ensure((75.0..=125.0).contains(&stats.cpu_hz.unwrap()), || {
+            format!("{stats:?}")
+        })?;
+        ensure(stats.dropped > stats.samples, || format!("{stats:?}"))
     });
-    wait.recv().unwrap();
-    let session = start_session(
-        Config {
-            hz: 100,
-            ring_samples: 1,
-            wall: true,
-            ..COPY_1K
-        },
-        "t-rate",
-    );
-    go.send(()).unwrap();
-    worker.join().unwrap();
-    let stats = session.stop(|_, _| {});
-    // 100 Hz is below the CPU-timer ceiling of both the 250 Hz and 1 kHz kernels.
-    // Sleeping and wall samples must not dilute or inflate the rate, nor must lost records.
-    assert!((75.0..=125.0).contains(&stats.cpu_hz.unwrap()), "{stats:?}");
-    assert!(stats.dropped > stats.samples, "{stats:?}");
 }
 
 fn busy_function_is_in_its_threads_samples(name: &'static str, config: Config) {
@@ -363,6 +366,156 @@ fn a_session_that_needs_a_larger_ring_than_the_threads_first_gets_one() {
         worker.join().unwrap();
         outcome
     });
+}
+
+fn on_registered_thread(name: &'static str, body: impl FnOnce() + Send + 'static) {
+    thread::spawn(move || {
+        assert!(sampled_thread(name));
+        body();
+    })
+    .join()
+    .unwrap();
+}
+
+fn check_restart(name: &'static str) {
+    let next = start_session(HZ_1K, name);
+    tick_end(42);
+    let mut ticks = Vec::new();
+    next.stop(|_, record| {
+        if record.kind == Kind::Tick {
+            ticks.push(record.value);
+        }
+    });
+    assert_eq!(ticks, [42]);
+}
+
+#[test]
+fn final_drain_includes_a_producer_admitted_before_disarm() {
+    const NAME: &str = "t-late-publish";
+    on_registered_thread(NAME, || {
+        let session = start_session(HZ_1K, NAME);
+        let state = Arc::clone(&session.threads[0]);
+        let producer = state.producer().unwrap();
+        let stop = thread::spawn(move || {
+            let mut ticks = Vec::new();
+            session.stop(|_, record| {
+                if record.kind == Kind::Tick {
+                    ticks.push(record.value);
+                }
+            });
+            ticks
+        });
+        while state.producers.load(Acquire) & 1 != 0 {
+            thread::yield_now();
+        }
+        let ring = state.ring().unwrap();
+        let slot = ring.reserve(0).unwrap();
+        slot.write(TAG_TICK, 0, 17, Regs::default());
+        ring.publish(&slot);
+        drop(producer);
+        assert_eq!(stop.join().unwrap(), [17]);
+        check_restart(NAME);
+    });
+}
+
+#[test]
+fn final_drain_excludes_restart_until_return_or_unwind() {
+    const NAME: &str = "t-final-drain";
+    on_registered_thread(NAME, || {
+        for unwind in [false, true] {
+            let outcome = std::panic::catch_unwind(|| {
+                let session = start_session(HZ_1K, NAME);
+                tick_end(17);
+                let mut saw_tick = false;
+                session.stop(|_, record| {
+                    if record.kind == Kind::Tick {
+                        saw_tick = true;
+                        assert_eq!(
+                            start(HZ_1K, |n| n == NAME).err().map(|e| e.kind()),
+                            Some(io::ErrorKind::NotFound)
+                        );
+                        if unwind {
+                            panic!("drain interrupted");
+                        }
+                    }
+                });
+                assert!(saw_tick);
+            });
+            if unwind {
+                assert_eq!(
+                    outcome.unwrap_err().downcast_ref::<&str>(),
+                    Some(&"drain interrupted")
+                );
+            } else {
+                outcome.unwrap();
+            }
+            check_restart(NAME);
+        }
+    });
+}
+
+#[test]
+fn failed_ring_setup_releases_the_claim() {
+    const NAME: &str = "t-setup-error";
+    on_registered_thread(NAME, || {
+        // A representable size just above Layout's limit, not a real allocation.
+        let stride = align8(HDR + MAX_FRAMES * 8);
+        let config = at_1khz(Unwind::FramePointer, isize::MAX as usize / stride + 1);
+        assert_eq!(
+            start(config, |n| n == NAME).err().map(|e| e.kind()),
+            Some(io::ErrorKind::Other)
+        );
+        check_restart(NAME);
+    });
+}
+
+#[test]
+fn selector_panic_allows_tls_cleanup_and_restart() {
+    const NAME: &str = "t-selector-panic";
+    on_registered_thread(NAME, || {
+        assert!(
+            std::panic::catch_unwind(|| {
+                start(HZ_1K, |n| {
+                    assert_ne!(n, NAME, "selector interrupted");
+                    false
+                })
+            })
+            .is_err()
+        );
+    });
+    on_registered_thread(NAME, || check_restart(NAME));
+}
+
+#[test]
+fn selector_can_unregister_a_candidate_before_timer_setup() {
+    const NAME: &str = "t-selector-exit";
+    thread::spawn(|| {
+        let (ready, wait) = mpsc::channel();
+        let (exit, quit) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            assert!(sampled_thread(NAME));
+            ready.send(()).unwrap();
+            quit.recv().unwrap();
+        });
+        wait.recv().unwrap();
+        let worker = Cell::new(Some(worker));
+        let result = start(HZ_1K, |n| {
+            if n != NAME {
+                return false;
+            }
+            exit.send(()).unwrap();
+            worker.take().unwrap().join().unwrap();
+            assert!(sampled_thread(NAME));
+            true
+        });
+        assert_eq!(
+            result.err().map(|e| e.kind()),
+            Some(io::ErrorKind::NotFound)
+        );
+        check_restart(NAME);
+    })
+    .join()
+    .unwrap();
 }
 
 #[test]

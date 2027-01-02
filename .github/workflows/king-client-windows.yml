@@ -1,0 +1,201 @@
+name: King Client installer
+
+# Baut den King-Client-Installer (Electron) und bündelt das native Paket: den Horizon-Client und
+# den Resource-Preparer, beide auf Windows mit MSVC gebaut.
+#
+# Warum ein eigener Workflow: was ein Spieler ausführt, darf nicht auf einer Linux-Maschine
+# gebaut werden. Ein Cross-Build für x86_64-pc-windows-gnu lief nur unter Wine und wurde auf
+# Spieler-PCs vom Loader mit 0xC0000005 beendet, bevor das Programm eine Zeile ausgab. Diesen
+# Build erkennt man an einer exe ohne .pdata/.xdata und mit den __mingw_*-Symbolen von CRT 2.41.
+#
+#   gh workflow run king-client-windows --ref <branch> -f version=0.6.32
+#
+# Das Ergebnis sind zwei Actions-Artefakte: king-client-windows (Installer, latest.yml,
+# blockmap) und king-client-native (das portable ZIP mit Client, Preparer, research-lock.json und
+# der Java-25-Runtime). Veröffentlicht wird von Hand: das ZIP muss im Release liegen, dessen Tag
+# der Installer in packageUrl() nennt (kng-client-v<version>).
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Launcher version, for example 0.6.32'
+        required: true
+        type: string
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/king-client-windows.yml'
+      - 'king-client-launcher/**'
+      - 'crates/horizon-prepare/**'
+      - 'crates/horizon-client/**'
+      - 'crates/horizon-game/**'
+      - 'research-lock.json'
+      - 'mods/horizon/src/test/java/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: king-client-windows-${{ inputs.version }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: '0'
+  RUSTFLAGS: -C target-feature=+crt-static
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate the version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $version = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $env:INPUT_VERSION
+          } else {
+            (Get-Content king-client-launcher/package.json -Raw | ConvertFrom-Json).version
+          }
+          if ($version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?$') {
+            throw 'Expected a version such as 0.6.32 or 0.6.32-beta.1'
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: king-client-launcher/package-lock.json
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          shared-key: king-client-native
+          cache-all-crates: true
+          cache-on-failure: true
+      - name: Build the native client
+        run: |
+          cargo build --profile fast --locked --target x86_64-pc-windows-msvc -p horizon-game --bin horizon-client
+          python tools/check_imports.py target/x86_64-pc-windows-msvc/fast/horizon-client.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install launcher dependencies
+        working-directory: king-client-launcher
+        run: npm ci
+      - name: Build the resource preparer
+        working-directory: king-client-launcher
+        env:
+          PYTHON: python
+        run: node scripts/build-native.mjs
+      - name: Check the Windows runtime dependencies
+        run: |
+          python tools/check_imports.py target/x86_64-pc-windows-msvc/fast/horizon-prepare.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Assemble the native package
+        run: |
+          $folder = 'dist/King-Client'
+          New-Item -ItemType Directory -Path $folder -Force | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/fast/horizon-client.exe $folder
+          # Exactly the preparer electron-builder put into the installer.
+          Copy-Item king-client-launcher/resources/horizon-prepare.exe $folder
+          Copy-Item research-lock.json $folder
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md $folder
+          Copy-Item packaging/windows/king-client-readme.txt "$folder/README.txt"
+          # horizon-prepare compiles the Java exporters from these bundled sources and hashes
+          # them for its cache key; without them preparation fails on the player's PC.
+          New-Item -ItemType Directory -Path "$folder/crates/horizon-prepare" -Force | Out-Null
+          Copy-Item crates/horizon-prepare/* "$folder/crates/horizon-prepare" -Recurse -Force
+          New-Item -ItemType Directory -Path "$folder/mods/horizon/src/test/java" -Force | Out-Null
+          Copy-Item mods/horizon/src/test/java/* "$folder/mods/horizon/src/test/java" -Recurse -Force
+          # Die Java-25-Runtime, die der Preparer für die Exporter benutzt.
+          $runtime = Join-Path $folder 'runtime'
+          New-Item -ItemType Directory -Path $runtime -Force | Out-Null
+          Copy-Item "$env:JAVA_HOME\*" $runtime -Recurse -Force
+          $javaVersion = (& (Join-Path $runtime 'bin/java.exe') -version 2>&1 | Out-String)
+          if ($javaVersion -notmatch '"25\.') { throw "The bundled runtime is not Java 25: $javaVersion" }
+          & (Join-Path $runtime 'bin/java.exe') -version
+          & (Join-Path $runtime 'bin/javac.exe') -version
+          Compress-Archive -Path $folder -DestinationPath "dist/King-Client-Windows-x64-portable-${{ steps.version.outputs.version }}.zip"
+          Copy-Item "dist/King-Client-Windows-x64-portable-${{ steps.version.outputs.version }}.zip" king-client-launcher/resources/horizon-package.zip
+      - name: Build the installer
+        working-directory: king-client-launcher
+        env:
+          PYTHON: python
+        run: |
+          npm version --no-git-tag-version --allow-same-version ${{ steps.version.outputs.version }}
+          npm run dist
+      - name: Test the packaged binaries
+        run: |
+          foreach ($file in @(
+            'dist/King-Client/research-lock.json',
+            'dist/King-Client/crates/horizon-prepare/src/exporters.rs',
+            'dist/King-Client/mods/horizon/src/test/java/dev/horizonlab/parity/VanillaHeightmapOracle.java',
+            'dist/King-Client/runtime/bin/java.exe',
+            'dist/King-Client/runtime/bin/javac.exe'
+          )) {
+            if (!(Test-Path $file)) { throw "The native package is missing $file" }
+          }
+          & dist/King-Client/horizon-prepare.exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'The packaged resource preparer does not start' }
+          & dist/King-Client/horizon-prepare.exe --help | Select-String -Quiet -- '--minecraft-dir'
+          if ($LASTEXITCODE -ne 0) { throw 'The packaged resource preparer rejects its arguments' }
+          $api = & dist/King-Client/horizon-prepare.exe --launch-api --root dist/King-Client
+          if ($LASTEXITCODE -ne 0 -or ($api -join "`n") -notmatch '26\.3') {
+            throw 'The packaged resource preparer cannot read its research lock'
+          }
+          & dist/King-Client/horizon-client.exe --help | Select-String -Quiet -- '--resources'
+          if ($LASTEXITCODE -ne 0) { throw 'The packaged game client does not start' }
+      - name: Verify the installer's contents
+        working-directory: king-client-launcher
+        run: |
+          $setup = "release/King-Client-Setup-${{ steps.version.outputs.version }}.exe"
+          if (!(Test-Path $setup)) { throw "electron-builder wrote no $setup" }
+          # Der Installer muss genau den Windows-Build des Preparers mitliefern, den er prüft.
+          $packaged = 'release/win-unpacked/resources/resources/horizon-prepare.exe'
+          if (!(Test-Path $packaged)) { throw 'The installer carries no horizon-prepare.exe' }
+          $expected = (Get-FileHash 'resources/horizon-prepare.exe' -Algorithm SHA256).Hash
+          if ((Get-FileHash $packaged -Algorithm SHA256).Hash -ne $expected) {
+            throw 'The installer carries another horizon-prepare.exe than the Windows build'
+          }
+          & $packaged --version
+          if ($LASTEXITCODE -ne 0) { throw "The installer's resource preparer does not start" }
+          $bundled = 'release/win-unpacked/resources/resources/horizon-package.zip'
+          if (!(Test-Path $bundled)) { throw 'The installer carries no native 26.3 game package' }
+          $nativeZip = Join-Path $env:GITHUB_WORKSPACE 'dist/King-Client-Windows-x64-portable-${{ steps.version.outputs.version }}.zip'
+          if ((Get-FileHash $bundled -Algorithm SHA256).Hash -ne (Get-FileHash $nativeZip -Algorithm SHA256).Hash) {
+            throw 'The installer carries a different native package than the portable ZIP'
+          }
+          Get-ChildItem release -File |
+            Where-Object { $_.Name -like "King-Client-Setup-${{ steps.version.outputs.version }}*" } |
+            ForEach-Object { "$($_.Name) $((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())" } |
+            Set-Content -Encoding ascii release/SHA256SUMS-launcher
+      - uses: actions/upload-artifact@v4
+        with:
+          name: king-client-windows
+          path: |
+            king-client-launcher/release/King-Client-Setup-*.exe
+            king-client-launcher/release/King-Client-Setup-*.exe.blockmap
+            king-client-launcher/release/latest.yml
+            king-client-launcher/release/SHA256SUMS-launcher
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: king-client-native
+          path: dist/King-Client-Windows-x64-portable-*.zip
+          if-no-files-found: error
+          retention-days: 14

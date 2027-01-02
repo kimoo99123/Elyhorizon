@@ -1,9 +1,26 @@
 use super::*;
-use std::sync::atomic::AtomicUsize;
+use crate::test_lock::poison_lock;
+use std::{collections::HashSet, sync::atomic::AtomicUsize};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
 };
+const TEST_PEM: &str = r#"-----BEGIN CERTIFICATE-----
+MIICbjCCAfOgAwIBAgIQYvYybOXE42hcG2LdnC6dlTAKBggqhkjOPQQDAzB4MQsw
+CQYDVQQGEwJFUzERMA8GA1UECgwIRk5NVC1SQ00xDjAMBgNVBAsMBUNlcmVzMRgw
+FgYDVQRhDA9WQVRFUy1RMjgyNjAwNEoxLDAqBgNVBAMMI0FDIFJBSVogRk5NVC1S
+Q00gU0VSVklET1JFUyBTRUdVUk9TMB4XDTE4MTIyMDA5MzczM1oXDTQzMTIyMDA5
+MzczM1oweDELMAkGA1UEBhMCRVMxETAPBgNVBAoMCEZOTVQtUkNNMQ4wDAYDVQQL
+DAVDZXJlczEYMBYGA1UEYQwPVkFURVMtUTI4MjYwMDRKMSwwKgYDVQQDDCNBQyBS
+QUlaIEZOTVQtUkNNIFNFUlZJRE9SRVMgU0VHVVJPUzB2MBAGByqGSM49AgEGBSuB
+BAAiA2IABPa6V1PIyqvfNkpSIeSX0oNnnvBlUdBeh8dHsVnyV0ebAAKTRBdp20LH
+sbI6GA60XYyzZl2hNPk2LEnb80b8s0RpRBNm/dfF/a82Tc4DTQdxz69qBdKiQ1oK
+Um8BA06Oi6NCMEAwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYD
+VR0OBBYEFAG5L++/EYZg8k/QQW6rcx/n0m5JMAoGCCqGSM49BAMDA2kAMGYCMQCu
+SuMrQMN0EfKVrRYj3k4MGuZdpSRea0R7/DjiT8ucRRcRTBQnJlU5dUoDzBOQn5IC
+MQD6SmxgiHPz7riYYqnOK8LZiqZwMR2vsJRM60/G49HzYqc8/5MuB1xJAWdpEgJy
+v+c=
+-----END CERTIFICATE-----"#;
 type Request = (String, Option<(u64, u64)>);
 #[derive(Default)]
 struct State {
@@ -12,6 +29,8 @@ struct State {
     accepted: AtomicUsize,
     requests: Mutex<Vec<Request>>,
     faults: AtomicUsize,
+    fail_sibling: tokio::sync::Notify,
+    allow_tail: tokio::sync::Notify,
 }
 struct Server {
     url: String,
@@ -64,7 +83,21 @@ impl Server {
                                 });
                             }
                         }
-                        state.requests.lock().unwrap().push((path.clone(), range));
+                        let pause_after_prefix = {
+                            let mut requests = state.requests.lock().unwrap();
+                            let first_full = path == "/pause-after-prefix"
+                                && range.is_none()
+                                && !requests
+                                    .iter()
+                                    .any(|(seen, range)| seen == &path && range.is_none());
+                            requests.push((path.clone(), range));
+                            first_full
+                        };
+                        if (path == "/reset" && state.faults.fetch_add(1, Relaxed) == 0)
+                            || path == "/reset-always"
+                        {
+                            return;
+                        }
                         let active = state.active.fetch_add(1, Relaxed) + 1;
                         state.peak.fetch_max(active, Relaxed);
                         tokio::time::sleep(delay).await;
@@ -74,7 +107,15 @@ impl Server {
                         let throttle =
                             path == "/throttle" && state.faults.fetch_add(1, Relaxed) == 0;
                         let reject = path == "/reject" && range.is_some();
-                        let (status, extra, body) = if path == "/missing" {
+                        if path == "/gated-missing" {
+                            state.fail_sibling.notified().await;
+                        }
+                        if path == "/gated" && range.is_some_and(|(start, _)| start != 0) {
+                            state.allow_tail.notified().await;
+                        }
+                        let (status, extra, body) = if path == "/missing"
+                            || path == "/gated-missing"
+                        {
                             ("404 Not Found", String::new(), Vec::new())
                         } else if path == "/redirect" {
                             ("302 Found", "Location: /file\r\n".into(), Vec::new())
@@ -84,6 +125,10 @@ impl Server {
                                 "Retry-After: 1\r\n".into(),
                                 Vec::new(),
                             )
+                        } else if path == "/unavailable-always"
+                            || (path == "/unavailable" && state.faults.fetch_add(1, Relaxed) == 0)
+                        {
+                            ("503 Service Unavailable", String::new(), Vec::new())
                         } else if fault {
                             ("503 Unavailable", String::new(), Vec::new())
                         } else if reject {
@@ -108,8 +153,26 @@ impl Server {
                         } else {
                             ("200 OK", String::new(), data.to_vec())
                         };
-                        let header=format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nETag: \"fixture\"\r\n{extra}\r\n",body.len());
+                        let connection = if pause_after_prefix {
+                            "Connection: close\r\n"
+                        } else {
+                            ""
+                        };
+                        let header = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nETag: \"fixture\"\r\n{extra}{connection}\r\n",
+                            body.len()
+                        );
                         if write.write_all(header.as_bytes()).await.is_err() {
+                            state.active.fetch_sub(1, Relaxed);
+                            return;
+                        }
+                        // Keep this response incomplete until the cancelled client disconnects.
+                        if pause_after_prefix {
+                            if write.write_all(&body[..body.len().min(1024)]).await.is_ok() {
+                                let _ =
+                                    tokio::time::timeout(Duration::from_secs(6), read.fill_buf())
+                                        .await;
+                            }
                             state.active.fetch_sub(1, Relaxed);
                             return;
                         }
@@ -215,6 +278,83 @@ async fn segmented_transfers_validate_and_fallback_without_corrupt_output() {
     assert!(requests
         .iter()
         .any(|(p, r)| p == "/file" && r.is_some_and(|(a, _)| a > 0)));
+}
+#[tokio::test]
+async fn a_file_system_that_cannot_preallocate_gets_an_ordinary_download() {
+    use std::io::ErrorKind::{InvalidInput, Unsupported};
+    let body = data(128 << 10);
+    let server = Server::new(body.clone(), Duration::ZERO).await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Downloader::new(config()).unwrap();
+    for (name, kind) in [("unsupported", Unsupported), ("invalid", InvalidInput)] {
+        *engine.metrics.counters.set_len_error.lock().unwrap() = Some(kind);
+        let artifact = server.artifact(&dir.path().join(name), "/file", &body);
+        engine
+            .download(&artifact, &AtomicBool::new(false))
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&artifact.path).await.unwrap(), body);
+    }
+}
+#[tokio::test]
+async fn a_full_disk_says_what_is_still_needed_and_keeps_the_part_for_a_resume() {
+    let body = data(3 << 20);
+    let server = Server::new(body.clone(), Duration::ZERO).await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Downloader::new(Config {
+        threshold: 16 << 20,
+        read_timeout: Duration::from_secs(10),
+        ..config()
+    })
+    .unwrap();
+    let artifact = server.artifact(&dir.path().join("file"), "/file", &body);
+    *engine.metrics.counters.disk_room.lock().unwrap() = Some(2 << 20);
+    let error = engine
+        .download(&artifact, &AtomicBool::new(false))
+        .await
+        .unwrap_err();
+    let said = format!(
+        "Not enough disk space in {}: 1 MB more is needed.",
+        dir.path().display()
+    );
+    assert!(error.contains(&said), "{error}");
+    let partial = PartialPaths::for_artifact(dir.path(), &artifact);
+    assert_eq!(fs::read(&partial.data).await.unwrap(), body[..2 << 20]);
+
+    *engine.metrics.counters.disk_room.lock().unwrap() = None;
+    engine
+        .download(&artifact, &AtomicBool::new(false))
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&artifact.path).await.unwrap(), body);
+    assert_eq!(
+        server.state.requests.lock().unwrap().last().unwrap().1,
+        Some((2 << 20, (3 << 20) - 1))
+    );
+}
+#[tokio::test]
+async fn one_stream_resumes_its_part_where_the_file_system_cannot_preallocate() {
+    let body = data(128 << 10);
+    let server = Server::new(body.clone(), Duration::ZERO).await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Downloader::new(config()).unwrap();
+    let artifact = server.artifact(&dir.path().join("file"), "/file", &body);
+    *engine.metrics.counters.set_len_error.lock().unwrap() = Some(std::io::ErrorKind::Unsupported);
+    *engine.metrics.counters.disk_room.lock().unwrap() = Some(64 << 10);
+    engine
+        .download(&artifact, &AtomicBool::new(false))
+        .await
+        .unwrap_err();
+    *engine.metrics.counters.disk_room.lock().unwrap() = None;
+    engine
+        .download(&artifact, &AtomicBool::new(false))
+        .await
+        .unwrap();
+    assert_eq!(fs::read(&artifact.path).await.unwrap(), body);
+    assert_eq!(
+        server.state.requests.lock().unwrap().last().unwrap().1,
+        Some((64 << 10, (128 << 10) - 1))
+    );
 }
 #[tokio::test]
 #[ignore = "daily"]
@@ -327,6 +467,142 @@ async fn rate_limits_wait_and_permanent_failures_do_not_retry() {
         .contains("404"));
     assert_eq!(engine.progress().retried, 1);
 }
+#[tokio::test]
+async fn metadata_waiting_for_retry_after_still_retries() {
+    let body = data(64);
+    let server = Server::new(body.clone(), Duration::ZERO).await;
+    let engine = Downloader::new(Config {
+        retries: 1,
+        ..config()
+    })
+    .unwrap();
+    let start = Instant::now();
+    let got = engine
+        .metadata(&format!("{}/throttle", server.url), &AtomicBool::new(false))
+        .await
+        .unwrap();
+    assert_eq!(got, body);
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    assert_eq!(engine.progress().retried, 1);
+}
+
+#[tokio::test]
+async fn early_resets_and_503s_retry_promptly() {
+    let body = data(64);
+    let dir = tempfile::tempdir().unwrap();
+    for (route, name) in [("/reset", "reset"), ("/unavailable", "503")] {
+        let server = Server::new(body.clone(), Duration::ZERO).await;
+        let engine = Downloader::new(config()).unwrap();
+        let artifact = server.artifact(&dir.path().join(name), route, &body);
+        let start = Instant::now();
+        engine
+            .download(&artifact, &AtomicBool::new(false))
+            .await
+            .unwrap();
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_millis(200), "{route}: {elapsed:?}");
+        assert_eq!(fs::read(&artifact.path).await.unwrap(), body, "{route}");
+        assert_eq!(server.state.requests.lock().unwrap().len(), 2, "{route}");
+        assert_eq!(engine.progress().retried, 1, "{route}");
+    }
+}
+
+#[tokio::test]
+async fn retrying_files_wait_for_retry_after_without_holding_a_file_slot() {
+    let body = data(64);
+    let server = Server::new(body.clone(), Duration::ZERO).await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Downloader::new(Config {
+        files: 1,
+        ..config()
+    })
+    .unwrap();
+    let limited = server.artifact(&dir.path().join("limited"), "/throttle", &body);
+    let fast = server.artifact(&dir.path().join("fast"), "/file", &body);
+    let artifacts = [limited.clone(), fast.clone()];
+    let cancel = AtomicBool::new(false);
+    let start = Instant::now();
+    let batch = engine.batch(&artifacts, &cancel, &|_| {});
+    let observe = async {
+        let wait = Instant::now();
+        loop {
+            if fast.path.exists() {
+                return Some(wait.elapsed());
+            }
+            if wait.elapsed() >= Duration::from_millis(500) {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let (result, fast_elapsed) = tokio::join!(batch, observe);
+    result.unwrap();
+    let fast_elapsed = fast_elapsed.expect("queued file was blocked by the retrying file slot");
+    assert!(
+        fast_elapsed < Duration::from_millis(500),
+        "{fast_elapsed:?}"
+    );
+    assert!(start.elapsed() >= Duration::from_secs(1));
+    assert_eq!(fs::read(&limited.path).await.unwrap(), body);
+    assert_eq!(fs::read(&fast.path).await.unwrap(), body);
+    assert_eq!(engine.progress().retried, 1);
+}
+
+#[tokio::test]
+async fn a_retry_gets_its_slot_back_while_the_same_file_is_asked_for_twice() {
+    let body = data(64);
+    let server = Server::new(body.clone(), Duration::ZERO).await;
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Downloader::new(Config {
+        files: 1,
+        ..config()
+    })
+    .unwrap();
+    let artifact = server.artifact(&dir.path().join("same"), "/unavailable", &body);
+    let cancel = AtomicBool::new(false);
+    let both = async {
+        tokio::join!(
+            engine.download(&artifact, &cancel),
+            engine.download(&artifact, &cancel)
+        )
+    };
+    let (first, second) = tokio::time::timeout(Duration::from_secs(5), both)
+        .await
+        .expect("the two downloads wait for each other");
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(fs::read(&artifact.path).await.unwrap(), body);
+}
+
+#[tokio::test]
+async fn repeated_transient_failures_stop_at_the_retry_limit_with_backoff() {
+    let body = data(64);
+    let dir = tempfile::tempdir().unwrap();
+    for (route, name) in [("/reset-always", "reset"), ("/unavailable-always", "503")] {
+        let server = Server::new(body.clone(), Duration::ZERO).await;
+        let engine = Downloader::new(config()).unwrap();
+        let artifact = server.artifact(&dir.path().join(name), route, &body);
+        let start = Instant::now();
+        let error = engine
+            .download(&artifact, &AtomicBool::new(false))
+            .await
+            .unwrap_err();
+        let elapsed = start.elapsed();
+        if name == "503" {
+            assert!(error.contains("503"), "{route}: {error}");
+        }
+        assert!(!error.is_empty(), "{route}");
+        assert_eq!(server.state.requests.lock().unwrap().len(), 3, "{route}");
+        assert_eq!(engine.progress().retried, 2, "{route}");
+        assert!(
+            elapsed >= Duration::from_millis(400),
+            "{route}: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(2), "{route}: {elapsed:?}");
+        assert!(!artifact.path.exists(), "{route}");
+    }
+}
+
 #[test]
 fn retry_after_seconds_and_dates_are_bounded() {
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
@@ -523,7 +799,13 @@ async fn benchmark_download_pipeline() {
     for file in artifacts {
         assert_eq!(fs::read(file.path).await.unwrap(), body);
     }
-    println!("DOWNLOAD_BENCH mode={mode} files=2000 bytes={} seconds={elapsed:.4} mib_s={:.4} accepted_connections={} peak_requests={}",2000*body.len(),(2000*body.len()) as f64/(1<<20) as f64/elapsed,server.state.accepted.load(Relaxed),server.state.peak.load(Relaxed));
+    println!(
+        "DOWNLOAD_BENCH mode={mode} files=2000 bytes={} seconds={elapsed:.4} mib_s={:.4} accepted_connections={} peak_requests={}",
+        2000 * body.len(),
+        (2000 * body.len()) as f64 / (1 << 20) as f64 / elapsed,
+        server.state.accepted.load(Relaxed),
+        server.state.peak.load(Relaxed)
+    );
 }
 #[tokio::test]
 #[ignore = "daily"]
@@ -694,9 +976,16 @@ async fn unknown_size_disconnect_restarts_without_appending_the_whole_response()
 fn cancelled_install_does_not_cancel_independent_metadata() {
     let server = run(Server::new(b"metadata".to_vec(), Duration::ZERO));
     crate::mojang::CANCEL.store(true, Relaxed);
-    let result = get_bytes(&format!("{}/file", server.url));
+    let url = format!("{}/file", server.url);
+    let result = get_bytes(&url);
+    let prepare = AtomicBool::new(false);
+    let prepared = install_metadata_with(&url, &prepare);
     crate::mojang::CANCEL.store(false, Relaxed);
     assert_eq!(result.unwrap(), b"metadata");
+    assert_eq!(prepared.unwrap(), b"metadata");
+    prepare.store(true, Relaxed);
+    assert!(install_metadata_with(&url, &prepare).is_err());
+    assert_eq!(install_metadata(&url).unwrap(), b"metadata");
 }
 #[tokio::test]
 #[ignore = "daily"]

@@ -24,6 +24,7 @@ type Trace = Arc<Mutex<Vec<String>>>;
 struct Rules {
     slots: Option<usize>,
     accept: Option<&'static str>,
+    meal_left: Option<u32>,
     notify: bool,
     release_first: bool,
     nontransactional: bool,
@@ -251,8 +252,12 @@ impl BlockPart for Probe {
             }
         }
     }
-    fn tick_block(&self, _: &mut dyn LevelWriteHost, _: &mut TickBlockEvent) -> Flow {
-        self.trace.lock().unwrap().push("comparator".into());
+    fn tick_block(&self, level: &mut dyn LevelWriteHost, _: &mut TickBlockEvent) -> Flow {
+        let time = level.game_time().expect("scheduled block tick has a clock");
+        self.trace
+            .lock()
+            .unwrap()
+            .push(format!("comparator:{time}"));
         Flow::Continue
     }
 }
@@ -289,6 +294,19 @@ impl BlockPart for CommitMover {
 
 #[mod_api::__subscriptions]
 impl Hooks for Probe {
+    fn bonemeal(&self, _: HostSide, event: &mut BonemealEvent<'_>) -> Flow {
+        let Some(count) = self.rules.lock().unwrap().meal_left else {
+            return Flow::Continue;
+        };
+        if count == 0 {
+            *event.stack = None;
+        } else {
+            event.stack.as_mut().unwrap().set_count(count).unwrap();
+        }
+        event.successful = false;
+        Flow::Cancel
+    }
+
     fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
         for block in [
             "minecraft:barrel",
@@ -298,19 +316,19 @@ impl Hooks for Probe {
         ] {
             let key = r.block_key(block);
             let probe = self.clone();
-            r.block_capability_before_game(&ITEMS, &key, move |_, at, _, _| {
-                if at.pos == SINK || at.pos == OTHER {
-                    return None;
+            r.block_capability_offer_before_game(&ITEMS, &key, move |_, pos, side, _, _, offer| {
+                if pos == SINK || pos == OTHER {
+                    return;
                 }
-                probe
-                    .trace
-                    .lock()
-                    .unwrap()
-                    .push(format!("face:{:?}", at.side.unwrap()));
-                Some(Box::new(Storage {
-                    probe: probe.clone(),
-                    at,
-                }))
+                let probe = probe.clone();
+                offer.offer(move |_, at| {
+                    probe
+                        .trace
+                        .lock()
+                        .unwrap()
+                        .push(format!("face:{:?}", side.unwrap()));
+                    Box::new(Storage { probe, at })
+                });
             });
         }
         for block in ["minecraft:barrel", "minecraft:hopper"] {
@@ -675,6 +693,64 @@ fn full_storage_and_fully_stacked_hopper_are_the_only_capacity_shortcuts() {
     );
 }
 
+/// The growth hook edits the offered stack, then declines the action.
+fn dispense_meal(game: &mut Game<'_>, methods: &str) -> Option<u32> {
+    place(game, HOPPER, "minecraft:dispenser");
+    let state = game.world.block(8, 64, 8);
+    let down = game.with_props(state, &[("facing", "down")]).unwrap();
+    game.world.set(8, 64, 8, down).unwrap();
+    let mut meal = ItemStack::new("minecraft:bone_meal", 5);
+    meal.data_mut().set_other(
+        "minecraft:dispense_behavior",
+        Some(horizon_core::nbt::parse_snbt(methods).unwrap().0),
+    );
+    let mut slots = vec![None; 9];
+    slots[0] = Some(meal);
+    hopper(game, slots);
+    game.dispense_from(BlockPos::new(8, 64, 8), down).unwrap();
+    game.world.block_entities.get(&HOPPER).unwrap().slots()[0]
+        .as_ref()
+        .map(|s| s.count)
+}
+
+#[test]
+#[ignore = "daily"]
+fn dispenser_does_not_drop_an_empty_hook_remainder() {
+    fixture(
+        "game::machines::native_items::storage_attempt_tests::dispenser_does_not_drop_an_empty_hook_remainder",
+        |game, _, probe| {
+            place(game, BELOW, "minecraft:stone");
+            probe.rules.lock().unwrap().meal_left = Some(0);
+            for methods in [
+                r#"[{type:"minecraft:grow_plant"},{type:"minecraft:drop_item"}]"#,
+                r#"[{type:"minecraft:grow_plant"}]"#,
+            ] {
+                assert_eq!(dispense_meal(game, methods), None);
+                assert!(game.dropped.is_empty());
+            }
+        },
+    );
+}
+
+#[test]
+#[ignore = "daily"]
+fn dispenser_reserves_the_remainder_of_a_growth_hook() {
+    fixture(
+        "game::machines::native_items::storage_attempt_tests::dispenser_reserves_the_remainder_of_a_growth_hook",
+        |game, _, probe| {
+            probe.rules.lock().unwrap().meal_left = Some(4);
+            for (accept, left, stored) in [(true, 3, 1), (false, 4, 0)] {
+                storage(game, BELOW, vec![None; 2]);
+                probe.rules.lock().unwrap().accept = accept.then_some("minecraft:bone_meal");
+                let methods = r#"[{type:"minecraft:grow_plant"},{type:"minecraft:insert_into_container"},{type:"minecraft:drop_item"}]"#;
+                assert_eq!(dispense_meal(game, methods), Some(left));
+                assert_eq!(count(game, BELOW, 0), stored);
+                assert!(game.dropped.is_empty());
+            }
+        },
+    );
+}
+
 #[test]
 #[ignore = "daily"]
 fn dropper_commits_refused_insertion_and_its_storage_notifications() {
@@ -922,9 +998,13 @@ fn extract_notifications_cross_signal_each_tick_and_comparator_ticks_every_secon
             for time in 1..=6 {
                 game.world.game_time = time;
                 game.with_level(|b, level, ticks| b.tick_scheduled(level, ticks));
-                let before = trace(&probe);
-                if before.iter().any(|event| event == "comparator") {
-                    comparator_ticks.push(time);
+                for reading in trace(&probe)
+                    .iter()
+                    .filter_map(|event| event.strip_prefix("comparator:"))
+                {
+                    let observed = reading.parse::<i64>().unwrap();
+                    assert_eq!(observed, time);
+                    comparator_ticks.push(observed);
                 }
                 game.tick_hopper(HOPPER);
                 assert_eq!(

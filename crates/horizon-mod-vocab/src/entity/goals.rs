@@ -94,6 +94,40 @@ impl GoalFlags {
     }
 }
 
+// no wire: the native goal passes this request directly to its borrowed GoalContext backend.
+/// How [`GoalContext::random_pos`] chooses a destination. Directions use
+/// the horizontal bearing from the mob to the supplied point.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum RandomPos {
+    /// `DefaultRandomPos.getPos` uses the mob's own navigation rules.
+    Default,
+    /// `DefaultRandomPos.getPosTowards` searches a cone facing a point.
+    DefaultTowards {
+        /// World coordinates of the point to approach.
+        target: [f64; 3],
+        /// Maximum angle to either side of the bearing, in radians.
+        max_radians: f64,
+    },
+    /// `DefaultRandomPos.getPosAway` searches away from this point.
+    DefaultAway([f64; 3]),
+    /// `LandRandomPos.getPos` moves candidates out of solid blocks and avoids water.
+    Land,
+    /// `LandRandomPos.getPosTowards` searches on land toward this point.
+    LandTowards([f64; 3]),
+    /// `LandRandomPos.getPosAway` searches on land away from this point.
+    LandAway([f64; 3]),
+    /// `AirRandomPos.getPosTowards` searches clear of solids and water without requiring ground.
+    AirTowards {
+        /// World coordinates of the point to approach.
+        target: [f64; 3],
+        /// Vertical offset in blocks added to each candidate.
+        fly_height: i32,
+        /// Maximum angle to either side of the bearing, in radians.
+        max_radians: f64,
+    },
+}
+
 /// A mod's own mob goal, run by the mob's goal selector beside vanilla's: the
 /// same priorities and interruption, its state its own (one object per mob,
 /// built in [`crate::EntityPart::register_goals`] at every `Mob` construction, so a
@@ -235,6 +269,23 @@ impl<'a> GoalContext<'a> {
     pub fn random(&mut self) -> &mut LegacyRandom {
         self.inner.random()
     }
+    /// Pick a position as the mob's own goals do, using its random stream,
+    /// home restriction, path costs and preferences. The two radii in blocks
+    /// apply to initial samples. A shift toward home or a climb out of solid
+    /// blocks can take the result farther. This does not start a path.
+    ///
+    /// Returns `None` if no candidate qualifies. Negative radii, integer
+    /// overflow in the sampling range, points outside the navigation coordinate
+    /// limits or angles outside 0..=π are refused before drawing from the mob's
+    /// random stream.
+    pub fn random_pos(
+        &mut self,
+        kind: RandomPos,
+        horizontal: i32,
+        vertical: i32,
+    ) -> Option<[f64; 3]> {
+        self.inner.random_pos(kind, horizontal, vertical)
+    }
     /// `getNavigation().moveTo(x, y, z, speed)`: start a path to `at`. False
     /// when the numbers are not ones the pathfinder takes or no path starts.
     /// As in vanilla, a goal of the mob's own that creates a path replaces
@@ -246,9 +297,15 @@ impl<'a> GoalContext<'a> {
     /// as [`MobRef::move_to_path`](crate::MobRef::move_to_path) does on the
     /// handle. The engine classifies each node's type on submit and trims the
     /// path; the path is followed as given rather than judged by that type.
-    /// A supplied path keeps no recompute target, so a block change on it or
-    /// the stuck check drops it without a search. As in vanilla, a goal of the
-    /// mob's own that creates a path replaces this one next tick. The mob this
+    /// As in vanilla `moveTo(path, speed)`, this leaves the navigation's last
+    /// searched target untouched: a block change near the path keeps the
+    /// supplied path when no search has run, and re-searches to that last
+    /// searched target otherwise; the stuck check and per-node timeout drop it
+    /// as for any path. Stopping navigation clears the path but does not cancel
+    /// a queued recompute: a nearby block update may restore a path to the last
+    /// searched target on a later tick, possibly after the timing gate defers
+    /// it. As in vanilla, a goal of the mob's own that creates a
+    /// path replaces this one next tick. The mob this
     /// goal runs on is always there, so the refusals are `NotFinite` and
     /// `Empty`, the same [`MoveToPathError`] the handle answers.
     pub fn move_to_path(&mut self, path: Vec<PathNode>, speed: f64) -> Result<(), MoveToPathError> {
@@ -269,9 +326,37 @@ impl<'a> GoalContext<'a> {
     pub fn set_target(&mut self, target: Option<LivingRef>) -> bool {
         self.inner.set_target(target)
     }
+    /// `Mob.doHurtTarget`: the mob's own melee blow against `target`, a mob or the player the
+    /// tick sees, as `MeleeAttackGoal` deals it: the held weapon's damage and enchantments, the
+    /// knockback and the species' extra effects. `MobRef::attack` cannot do this: the mob is held
+    /// out of the game for its own tick. It does not swing the arm, wait for a cooldown or check
+    /// reach. True means the blow was dealt, not that it landed. False for the mob itself, a
+    /// target the mob may not attack (`set_target`'s rule), a stale handle and the dragon.
+    pub fn attack(&mut self, target: LivingRef) -> bool {
+        self.inner.attack(target)
+    }
     /// `getJumpControl().jump()`.
     pub fn jump(&mut self) {
         self.inner.jump()
+    }
+    /// `Entity.getDeltaMovement`: the mob's current velocity in blocks per
+    /// tick, including any write this goal made earlier in the same call.
+    pub fn delta_movement(&self) -> [f64; 3] {
+        self.inner.delta_movement()
+    }
+    /// `Entity.setDeltaMovement`: replace the mob's velocity in blocks per
+    /// tick. Returns `false` and leaves the velocity unchanged when any
+    /// component is non-finite (`NaN` or infinite). Does not force an
+    /// immediate client sync (`needs_sync` is unchanged), matching vanilla's
+    /// `setDeltaMovement`.
+    pub fn set_delta_movement(&mut self, velocity: [f64; 3]) -> bool {
+        self.inner.set_delta_movement(velocity)
+    }
+    /// `Entity.addDeltaMovement`: add `delta` to the mob's velocity in blocks
+    /// per tick. Returns `false` and leaves the velocity unchanged when any
+    /// component of `delta` is non-finite or the resulting sum is non-finite.
+    pub fn add_delta_movement(&mut self, delta: [f64; 3]) -> bool {
+        self.inner.add_delta_movement(delta)
     }
 }
 
@@ -294,8 +379,27 @@ pub trait GoalCxBackend {
     fn look_at(&mut self, at: [f64; 3]);
     /// `GoalContext::set_target`.
     fn set_target(&mut self, target: Option<LivingRef>) -> bool;
+    /// `GoalContext::attack`.
+    fn attack(&mut self, _target: LivingRef) -> bool {
+        false
+    }
     /// `GoalContext::jump`.
     fn jump(&mut self);
+    /// `GoalContext::delta_movement`.
+    fn delta_movement(&self) -> [f64; 3];
+    /// `GoalContext::set_delta_movement`.
+    fn set_delta_movement(&mut self, velocity: [f64; 3]) -> bool;
+    /// `GoalContext::add_delta_movement`.
+    fn add_delta_movement(&mut self, delta: [f64; 3]) -> bool;
+    /// `GoalContext::random_pos`.
+    fn random_pos(
+        &mut self,
+        _kind: RandomPos,
+        _horizontal: i32,
+        _vertical: i32,
+    ) -> Option<[f64; 3]> {
+        None
+    }
 }
 
 #[cfg(test)]

@@ -42,15 +42,6 @@ impl Sort {
             Sort::Updated => "updated",
         }
     }
-    /// CurseForge's `sortField` (`ModsSearchSortField`).
-    pub fn curseforge(self) -> u8 {
-        match self {
-            Sort::Relevance | Sort::Follows => 2,
-            Sort::Downloads => 6,
-            Sort::Newest => 11,
-            Sort::Updated => 3,
-        }
-    }
 }
 
 /// Where a project runs.
@@ -70,23 +61,37 @@ impl Environment {
     }
 }
 
-/// A search's filters. Empty: the browser's defaults (what runs in Horizon).
+/// A search's filters. Empty: the browser's defaults (what runs in KNG Client).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Filters {
     /// Every one of these categories (`decoration`, `worldgen`...).
     pub categories: Vec<String>,
-    /// Every one of these tags: Horizon's registry only, a project's own words (`zoom`, `pvp`...).
+    /// Every one of these tags: KNG Client's registry only, a project's own words (`zoom`, `pvp`...).
     pub tags: Vec<String>,
     /// One loader (`neoforge`, `fabric`...), in place of the kind's defaults.
     pub loader: Option<String>,
-    /// One Minecraft version, in place of the one Horizon plays.
+    /// One Minecraft version, in place of the one KNG Client plays.
     pub game_version: Option<String>,
     pub environment: Option<Environment>,
     /// None: by relevance with search text, else by downloads.
     pub sort: Option<Sort>,
-    /// Only what works on the selected instance: Horizon's registry leaves out the native mods
+    /// Only what works on the selected instance: KNG Client's registry leaves out the native mods
     /// with no version that builds on it.
     pub works_on: bool,
+}
+
+impl Default for Filters {
+    fn default() -> Self {
+        Self {
+            categories: Vec::new(),
+            tags: Vec::new(),
+            loader: None,
+            game_version: None,
+            environment: None,
+            sort: None,
+            works_on: true,
+        }
+    }
 }
 
 impl Filters {
@@ -116,7 +121,7 @@ impl Filters {
             Sort::Relevance
         })
     }
-    /// A game version other than the one Horizon plays was asked for.
+    /// A game version other than the one KNG Client plays was asked for.
     pub fn other_version(&self) -> bool {
         self.game_version.as_deref().is_some_and(|v| v != GAME)
     }
@@ -134,7 +139,7 @@ pub struct Tag {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tags {
     pub categories: Vec<Tag>,
-    /// Horizon's registry only: the tags its projects of the kind carry, the most used first.
+    /// KNG Client's registry only: the tags its projects of the kind carry, the most used first.
     pub tags: Vec<String>,
     pub loaders: Vec<String>,
     /// Release versions, newest first.
@@ -186,6 +191,33 @@ pub struct GitHub {
     pub stars: u64,
 }
 
+/// How a project relates to another project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DependencyKind {
+    Required,
+    Optional,
+    Incompatible,
+}
+
+impl DependencyKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Required => crate::i18n::tr("Required"),
+            Self::Optional => crate::i18n::tr("Optional"),
+            Self::Incompatible => crate::i18n::tr("Incompatible"),
+        }
+    }
+}
+
+/// A dependency declared by a project or version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dependency {
+    pub id: String,
+    pub name: Option<String>,
+    pub kind: DependencyKind,
+    pub version_req: Option<String>,
+}
+
 /// A project's page.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Details {
@@ -204,6 +236,7 @@ pub struct Details {
     /// `required`, `optional`, `unsupported` or `unknown`.
     pub client_side: String,
     pub server_side: String,
+    pub dependencies: Vec<Dependency>,
 }
 
 fn strings(v: &Value) -> Vec<String> {
@@ -264,23 +297,13 @@ pub fn modrinth_details(project: &Value, members: &Value) -> Details {
             });
         }
     }
-    let mut owners: Vec<(bool, String)> = members
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|m| {
-            let name = m["user"]["username"].as_str()?.to_owned();
-            Some((m["role"].as_str() != Some("Owner"), name))
-        })
-        .collect();
-    owners.sort();
     let mut categories = strings(&project["categories"]);
     categories.extend(strings(&project["additional_categories"]));
     Details {
         body: text(&project["body"]),
         gallery: gallery.into_iter().map(|(_, i)| i).collect(),
         links,
-        authors: owners.into_iter().map(|(_, n)| n).collect(),
+        authors: horizon_modrinth::parse_member_authors(members),
         followers: project["followers"].as_u64().unwrap_or(0),
         published: text(&project["published"]),
         updated: text(&project["updated"]),
@@ -288,6 +311,7 @@ pub fn modrinth_details(project: &Value, members: &Value) -> Details {
         client_side: text(&project["client_side"]),
         server_side: text(&project["server_side"]),
         github: None,
+        dependencies: Vec::new(),
     }
 }
 

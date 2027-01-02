@@ -510,6 +510,7 @@ def player_state():
         cmd('/enchant @s minecraft:efficiency 3'),
         cmd('/enchant @s minecraft:sharpness'),
         cmd('/enchant @s minecraft:efficiency 9'),
+        cmd('/enchant @e[tag=absent_target] minecraft:protection 7'),
         cmd('/item replace entity @s armor.head with minecraft:golden_helmet'),
         cmd('/clear @s minecraft:golden_helmet 0'),
         cmd('/item modify entity @s weapon.mainhand {type:"minecraft:set_count",count:1}'),
@@ -593,6 +594,23 @@ def world_blocks():
         cmd('/clone 0 205 0 4 207 4 6 205 6 masked'),
         cmd('/execute if blocks 0 205 0 4 207 4 6 205 6 all'),
         cmd('/data get block 9 206 9 CustomName'),
+        cmd('/setblock 3 206 3 minecraft:air'),
+        # Block entity NumericTag accessors: is_waxed (getBooleanOr -> byteValue)
+        # and spawner Delay (getShortOr -> shortValue) saturate floats; frozen
+        # ticks keep spawner Delay from counting down before it is read.
+        cmd('/setblock 3 206 3 minecraft:oak_sign'),
+        cmd('/data merge block 3 206 3 {is_waxed:256.0d}'),
+        cmd('/data get block 3 206 3 is_waxed'),
+        cmd('/setblock 3 206 3 minecraft:air'),
+        *setup('/tick freeze'),
+        cmd('/setblock 3 206 3 minecraft:spawner'),
+        cmd('/data merge block 3 206 3 {Delay:40000.0d}'),
+        cmd('/data get block 3 206 3 Delay'),
+        # The other six spawner settings read ints and narrow only on save.
+        cmd('/data merge block 3 206 3 {MinSpawnDelay:40000.0f,MaxSpawnDelay:2147483648.0d}'),
+        cmd('/data get block 3 206 3 MinSpawnDelay'),
+        cmd('/data get block 3 206 3 MaxSpawnDelay'),
+        *setup('/tick unfreeze'),
         cmd('/setblock 3 206 3 minecraft:air'),
         # A container keeps its loot table and seed until its items change
         # (RandomizableContainer.tryLoadLootTable / trySaveLootTable).
@@ -722,6 +740,32 @@ def entities():
             'attributes:[{id:"minecraft:attack_damage",base:9.0d}]}'),
         cmd('/data get entity @e[tag=attr,limit=1] Health'),
         cmd('/attribute @e[tag=attr,limit=1] minecraft:attack_damage base get'),
+        cmd('/kill @e[tag=attr]'),
+        # The generic attributes on the living entity are also the command's
+        # base, value and modifier store, before and after /data reloads it.
+        cmd('/summon minecraft:cow 4.5 210 8.5 {Tags:["attr"],NoAI:1b,NoGravity:1b,'
+            'attributes:[{id:"minecraft:scale",base:2.0d,modifiers:['
+            '{id:"test:wide",amount:0.5d,operation:"add_multiplied_base"}]}]}'),
+        cmd('/attribute @e[tag=attr,limit=1] minecraft:scale base get'),
+        cmd('/attribute @e[tag=attr,limit=1] minecraft:scale get'),
+        cmd('/attribute @e[tag=attr,limit=1] minecraft:scale modifier value get test:wide 100'),
+        cmd('/attribute @e[tag=attr,limit=1] minecraft:scale modifier add test:wide 1 add_value'),
+        # AttributeInstance.apply keeps modifiers omitted by the new list.
+        cmd('/data merge entity @e[tag=attr,limit=1] {attributes:[{id:"minecraft:scale",base:4.0d}]}'),
+        cmd('/attribute @e[tag=attr,limit=1] minecraft:scale get'),
+        # A change of operation followed by a second reload keeps the
+        # resident instance, including its previous operation bucket.
+        cmd('/data merge entity @e[tag=attr,limit=1] {attributes:[{id:"minecraft:scale",base:4.0d,'
+            'modifiers:[{id:"test:wide",amount:0.25d,operation:"add_value"}]}]}'),
+        cmd('/data merge entity @e[tag=attr,limit=1] {Silent:1b}'),
+        # Rebuilding the map after editing a different attribute must
+        # preserve both operation buckets until the mob is saved to disk.
+        cmd('/attribute @e[tag=attr,limit=1] minecraft:max_health base set 15'),
+        cmd('/attribute @e[tag=attr,limit=1] minecraft:scale get 1000', expect_result=6375),
+        cmd('/attribute @e[tag=attr,limit=1] minecraft:scale modifier remove test:wide'),
+        cmd('/attribute @e[tag=attr,limit=1] minecraft:max_health base reset'),
+        cmd('/data get entity @e[tag=attr,limit=1] attributes[{id:"minecraft:scale"}]'),
+        cmd('/attribute @e[tag=attr,limit=1] minecraft:scale get', expect_result=6),
         cmd('/kill @e[tag=attr]'),
         # A summoned mob is not persistent: vanilla never calls
         # `Mob.setPersistenceRequired` for a mob it spawns (#2787).
@@ -1269,6 +1313,78 @@ def minecart_numeric_fields():
     return ops + setup(*[f'/kill @e[tag=cart_num_{i}]' for i in range(len(cases))],
                        '/tick unfreeze', '/forceload remove 0 0 15 15')
 
+
+def projectile_honey_slide():
+    """#14469: a projectile beside a honey block slides down it. `Entity.applyEffectsFromBlocks` runs
+    `HoneyBlock.entityInside` for every honey block the move's box went through: off the ground, below
+    its top (y + 0.9375), falling faster than -0.08 by `getOldDeltaY` and outside its inset collision shape
+    (`isSlidingDown`), `doSlideMovement` sets the motion to `getNewDeltaY(-0.05)`, scaling the horizontal by
+    `-0.05 / getOldDeltaY` when that is below -0.13, and resets the fall. Its sound and entity event are for
+    living entities, minecarts, TNT and boats only. Snowballs and ender pearls (`ThrowableProjectile`), a
+    small fireball and a dragon fireball (`AbstractHurtingProjectile`), an arrow and a trident
+    (`AbstractArrow`) and a slow
+    snowball that does not slide; frozen, then read tick by tick.
+    """
+    x0, y0, z0 = 5440, 200, 5440
+    # Entities tick once every chunk within 2 columns is loaded (ChunkMap.prepareEntityTickingChunk).
+    chunk = [[(x0 >> 4) + dx, (z0 >> 4) + dz] for dx in range(-2, 3) for dz in range(-2, 3)]
+    ops = [cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': chunk},
+           cmd('/tick freeze', False),
+           cmd(f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0 - 1} {z0 + 15} stone', expect_result=256)]
+    # (name, entity, NBT); each beside its own honey column, 0.6 east of its centre (0.72 for the arrows,
+    # 0.5 wide, 0.96 for the dragon fireball, 1 wide): inside the block's cell, outside its shape
+    # (0.4375 + half the width).
+    cases = [('snowball', 'snowball', 'Motion:[0d,-0.5d,0d],fall_distance:5d'),
+             ('sideways', 'snowball', 'Motion:[0.1d,-0.6d,0.05d]'),
+             ('pearl', 'ender_pearl', 'Motion:[0d,-0.4d,0d],fall_distance:3d'),
+             ('fireball', 'small_fireball', 'Motion:[0d,-0.5d,0d],acceleration_power:0d'),
+             ('slow', 'snowball', 'Motion:[0d,0d,0d]'),
+             ('arrow', 'arrow', 'Motion:[0d,-0.5d,0d],fall_distance:4d,pickup:0b'),
+             ('trident', 'trident', 'Motion:[0.05d,-0.6d,0d],fall_distance:6d,pickup:0b'),
+             ('dragon', 'dragon_fireball', 'Motion:[0d,-0.5d,0d],acceleration_power:0d')]
+    for n, (name, entity, nbt) in enumerate(cases, 1):
+        z = z0 + 1 + (n - 1) * 2  # all in the forced chunk
+        ops.append(cmd(f'/fill {x0 + 2} {y0} {z} {x0 + 2} {y0 + 9} {z} honey_block', expect_result=10))
+        east = {'arrow': 3.22, 'trident': 3.22, 'dragon_fireball': 3.46}.get(entity, 3.1)
+        ops.append(cmd(f'/summon {entity} {x0 + east} {y0 + 9} {z}.5 {{UUID:[I;21000,0,{n},1],{nbt}}}',
+                       expect_result=1))
+    # A trident that slides and hits a chicken in the same move: `stepMoveAndHit` stops it where the
+    # move met the chicken's top (halfway, y0 + 8.7), though honey slows the motion before `onHit`.
+    impale = len(cases) + 1
+    ops += [cmd(f'/fill {x0 + 8} {y0} {z0 + 1} {x0 + 8} {y0 + 9} {z0 + 1} honey_block', expect_result=10),
+            cmd(f'/summon chicken {x0 + 9.22} {y0 + 8} {z0 + 1}.5 '
+                '{NoAI:1b,NoGravity:1b,Invulnerable:1b,UUID:[I;21000,0,99,1]}', expect_result=1),
+            cmd(f'/summon trident {x0 + 9.22} {y0 + 9} {z0 + 1}.5 {{UUID:[I;21000,0,{impale},1],'
+                'Motion:[0.05d,-0.6d,0d],pickup:0b}', expect_result=1)]
+    # A piston pushes a falling arrow south along an upward bubble column (x = xs) into the honey beside it
+    # (xs + 1, one block south). `moveEntityByPiston`'s `applyEffectsFromBlocks` visits each block the push
+    # crossed once, in the sweep's order: the column's push and the honey's slide each act once.
+    # The arrow's box reaches 0.03 into the honey's cell, outside its inset shape (it slides).
+    xs, yb, zb = x0 + 12, y0, z0 + 6
+    pushed = impale + 1
+    ops += [cmd(f'/setblock {xs} {yb - 1} {zb} soul_sand', expect_result=1),
+            cmd(f'/setblock {xs} {yb - 1} {zb + 1} soul_sand', expect_result=1),
+            cmd(f'/fill {xs} {yb} {zb} {xs} {yb + 3} {zb + 1} bubble_column[drag=false]', expect_result=8),
+            cmd(f'/fill {xs + 1} {yb} {zb + 1} {xs + 1} {yb + 3} {zb + 1} honey_block', expect_result=4),
+            cmd(f'/setblock {xs + 1} {yb + 2} {zb - 2} piston[facing=south]', expect_result=1),
+            cmd(f'/setblock {xs + 1} {yb + 2} {zb - 1} stone', expect_result=1),
+            cmd(f'/summon arrow {xs + 0.78} {yb + 2.6} {zb}.5 {{UUID:[I;21000,0,{pushed},1],'
+                'Motion:[0d,-0.5d,0d],NoGravity:1b,fall_distance:4d,pickup:0b}', expect_result=1),
+            cmd(f'/setblock {xs + 1} {yb + 3} {zb - 2} redstone_block', expect_result=1)]
+
+    def reads():
+        for n in range(1, pushed + 1):
+            for key in ('Motion', 'Pos', 'fall_distance'):
+                ops.append(cmd(f'/data get entity 00005208-0000-0000-0000-{n:04x}00000001 {key}'))
+
+    reads()
+    for _ in range(6):
+        ops += [cmd('/tick unfreeze', False), {'op': 'tick', 'n': 1}, cmd('/tick freeze', False)]
+        reads()
+    return ops + setup('/tick unfreeze',
+                       f'/kill @e[type=!player,x={x0},y={y0 - 8},z={z0},dx=16,dy=32,dz=16]',
+                       f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0 + 12} {z0 + 15} air',
+                       f'/forceload remove {x0} {z0}')
 
 def tnt_minecart_explosion_power():
     """MinecartTNT reads explosion_power / explosion_speed_factor with getFloatOr (4 and 1), clamped
@@ -1850,8 +1966,15 @@ def end_portal_entities():
         *setup(f'{end} forceload add 0 0',
                f'{end} fill 2 209 2 6 209 6 minecraft:stone',
                f'{end} fill 2 210 2 6 215 6 minecraft:air',
-               f'{end} setblock 4 210 4 minecraft:end_portal',
-               f'{end} summon minecraft:pig 4.5 210.5 4.5 {{NoAI:1b,NoGravity:1b,Tags:["end_portal_mob"]}}'),
+               f'{end} setblock 4 210 4 minecraft:end_portal'),
+        # An ownerless pearl has no player credits gate. Keep it suspended so that
+        # we observe the arrival before an impact could discard it.
+        *setup(f'{end} summon minecraft:ender_pearl 4.5 210.5 4.5 {{NoGravity:1b}}'),
+        {'op': 'tick', 'n': 10},
+        cmd(f'{end} execute unless entity @e[type=minecraft:ender_pearl,{local}]', expect_result=1),
+        cmd(f'/execute in minecraft:overworld if entity @e[type=minecraft:ender_pearl,{local}]', expect_result=1),
+        *setup(f'/execute in minecraft:overworld run kill @e[type=minecraft:ender_pearl,{local}]'),
+        *setup(f'{end} summon minecraft:pig 4.5 210.5 4.5 {{NoAI:1b,NoGravity:1b,Tags:["end_portal_mob"]}}'),
         {'op': 'tick', 'n': 10},
         cmd(f'{end} execute if entity @e[tag=end_portal_mob,{local}]'),
         cmd(f'/execute in minecraft:overworld if entity @e[tag=end_portal_mob,{local}]'),
@@ -1932,6 +2055,44 @@ def loot_set_name_and_components():
             {'type': 'minecraft:set_name', 'name': {'text': 'Potion of Escape', 'italic': False}}]),
         # A removal patch drops a component the item has by default.
         ('minecraft:apple', {'type': 'minecraft:set_components', 'components': {'!minecraft:food': {}}}),
+        # Strict-invalid rollback: a count of 64 over a lowered max stack
+        # size fails validateStrict, so the whole patch (custom_data
+        # included) reverts; the raised-limit control instead lands.
+        ('minecraft:ender_pearl', [
+            {'type': 'minecraft:set_count', 'count': 64, 'add': False},
+            {'type': 'minecraft:set_components', 'components': {
+                'minecraft:max_stack_size': 16,
+                'minecraft:custom_data': {'kept': 1}}}]),
+        ('minecraft:ender_pearl', [
+            {'type': 'minecraft:set_count', 'count': 64, 'add': False},
+            {'type': 'minecraft:set_components', 'components': {
+                'minecraft:max_stack_size': 99,
+                'minecraft:custom_data': {'kept': 1}}}]),
+        # SetEnchantmentsFunction through /loot: replace clamps to the 255
+        # Mutable.set cap, add sums clamped, zero removes, and a negative
+        # provider counts down (or clamps to removal without add).
+        ('minecraft:diamond_sword', {'type': 'minecraft:set_enchantments',
+         'enchantments': {'minecraft:sharpness': 300}}),
+        ('minecraft:diamond_sword', [
+            {'type': 'minecraft:set_enchantments',
+             'enchantments': {'minecraft:sharpness': 250}},
+            {'type': 'minecraft:set_enchantments', 'add': True,
+             'enchantments': {'minecraft:sharpness': 10}}]),
+        ('minecraft:diamond_sword', [
+            {'type': 'minecraft:set_enchantments',
+             'enchantments': {'minecraft:sharpness': 3, 'minecraft:mending': 1}},
+            {'type': 'minecraft:set_enchantments',
+             'enchantments': {'minecraft:sharpness': 0}}]),
+        ('minecraft:diamond_sword', [
+            {'type': 'minecraft:set_enchantments',
+             'enchantments': {'minecraft:sharpness': 3}},
+            {'type': 'minecraft:set_enchantments', 'add': True,
+             'enchantments': {'minecraft:sharpness': -1}}]),
+        ('minecraft:diamond_sword', [
+            {'type': 'minecraft:set_enchantments',
+             'enchantments': {'minecraft:sharpness': 3}},
+            {'type': 'minecraft:set_enchantments',
+             'enchantments': {'minecraft:sharpness': -3}}]),
     ]
     ops = setup('/setblock 2 220 2 minecraft:chest')
     for item, modifier in cases:
@@ -1942,6 +2103,34 @@ def loot_set_name_and_components():
             cmd('/data get block 2 220 2 Items'),
         ]
     return ops + setup('/setblock 2 220 2 minecraft:air')
+
+
+def loot_block_slot_diagnostic():
+    """Block loot uses numeric slot IDs while /item reports the requested range name."""
+    table = '{pools:[{rolls:1,entries:[{type:"minecraft:item",name:"minecraft:apple"}]}]}'
+    return [*setup('/setblock 3 206 3 barrel'),
+            cmd(f'/loot replace block 3 206 3 weapon.offhand loot {table}'),
+            cmd(f'/loot replace block 3 206 3 container.30 loot {table}'),
+            cmd('/item replace block 3 206 3 weapon.offhand with minecraft:apple')]
+
+
+def saved_passenger_horizontal_position():
+    """Saved riders take the vehicle's X/Z and keep their own Y and live position."""
+    stand = '@e[type=armor_stand,tag=saved_mount,limit=1]'
+    item = '@e[type=item,tag=saved_rider,limit=1]'
+    pig = '@e[type=pig,tag=saved_base,limit=1]'
+    return [*setup('/summon armor_stand 8.5 220 9.5 {NoGravity:1b,Tags:["saved_mount"]}',
+                   '/summon item 12.5 224 14.5 {Item:{id:"minecraft:stone",count:1},'
+                   'NoGravity:1b,PickupDelay:32767s,Tags:["saved_rider"]}',
+                   '/summon pig 5.5 222 6.5 {NoAI:1b,Tags:["saved_base"]}'),
+            cmd(f'/ride {item} mount {stand}', expect_result=1),
+            cmd(f'/data get entity {item} Pos', expect_result=3),
+            cmd(f'/data get entity {stand} Passengers[0].Pos', expect_result=3),
+            cmd('/execute positioned 12.5 224 14.5 if entity @e[type=item,tag=saved_rider,distance=..0.1]',
+                expect_result=1),
+            cmd(f'/ride {stand} mount {pig}', expect_result=1),
+            cmd(f'/data get entity {pig} Passengers[0].Pos', expect_result=3),
+            cmd(f'/data get entity {pig} Passengers[0].Passengers[0].Pos', expect_result=3)]
 
 
 def items_and_loot():
@@ -2011,6 +2200,7 @@ def items_and_loot():
         cmd('/give @s minecraft:potion[minecraft:potion_contents={potion:"minecraft:swiftness"}] 2'),
         cmd('/give @s minecraft:air'),
         cmd('/give @s minecraft:stone 6401'),
+        cmd('/give @s minecraft:stone[minecraft:custom_name="Shiny"] 6401'),
         cmd('/clear @s #minecraft:logs'),
         cmd('/clear @s *[minecraft:custom_data]'),
         cmd('/clear @s'),
@@ -2026,8 +2216,25 @@ def items_and_loot():
         cmd('/item replace entity @s hotbar.0 from entity @e[tag=c,limit=1] container.26'),
         cmd('/data get entity @e[tag=c,limit=1] Items'),
         cmd('/execute if items entity @e[tag=h,limit=1] container.* minecraft:gold_ingot'),
+        # The other names of the same slot ids, on carts, a chest boat and a chest raft, and a counted /loot
+        # replace that goes on by slot id. A plain boat has no slots.
+        *setup('/summon minecraft:oak_chest_boat 8.5 210 4.5 {NoGravity:1b,Tags:["b"]}',
+               '/summon minecraft:bamboo_chest_raft 10.5 210 4.5 {NoGravity:1b,Tags:["r"]}',
+               '/summon minecraft:oak_boat 12.5 210 4.5 {NoGravity:1b,Tags:["p"]}'),
+        *[cmd(f'/item replace entity @e[tag={tag},limit=1] {slot} with minecraft:{item}')
+          for tag in ('c', 'b', 'r', 'h')
+          for slot, item in (('contents', 'stone'), ('hotbar.1', 'dirt'), ('inventory.0', 'sand'),
+                             ('container.26', 'gravel'), ('container.27', 'gravel'), ('weapon.mainhand', 'gravel'))],
+        cmd('/item replace entity @e[tag=p,limit=1] container.0 with minecraft:stone'),
+        *[cmd(f'/execute if items entity @e[tag={tag},limit=1] {slot} minecraft:stone')
+          for tag in ('c', 'b', 'r') for slot in ('contents', 'container.0', 'hotbar.0', 'inventory.*')],
+        *[cmd(f'/loot replace entity @e[tag={tag},limit=1] {slot} {count} loot {{pools:[]}}')
+          for tag in ('c', 'b') for slot, count in (('contents', 2), ('hotbar.8', 2))],
+        cmd('/data get entity @e[tag=c,limit=1] Items'),
+        cmd('/data get entity @e[tag=b,limit=1] Items'),
+        cmd('/data get entity @e[tag=r,limit=1] Items'),
         cmd('/clear @s'),
-        *setup('/kill @e[tag=c]', '/kill @e[tag=h]'),
+        *setup('/kill @e[tag=c]', '/kill @e[tag=h]', '/kill @e[tag=b]', '/kill @e[tag=r]', '/kill @e[tag=p]'),
         *setup('/setblock 3 206 3 minecraft:air', '/setblock 2 205 2 minecraft:air', '/kill @e[type=minecraft:item]', '/gamemode creative'),
     ]
 
@@ -2359,6 +2566,50 @@ def entity_landing_sensors():
         ops += [cmd('/data get entity @e[tag=landing_pushed,limit=1] fall_distance'),
                 cmd('/data get entity @e[tag=landing_pushed,limit=1] Pos[1]'),
                 cmd('/execute if entity @e[tag=landing_pushed,nbt={OnGround:1b}]')]
+    # A saved fall can land at the current height. A web clears the old fall,
+    # but the current drop still counts. Water zeroes both, even if the box
+    # crosses it without ending inside. SPLASH and HIT_GROUND both have
+    # frequency 2, so the selected event is an independent control.
+    item = 'Item:{id:"minecraft:stone",count:1},PickupDelay:32767'
+    cases = [('end_crystal', 'OnGround:1b', 200, 200, 'air', 2),
+             ('end_crystal', 'OnGround:1b', 200, 200, 'cobweb', 0),
+             ('end_crystal', 'OnGround:1b', 200, 200, 'water', 0),
+             ('end_crystal', 'OnGround:0b', 200, 200, 'water', 0),
+             ('item', item, 200, 200, 'air', 2),
+             ('item', item, 200, 200, 'cobweb', 0),
+             ('item', item + ',OnGround:1b', 200, 200, 'air', 2),
+             ('item', item, 202.125, 200, 'cobweb', 2),
+             ('item', item, 202.125, 200, 'water', 2),
+             ('item', item, 202.125, 201, 'water', 0),
+             ('item', item.replace('stone', 'white_wool'), 202.125, 200, 'air', 0),
+             ('item', item.replace('stone', 'white_carpet'), 202.125, 200, 'water', 0),
+             ('falling_block', 'BlockState:{Name:"minecraft:sand"},Time:1', 200, 200, 'air', 2),
+             ('tnt', 'fuse:120', 200, 200, 'air', 2),
+             ('tnt', 'fuse:120', 202.125, 200, 'water[level=6]', 0),
+             ('tnt', 'fuse:120', 202.125, 201, 'water', 0)]
+    for kind, fields, y, block_y, block, frequency in cases:
+        ops += setup('/fill 0 200 0 31 206 31 air', '/kill @e[tag=landing_actor]', '/tick step 25')
+        ops += [{'op': 'tick', 'n': 25}]
+        ops += setup('/setblock 9 200 10 sculk_sensor strict', '/tick step 2')
+        ops += [{'op': 'tick', 'n': 2}]
+        ops.append(cmd('/execute if block 9 200 10 sculk_sensor[sculk_sensor_phase=inactive,power=0]', expect_result=1))
+        ops += setup(f'/setblock 6 {block_y} 10 {block} strict')
+        motion = ',Motion:[0d,-2.5d,0d]' if y > 200 else ''
+        ops.append(cmd(f'/summon {kind} 6.5 {y} 10.5 {{UUID:[I;111,222,333,444],Tags:["landing_actor"],'
+                       f'fall_distance:4d,{fields}{motion}}}',
+                       expect_result=1))
+        ops += setup('/tick step 1')
+        ops += [{'op': 'tick', 'n': 1}]
+        if kind == 'falling_block':
+            ops.append(cmd('/execute if block 6 200 10 sand', expect_result=1))
+        else:
+            ops.append(cmd('/data get entity @e[tag=landing_actor,limit=1] fall_distance', expect_result=0))
+        ops.append(cmd('/data get block 9 200 10 listener.selector.event.game_event'))
+        if frequency:
+            ops.append(cmd('/data get block 9 200 10 listener.selector.event.source'))
+        ops += setup('/tick step 4')
+        ops += [{'op': 'tick', 'n': 4}, cmd('/data get block 9 200 10 last_vibration_frequency',
+                                            expect_result=frequency)]
     ops += setup('/fill 0 200 0 31 206 31 air', '/tp @s 6.5 200 7.5')
     return ops + setup('/setblock 9 200 10 air strict', '/kill @e[tag=landing_actor]',
                        '/scoreboard objectives remove landing_probe',
@@ -2565,6 +2816,24 @@ def world_misc():
         cmd('/fill 0 210 0 2 212 2 minecraft:glass keep'),
         cmd('/fill 0 210 0 2 212 2 minecraft:dirt replace #minecraft:base_stone_overworld'),
         cmd('/fill 0 210 0 2 212 2 minecraft:air strict'),
+        # CloneCommands' final neighbour pass (not its placement order)
+        # primes a cloned TNT beside a cloned powered wire: the destination
+        # torch and wire are in place, the TNT block is gone and its primed
+        # entity is there.
+        cmd('/setblock 0 212 0 minecraft:stone strict'),
+        cmd('/setblock 1 212 0 minecraft:stone strict'),
+        cmd('/setblock 2 212 0 minecraft:stone strict'),
+        cmd('/setblock 0 213 0 minecraft:redstone_torch strict'),
+        cmd('/setblock 1 213 0 minecraft:redstone_wire[power=15] strict'),
+        cmd('/setblock 2 213 0 minecraft:tnt strict'),
+        cmd('/clone 0 212 0 2 213 0 10 212 0'),
+        cmd('/execute if block 10 213 0 minecraft:redstone_torch', expect_result=1),
+        cmd('/execute if block 11 213 0 minecraft:redstone_wire[power=15]', expect_result=1),
+        cmd('/execute if block 12 213 0 minecraft:air', expect_result=1),
+        cmd('/execute if entity @e[type=minecraft:tnt,x=12,y=213,z=0,distance=..2.0,limit=1]', expect_result=1),
+        *setup('/kill @e[type=minecraft:tnt]',
+               '/fill 0 212 0 2 213 0 minecraft:air',
+               '/fill 10 212 0 12 213 0 minecraft:air'),
         # A connected server loads more terrain than the oracle's 5x5 core.
         # Keep the far corner unambiguously unloaded in both executions.
         cmd('/fill 0 210 0 1000 300 1000 minecraft:stone'),
@@ -2716,6 +2985,80 @@ def world_misc():
         cmd('/data get entity @s Rotation'),
         cmd('/execute rotated 30 10 run rotate @s 5 ~-5'),
         cmd('/data get entity @s Rotation'),
+        # /rotate on a stand keeps pitch, on an item keeps yaw and pitch, and facing pitch keeps vanilla float digits (#23783)
+        cmd('/summon minecraft:armor_stand 8.5 230 12.5 {NoGravity:1b,Tags:[\"rotstand\"]}'),
+        cmd('/rotate @e[type=minecraft:armor_stand,tag=rotstand,limit=1] -180 90'),
+        cmd('/data get entity @e[type=minecraft:armor_stand,tag=rotstand,limit=1] Rotation'),
+        cmd('/summon minecraft:item 10.5 230 12.5 {NoGravity:1b,PickupDelay:32767,Tags:[\"rotitem\"],Item:{id:\"minecraft:stone\",count:1}}'),
+        cmd('/rotate @e[type=minecraft:item,tag=rotitem,limit=1] facing 12.5 231 13.5'),
+        cmd('/data get entity @e[type=minecraft:item,tag=rotitem,limit=1] Rotation'),
+        cmd('/summon minecraft:pig 8.5 230 16.5 {NoAI:1b,NoGravity:1b,Tags:[\"rotpig\"]}'),
+        cmd('/rotate @e[type=minecraft:pig,tag=rotpig,limit=1] facing 12.5 231 16.5'),
+        cmd('/data get entity @e[type=minecraft:pig,tag=rotpig,limit=1] Rotation'),
+        cmd('/summon minecraft:experience_orb 14.5 230 12.5 {NoGravity:1b,Tags:[\"rotororb\"]}'),
+        cmd('/rotate @e[type=minecraft:experience_orb,tag=rotororb,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:experience_orb,tag=rotororb,limit=1] Rotation'),
+        cmd('/summon minecraft:arrow 16.5 230 12.5 {NoGravity:1b,inGround:1b,Motion:[0.0d,0.0d,0.0d],Tags:[\"rotarrow\"]}'),
+        cmd('/rotate @e[type=minecraft:arrow,tag=rotarrow,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:arrow,tag=rotarrow,limit=1] Rotation'),
+        # A relative angle rounds through the entity's own rotation (#28275).
+        *[op for own, turn in (('-135 0', '~-52.774 ~-98.423'), ('-135 0', '~-46.935 ~43.907'), ('33.3 12.7', '~-253.083 ~-57.935'))
+          for kind, tag in (('pig', 'rotpig'), ('armor_stand', 'rotstand'), ('item', 'rotitem'),
+                            ('experience_orb', 'rotororb'), ('arrow', 'rotarrow'))
+          for op in (cmd(f'/rotate @e[type=minecraft:{kind},tag={tag},limit=1] {own}'),
+                     cmd(f'/execute rotated 0 0 run rotate @e[type=minecraft:{kind},tag={tag},limit=1] {turn}'),
+                     cmd(f'/data get entity @e[type=minecraft:{kind},tag={tag},limit=1] Rotation'))],
+        # An absolute yaw with a relative pitch, from a source that looks up or down itself.
+        cmd('/rotate @e[type=minecraft:armor_stand,tag=rotstand,limit=1] 33.3 -88.8'),
+        cmd('/execute rotated 5 17.9 run rotate @e[type=minecraft:armor_stand,tag=rotstand,limit=1] 41.7 ~-9.41'),
+        cmd('/data get entity @e[type=minecraft:armor_stand,tag=rotstand,limit=1] Rotation'),
+        # `/execute at` takes the rotation of an item, an orb and a projectile too.
+        *[op for kind, tag in (('item', 'rotitem'), ('experience_orb', 'rotororb'), ('arrow', 'rotarrow'))
+          for op in (cmd(f'/rotate @e[type=minecraft:{kind},tag={tag},limit=1] 90 -45'),
+                     cmd(f'/execute at @e[type=minecraft:{kind},tag={tag},limit=1] run summon minecraft:marker ^ ^ ^2 {{Tags:["rotat"]}}'),
+                     cmd('/data get entity @e[type=minecraft:marker,tag=rotat,limit=1] Pos'),
+                     cmd('/kill @e[type=minecraft:marker,tag=rotat]'))],
+        # /rotate on the remaining kinds turns the slot each save reads Rotation from.
+        cmd('/summon minecraft:tnt 18.5 230 12.5 {NoGravity:1b,Fuse:10000,Tags:["rottnt"]}'),
+        cmd('/rotate @e[type=minecraft:tnt,tag=rottnt,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:tnt,tag=rottnt,limit=1] Rotation'),
+        cmd('/summon minecraft:falling_block 20.5 230 12.5 {BlockState:{Name:"minecraft:sand"},Time:10000,NoGravity:1b,Tags:["rotfall"]}'),
+        cmd('/rotate @e[type=minecraft:falling_block,tag=rotfall,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:falling_block,tag=rotfall,limit=1] Rotation'),
+        cmd('/summon minecraft:trident 22.5 230 12.5 {NoGravity:1b,inGround:1b,Motion:[0.0d,0.0d,0.0d],Tags:["rottrident"]}'),
+        cmd('/rotate @e[type=minecraft:trident,tag=rottrident,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:trident,tag=rottrident,limit=1] Rotation'),
+        cmd('/summon minecraft:end_crystal 24.5 230 12.5 {Tags:["rotcrystal"]}'),
+        cmd('/rotate @e[type=minecraft:end_crystal,tag=rotcrystal,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:end_crystal,tag=rotcrystal,limit=1] Rotation'),
+        cmd('/summon minecraft:area_effect_cloud 26.5 230 12.5 {Duration:100000,Tags:["rotcloud"]}'),
+        cmd('/rotate @e[type=minecraft:area_effect_cloud,tag=rotcloud,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:area_effect_cloud,tag=rotcloud,limit=1] Rotation'),
+        cmd('/summon minecraft:ominous_item_spawner 28.5 230 12.5 {item:{id:"minecraft:diamond",count:1},spawn_item_after_ticks:1000000,Tags:["rotspawn"]}'),
+        cmd('/rotate @e[type=minecraft:ominous_item_spawner,tag=rotspawn,limit=1] 90 -45'),
+        cmd('/data get entity @e[type=minecraft:ominous_item_spawner,tag=rotspawn,limit=1] Rotation'),
+        # The rotation readers see the turn (paintings, the dragon, rockets and cushions are
+        # covered by the Rust daily test: a painting's saved yaw is its facing's, a dragon
+        # summon loads a fight, and a rocket or cushion does not stay put to be read back).
+        cmd('/execute if entity @e[type=minecraft:tnt,tag=rottnt,y_rotation=90,x_rotation=-45,limit=1]', expect_result=1),
+        cmd('/execute if entity @e[type=minecraft:falling_block,tag=rotfall,y_rotation=90,x_rotation=-45,limit=1]', expect_result=1),
+        cmd('/execute if entity @e[type=minecraft:trident,tag=rottrident,y_rotation=90,x_rotation=-45,limit=1]', expect_result=1),
+        cmd('/execute if entity @e[type=minecraft:end_crystal,tag=rotcrystal,y_rotation=90,x_rotation=-45,limit=1]', expect_result=1),
+        cmd('/execute if entity @e[type=minecraft:area_effect_cloud,tag=rotcloud,y_rotation=90,x_rotation=-45,limit=1]', expect_result=1),
+        cmd('/execute if entity @e[type=minecraft:ominous_item_spawner,tag=rotspawn,y_rotation=90,x_rotation=-45,limit=1]', expect_result=1),
+        cmd('/execute as @e[type=minecraft:tnt,tag=rottnt,limit=1] at @s run rotate @s ~ ~'),
+        cmd('/data get entity @e[type=minecraft:tnt,tag=rottnt,limit=1] Rotation'),
+        cmd('/kill @e[tag=rotstand]'),
+        cmd('/kill @e[tag=rotitem]'),
+        cmd('/kill @e[tag=rotpig]'),
+        cmd('/kill @e[tag=rotororb]'),
+        cmd('/kill @e[tag=rotarrow]'),
+        cmd('/kill @e[tag=rottnt]'),
+        cmd('/kill @e[tag=rotfall]'),
+        cmd('/kill @e[tag=rottrident]'),
+        cmd('/kill @e[tag=rotcrystal]'),
+        cmd('/kill @e[tag=rotcloud]'),
+        cmd('/kill @e[tag=rotspawn]'),
         cmd('/tp @s 8.5 230 8.5 0 0'),
         cmd('/locate biome minecraft:plains'),
         cmd('/locate biome #minecraft:is_ocean'),
@@ -2795,21 +3138,102 @@ def progression():
 
 
 def advancement_reward_fixtures(group_names):
+    # Every selected group's advancements, so a run of several groups installs all of them.
+    fixtures = {}
+    if 'projectile nbt predicates' in group_names:
+        def hit(trigger, conditions):
+            return {'criteria': {'hit': {'trigger': trigger, 'conditions': conditions}}}
+        def target(item):
+            return hit('minecraft:target_hit', {'projectile': {
+                'type': 'minecraft:entity_properties', 'entity': 'this',
+                'predicate': {'minecraft:nbt': '{Item:{id:"minecraft:%s"}}' % item}}})
+        def arrow(nbt):
+            return hit('minecraft:player_hurt_entity', {'damage': {'type': {'direct_entity': {
+                'minecraft:entity_type': 'minecraft:arrow', 'minecraft:nbt': nbt}}}})
+        def struck(nbt):
+            return hit('minecraft:target_hit', {'projectile': {
+                'type': 'minecraft:entity_properties', 'entity': 'this', 'predicate': {'minecraft:nbt': nbt}}})
+        def kill(nbt):
+            return hit('minecraft:player_killed_entity', {'killing_blow': {'direct_entity': {
+                'minecraft:entity_type': 'minecraft:arrow', 'minecraft:nbt': nbt}}})
+        fixtures.update({'h24865:snow_target': target('snowball'), 'h24865:egg_target': target('egg'),
+                         'h24865:crit': arrow('{crit:1b}'), 'h24865:pick2': arrow('{pickup:2b}'),
+                         'h24865:crit_target': struck('{crit:1b,inGround:0b}'),
+                         'h24865:stuck_target': struck('{inGround:1b}'),
+                         'h24865:rider_target': struck('{Passengers:[{id:"minecraft:armor_stand"}]}'),
+                         'h24865:crit_kill': kill('{crit:1b}'), 'h24865:plain_kill': kill('{crit:0b}'),
+                         'h24865:damage_kill': kill('{pickup:2b}')})
+    if 'projectile hurts player' in group_names:
+        try:
+            from .command_exec_groups import projectile_hurts_player
+        except ImportError:
+            from command_exec_groups import projectile_hurts_player
+        fixtures.update(projectile_hurts_player.advancements())
+    if 'mob click advancements' in group_names:
+        try:
+            from .command_exec_groups import mob_click_advancements
+        except ImportError:
+            from command_exec_groups import mob_click_advancements
+        fixtures.update(mob_click_advancements.advancements())
+    if 'inventory changed components' in group_names:
+        def sword(predicates):
+            return {'criteria': {'held': {'trigger': 'minecraft:inventory_changed', 'conditions': {
+                'items': [{'items': 'minecraft:iron_sword', 'predicates': predicates}]}}}}
+        fixtures.update({'h24861:worn': sword({'minecraft:damage': {'damage': 5}}),
+                         'h24861:sharp': sword({'minecraft:enchantments': [{'enchantments': 'minecraft:sharpness'}]}),
+                         'h24861:smite': sword({'minecraft:enchantments': [{'enchantments': 'minecraft:smite'}]})})
+        for name, remaining in [('worn', 95), ('new', 100)]:
+            damage = {'minecraft:damage': {'damage': 5, 'durability': remaining}}
+            fixtures[f'h28906:{name}'] = sword(damage)
+            nested = {'items': 'minecraft:iron_sword', 'predicates': damage}
+            box = {'items': 'minecraft:shulker_box', 'predicates': {
+                'minecraft:container': {'items': {'contains': [nested]}}}}
+            fixtures[f'h28906:box_{name}'] = {'criteria': {'held': {
+                'trigger': 'minecraft:inventory_changed', 'conditions': {'items': [box]}}}}
+        for name, potion in [('short', 'swiftness'), ('full', 'minecraft:swiftness'), ('wrong', 'poison')]:
+            nested = {'items': 'minecraft:potion', 'components': {'minecraft:potion_contents': potion}}
+            box = {'items': 'minecraft:shulker_box', 'predicates': {
+                'minecraft:container': {'items': {'contains': [nested]}}}}
+            fixtures[f'h28906:potion_{name}'] = {'criteria': {'held': {
+                'trigger': 'minecraft:inventory_changed', 'conditions': {'items': [box]}}}}
+        fixtures['h12904:both'] = {'criteria': {'held': {'trigger': 'minecraft:inventory_changed',
+            'conditions': {'items': [{'items': 'minecraft:iron_sword'}, {'items': 'minecraft:stone'}]}}}}
+        fixtures['h12904:helmet'] = {'criteria': {'held': {'trigger': 'minecraft:inventory_changed',
+            'conditions': {'items': [{'items': 'minecraft:iron_helmet'}]}}}}
     if 'crafting recipe priority' in group_names:
-        return {f'h295:{name}': {'criteria': {'crafted': {
-                    'trigger': 'minecraft:crafter_recipe_crafted', 'conditions': {'recipes': recipe}}}}
-                for name, recipe in [('custom_crafted', 'parity:aaa_star'), ('wrong_recipe', 'parity:zzz_star')]}
-    if 'advancement reward functions' not in group_names:
-        return {}
-    def advancement(function=None):
-        value = {'criteria': {'never': {'trigger': 'minecraft:impossible'}}}
-        if function is not None:
-            value['rewards'] = {'function': function}
-        return value
-    return {'h291:reward': advancement('h291:reward'),
-            'h291:no_function': advancement(),
-            'h291:missing_function': advancement('h291:missing'),
-            'h291:alias': advancement('h291_alias')}
+        fixtures.update({f'h295:{name}': {'criteria': {'crafted': {
+                             'trigger': 'minecraft:crafter_recipe_crafted', 'conditions': {'recipes': recipe}}}}
+                         for name, recipe in [('custom_crafted', 'parity:aaa_star'), ('wrong_recipe', 'parity:zzz_star')]})
+        # `ingredients` take a stack each, from the grid before the craft uses it up (#28909).
+        fixtures.update({f'h28909:{name}': {'criteria': {'crafted': {
+                             'trigger': 'minecraft:crafter_recipe_crafted', 'conditions': {
+                                 'recipes': 'parity:aaa_star',
+                                 'ingredients': [{'items': 'minecraft:' + item, 'count': 1} for item in items]}}}}
+                         for name, items in [('both', ['blue_dye', 'gunpowder']), ('absent', ['diamond']),
+                                             ('twice', ['gunpowder', 'gunpowder'])]})
+    if 'advancement player conditions' in group_names:
+        def entity_test(predicate):
+            return {'type': 'minecraft:entity_properties', 'entity': 'this', 'predicate': predicate}
+        for trigger in ('placed_block', 'item_used_on_block', 'recipe_unlocked'):
+            for kind in ('player', 'pig'):
+                conditions = {'player': entity_test({'minecraft:entity_type': 'minecraft:' + kind})}
+                if trigger == 'recipe_unlocked':
+                    conditions['recipes'] = ['minecraft:stick'] if kind == 'player' else 'minecraft:stick'
+                else:
+                    conditions['location'] = entity_test({'minecraft:distance': {'horizontal': {'min': 1.9}}})
+                fixtures[f'h28916:{trigger}_{kind}'] = {'criteria': {'event': {
+                    'trigger': 'minecraft:' + trigger, 'conditions': conditions}}}
+    if 'advancement reward functions' in group_names:
+        def advancement(function=None):
+            value = {'criteria': {'never': {'trigger': 'minecraft:impossible'}}}
+            if function is not None:
+                value['rewards'] = {'function': function}
+            return value
+        fixtures.update({'h291:reward': advancement('h291:reward'),
+                         'h291:no_function': advancement(),
+                         'h291:missing_function': advancement('h291:missing'),
+                         'h291:alias': advancement('h291_alias')})
+    return fixtures
 
 
 def function_return_fixtures(group_names):
@@ -3348,6 +3772,15 @@ def end_clock_commands():
             # End pause/rate operations must leave the Overworld state alone.
             cmd('/time pause'), cmd('/time pause'), cmd('/time resume'),
             cmd('/time rate 2'), cmd('/time rate 2'), cmd('/time rate 1'),
+            # The shipped early_game timeline does not repeat. queryTimelineTicks
+            # prints all its ticks, but wraps the command result modulo Integer.MAX_VALUE.
+            cmd('/time of minecraft:overworld set 2147483647t', expect_result=2147483647),
+            cmd('/time of minecraft:overworld query minecraft:early_game', expect_result=0),
+            cmd('/time of minecraft:overworld add 1t', expect_result=1),
+            cmd('/time of minecraft:overworld query minecraft:early_game', expect_result=1),
+            cmd('/time of minecraft:overworld query minecraft:day', expect_result=11648),
+            cmd('/time of minecraft:overworld query minecraft:day repetition', expect_result=89478),
+            cmd('/time of minecraft:overworld set 30000', expect_result=30000),
             cmd('/time set day'), cmd('/time query minecraft:day'),
             *setup('/execute store result score elapsed audit_time run time query gametime',
                    '/scoreboard players operation elapsed audit_time -= before audit_time'),
@@ -3482,8 +3915,8 @@ def summoned_dragon_hovers():
         ops += [{'op': 'tick', 'n': 20},
                 cmd(f'/data get entity {dragon} DragonPhase'),
                 *[cmd(f'/data get entity {dragon} Pos[{i}] 100') for i in range(3)]]
-    # DragonHoverPhase.getFlySpeed is 1: a hovering dragon thrown upwards climbs back to its
-    # target at up to 0.01 a tick (ydd / horizontal distance clamped to the fly speed).
+    # Once the dragon moves horizontally, DragonHoverPhase.getFlySpeed caps the vertical
+    # slope at 1. EnderDragon.aiStep adds a tenth of that slope to the vertical velocity.
     rise = '@e[tag=hover_rise,limit=1]'
     ops += setup('/kill @e[tag=hover_dragon]',
                  '/summon ender_dragon 16.5 160 16.5 {Tags:["hover_rise"],DragonPhase:10,Motion:[0.0d,0.5d,0.0d]}')
@@ -4461,24 +4894,36 @@ def marker_data_mutation():
     ops += setup('/kill @e[type=minecraft:pig]')
     ops += [cmd('/summon pig 10.5 200 10.5 {UUID:[I;0,0,0,2],NoAI:1b,NoGravity:1b}', expect_result=1)]
     ops += names(pig)
+    # An empty final selector changes nothing. The same selector as a parent is a path error.
+    ops += [cmd(f'/data modify entity {pig} fz.a[0] prepend value [I;1,2]'),
+            cmd(f'/data modify entity {pig} fz.a[0].b prepend value [I;1,2]')]
     ops += stored(f'data modify entity {pig} Pos set value [10.25d,201d,11.75d]', 1)
     ops += stored(f'data get entity {pig} Pos', 3)
     ops += [cmd('/execute if entity @e[type=pig]', expect_result=1),
             cmd(f'/kill {marker}', expect_result=1), cmd(f'/kill {pig}', expect_result=1)]
     return ops + setup(f'/scoreboard objectives remove {objective}', '/forceload remove 0 0')
 def recipe_special_arguments():
-    """Recipe commands reject specials before book mutation; displays still count (#8883)."""
+    """Recipe commands reject specials before book mutation and count displays (#8883, #31731)."""
     objective = 'recipe_result'
     ops = setup(f'/scoreboard objectives add {objective} dummy', '/recipe take @s *')
     ops.append(cmd('/execute if entity @s[type=player]', expect_result=1))
 
     def recipe(verb, recipe_id, expected):
+        call = cmd(f'/execute store result score result {objective} '
+                   f'store success score success {objective} run recipe {verb} @s {recipe_id}')
+        if expected is None:
+            # ResourceArgument.parse fails before execute installs either store.
+            call['expect_values'] = []
+            result = success = -99
+        else:
+            # A registered special fails in getLearnableRecipe with a failure callback.
+            call['expect_callback'] = [expected > 0, expected]
+            result, success = expected, int(expected > 0)
         return setup(f'/scoreboard players set result {objective} -99',
                      f'/scoreboard players set success {objective} -99') + [
-            cmd(f'/execute store result score result {objective} '
-                f'store success score success {objective} run recipe {verb} @s {recipe_id}'),
-            cmd(f'/scoreboard players get result {objective}', expect_result=expected),
-            cmd(f'/scoreboard players get success {objective}', expect_result=int(expected > 0))]
+            call,
+            cmd(f'/scoreboard players get result {objective}', expect_result=result),
+            cmd(f'/scoreboard players get success {objective}', expect_result=success)]
 
     for recipe_id, displays in [('minecraft:crafting_table', 1),
                                 ('minecraft:leather_helmet_dyed', 1),
@@ -4487,18 +4932,15 @@ def recipe_special_arguments():
             ops += recipe(verb, recipe_id, expected)
     special = ['black_banner_duplicate', 'book_cloning', 'decorated_pot',
                'firework_rocket', 'repair_item', 'shield_decoration']
-    invalid = special + ['h206_no_such_recipe', 'lingering_potion_awkward_blaze_powder']
-    for recipe_id in invalid:
-        for verb in ('give', 'take'):
-            ops += recipe(verb, 'minecraft:' + recipe_id, 0)
-    ops += recipe('give', '*', 1746)
-    ops += recipe('give', '*', 0)
-    # Explicit argument rejection is independent of whether the book is empty or full.
-    for recipe_id in invalid:
-        for verb in ('give', 'take'):
-            ops += recipe(verb, 'minecraft:' + recipe_id, 0)
-    ops += recipe('take', '*', 1746)
-    ops += recipe('take', '*', 0)
+    missing = ['h206_no_such_recipe', 'lingering_potion_awkward_blaze_powder']
+    invalid = [(name, 0) for name in special] + [(name, None) for name in missing]
+    # Reject both kinds with an empty book and again with all 26.4.1 displays unlocked.
+    for wildcard in ('give', 'take'):
+        for recipe_id, expected in invalid:
+            for verb in ('give', 'take'):
+                ops += recipe(verb, 'minecraft:' + recipe_id, expected)
+        ops += recipe(wildcard, '*', 1798)
+        ops += recipe(wildcard, '*', 0)
     return ops + setup(f'/scoreboard objectives remove {objective}')
 def mob_effect_update_result():
     """EffectCommands counts active/visibility updates, without advancing effect clocks (#8862)."""
@@ -5076,6 +5518,93 @@ def mob_partial_block_suffocation():
 
 
 
+def mob_attribute_reload():
+    """An existing AttributeMap survives EntityDataAccessor.setData (#31733)."""
+    target = '@e[tag=reload_health,limit=1]'
+    name = 'minecraft:max_health'
+    read = f'/attribute {target} {name}'
+    edit = f'/data merge entity {target} '
+    return [
+        cmd('/summon cow 2.5 200 2.5 {NoAI:1b,NoGravity:1b,Tags:["reload_health"],'
+            'attributes:[{id:"minecraft:max_health",base:2.0d,modifiers:['
+            '{id:"test:wide",amount:0.5d,operation:"add_multiplied_base"}]}]}', expect_result=1),
+        cmd(f'{read} get 100', expect_result=300),
+        cmd(edit + '{attributes:[{id:"minecraft:max_health",base:4.0d}],Health:7.0f}', expect_result=1),
+        cmd(f'{read} base get 100', expect_result=400),
+        cmd(f'{read} modifier value get test:wide 100', expect_result=50),
+        cmd(f'/data get entity {target} Health 100', expect_result=600),
+        cmd(f'/data remove entity {target} attributes', expect_result=1),
+        cmd(f'{read} get 100', expect_result=600),
+        # The old operation still contributes to the value. Only the current
+        # modifier can be looked up or removed by id.
+        cmd(edit + '{attributes:[{id:"minecraft:max_health",base:4.0d,modifiers:['
+            '{id:"test:wide",amount:0.25d,operation:"add_value"}]}]}', expect_result=1),
+        cmd(f'{read} modifier value get test:wide 100', expect_result=25),
+        cmd(f'{read} get 1000', expect_result=6375),
+        cmd(f'{read} modifier remove test:wide', expect_result=1),
+        cmd(edit + '{Silent:1b}', expect_result=1),
+        cmd(f'{read} get 100', expect_result=600),
+        cmd(f'/data get entity {target} attributes[{{id:"{name}"}}]'),
+        cmd(f'/kill {target}', expect_result=1),
+    ]
+
+
+def mob_attribute_bounds():
+    """RangedAttribute clamps the computed value after applying modifiers."""
+    t = '@e[tag=bounds_probe,limit=1]'
+    read = f'/attribute {t} '
+    return [
+        cmd('/summon cow 2.5 200 2.5 {NoAI:1b,NoGravity:1b,Tags:["bounds_probe"],'
+            'attributes:[{id:"minecraft:max_health",base:0.4d},'
+            '{id:"minecraft:scale",base:21.0d}]}', expect_result=1),
+        cmd(read + 'max_health base get 1000', expect_result=400),
+        cmd(read + 'max_health get 1000', expect_result=1000),
+        cmd(read + 'scale base get', expect_result=21),
+        cmd(read + 'scale get', expect_result=16),
+        cmd(read + 'max_health modifier add test:bonus 1.0 add_value', expect_result=1),
+        cmd(read + 'max_health get 1000', expect_result=1400),
+        cmd(read + 'scale modifier add test:offset -10.0 add_value', expect_result=1),
+        cmd(f'/data merge entity {t} {{Silent:1b}}', expect_result=1),
+        cmd(read + 'scale get', expect_result=11),
+        cmd(read + 'max_health base get 1000', expect_result=400),
+        cmd(f'/data merge entity {t} ' + '{attributes:[{id:"minecraft:scale",base:19.0d}]}', expect_result=1),
+        cmd(read + 'scale get', expect_result=9),
+        cmd(f'/kill {t}', expect_result=1),
+    ]
+
+
+def mob_attribute_snapshots():
+    """A query sees the current instance, including after equipment and NBT edits."""
+    t = '@e[tag=snapshot_probe,limit=1]'
+    spawn = '/summon cow 2.5 200 2.5 {NoAI:1b,NoGravity:1b,Tags:["snapshot_probe"]'
+    return [
+        cmd(spawn + '}', expect_result=1),
+        cmd(f'/item replace entity {t} weapon.mainhand with stick[attribute_modifiers=['
+            '{type:"minecraft:scale",id:"test:item",amount:1.0d,operation:"add_value",slot:"mainhand"}]]'),
+        {'op': 'tick', 'n': 3},
+        cmd(f'/attribute {t} scale get', expect_result=2),
+        cmd(f'/item replace entity {t} weapon.mainhand with air'),
+        {'op': 'tick', 'n': 3},
+        cmd(f'/attribute {t} max_health base set 15'),
+        cmd(f'/attribute {t} scale get', expect_result=1),
+        cmd(f'/attribute {t} scale modifier add test:item 2 add_value', expect_result=1),
+        cmd(f'/attribute {t} scale get', expect_result=3),
+        cmd(f'/kill {t}', expect_result=1),
+        # These three ids collide. Rehashing before summing changes the result.
+        cmd(spawn + ',attributes:[{id:"minecraft:scale",base:1.0d,modifiers:['
+            '{id:"test:8",amount:1.0e16d,operation:"add_value"},'
+            '{id:"test:10",amount:-1.0e16d,operation:"add_value"},'
+            '{id:"test:31",amount:1.0d,operation:"add_value"}]},'
+            '{id:"minecraft:movement_speed",base:0.5d}]}', expect_result=1),
+        cmd(f'/attribute {t} scale get 1000', expect_result=2000),
+        cmd(f'/data merge entity {t} ' + '{attributes:[{id:"minecraft:scale",base:2.0d}]}'),
+        cmd(f'/attribute {t} scale get 1000', expect_result=4000),
+        cmd(f'/attribute {t} movement_speed base get 100', expect_result=50),
+        cmd(f'/data get entity {t} attributes[{{id:"minecraft:movement_speed"}}].base 100', expect_result=50),
+        cmd(f'/kill {t}', expect_result=1),
+    ]
+
+
 def mob_baby_attribute_reads():
     """Effective/transient command reads, with raw-base and permanent controls."""
     ops = setup('/fill 0 199 0 6 199 6 stone', '/scoreboard objectives add h227 dummy',
@@ -5364,9 +5893,11 @@ def stand_saved_fall():
                 ops.append(cmd(f'/execute if data entity {uuid} {{NoGravity:1b,Pos:[{x}d,205d,4.5d],Motion:[0d,0d,0d],fall_distance:0d}}', expect_result=1))
             else:
                 ops.append(cmd(f'/execute unless data entity {uuid} {{NoGravity:1b}}', expect_result=1))
-                # Independently measured on Java 26.3; the suffix also checks Double type.
-                distance = {0: '0.0', 1: '0.0', 2: '0.07840000092983246',
-                            3: '0.23363199830055237', 5: '0.7684761881828308'}[ticks]
+                # 26.4: gravity/drag and fallDistance accumulation are double
+                # (travelInAir doubles, fallDistance is a double field), so the
+                # one-tick-lagged descent sums differ from 26.3's float values.
+                distance = {0: '0.0', 1: '0.0', 2: '0.07840000152589255',
+                            3: '0.2336320060424839', 5: '0.7684762024129839'}[ticks]
                 ops.append(cmd(f'/execute if data entity {uuid} {{fall_distance:{distance}d}}', expect_result=1))
             full = cmd(f'/data get entity {uuid}', record=False)
             full['trace'] = True
@@ -5598,6 +6129,51 @@ def sulfur_cube_size_attributes():
     return ops
 
 
+def sulfur_cube_pickup_reach():
+    """Mob.aiStep queries item boxes, including a wool item whose centre is outside."""
+    ops = setup(
+        '/gamerule mob_griefing true',
+        '/forceload add 0 0 15 15',
+        '/fill 0 209 0 15 209 15 minecraft:stone',
+    )
+    cases = [
+        ('edge', 2.5, 3.5, 1.55, True),
+        ('outside', 8.5, 3.5, 1.75, False),
+        ('near', 2.5, 10.5, 0.75, True),
+    ]
+    for tag, x, z, gap, _ in cases:
+        ops.extend(setup(
+            f'/summon minecraft:sulfur_cube {x:.2f} 210 {z:.2f} '
+            f'{{NoAI:1b,NoGravity:1b,Size:1,PersistenceRequired:1b,Tags:["pickup_cube_{tag}"]}}',
+            f'/summon minecraft:item {x + gap:.2f} 210 {z:.2f} '
+            f'{{NoGravity:1b,PickupDelay:0s,Item:{{id:"minecraft:white_wool",count:1}},Tags:["pickup_wool_{tag}"]}}',
+        ))
+    # The edge cube has a closer item above its pickup box. The near
+    # cube has a second, closer item that comes later in the query.
+    ops += setup(
+        '/summon minecraft:item 2.5 211.25 3.5 '
+        '{NoGravity:1b,PickupDelay:0s,Item:{id:"minecraft:red_wool",count:1},Tags:["pickup_above"]}',
+        '/summon minecraft:item 2.75 210 10.5 '
+        '{NoGravity:1b,PickupDelay:0s,Item:{id:"minecraft:red_wool",count:1},Tags:["pickup_later"]}',
+    )
+    ops.append({'op': 'tick', 'n': 5})
+    for tag, _, _, _, swallowed in cases:
+        body = 'if' if swallowed else 'unless'
+        item = 'unless' if swallowed else 'if'
+        ops += [
+            cmd(f'/execute {body} data entity @e[tag=pickup_cube_{tag},limit=1] equipment.body',
+                expect_result=1),
+            cmd(f'/execute {item} entity @e[type=minecraft:item,tag=pickup_wool_{tag}]',
+                expect_result=1),
+        ]
+    ops += [
+        cmd('/execute if entity @e[type=minecraft:item,tag=pickup_above]', expect_result=1),
+        cmd('/execute if entity @e[type=minecraft:item,tag=pickup_later]', expect_result=1),
+    ]
+    ops += setup('/fill 0 209 0 15 209 15 minecraft:air', '/forceload remove 0 0 15 15')
+    return ops
+
+
 def sulfur_cube_size_ticks():
     # SulfurCube.ageBoundaryReached grows a cube to size 2 only where setAge crosses
     # the baby boundary (#14916). Cubes with their AI on: an adult loaded at size 1
@@ -5686,6 +6262,11 @@ def numeric_array_edits(include_storage_side_effects=False):
             if value != '"bad"' or include_storage_side_effects:
                 modify(initial, f'value[] set value {value}', 0 if value == '"bad"' else 2)
         modify(initial, 'value[0] set value 1.0f')
+        if kind == 'B':
+            # ByteArrayTag.setTag uses NumericTag.byteValue: floats saturate into
+            # [-128, 127] while integral tags keep their low byte (258 -> 2).
+            for value in ('256.0d', '-300.5f', '258'):
+                modify(initial, f'value[0] set value {value}', 1)
         modify(initial, 'value[] set value 1', 1 if kind == 'I' else 2)
         # AllElementsNode's empty collection branch returns 1 even on rejection.
         modify(empty, 'value[] set value "bad"')
@@ -6310,6 +6891,24 @@ def item_count_predicate_cases():
     return cases(cmd)
 
 
+def item_override_empty_source():
+    """An override with no source slots clears the target; replace and fill require source slots."""
+    target, stone = '7207 200 6251', '7208 200 6251'
+    source = '@e[type=pig,tag=empty_override_source,limit=1]'
+    return [*setup('/forceload add 7207 6251'),
+            {'op': 'wait_chunks', 'chunks': [[450, 390]]},
+            *setup(f'/setblock {target} chest{{Items:[{{Slot:0b,id:"minecraft:stone",count:2}}]}}',
+                   f'/setblock {stone} stone',
+                   '/summon pig 7209.5 200 6251.5 {NoAI:1b,NoGravity:1b,Tags:["empty_override_source"]}'),
+            cmd(f'/item replace block {target} container.0 from entity {source} container.0'),
+            cmd(f'/item fill block {target} container.0 from entity {source} container.0'),
+            cmd(f'/item override block {target} container.0 from block {stone} container.0'),
+            cmd(f'/execute if items block {target} container.0 minecraft:stone', expect_result=2),
+            cmd(f'/item override block {stone} container.0 from entity {source} container.0'),
+            cmd(f'/item override block {target} container.0 from entity {source} container.0', expect_result=1),
+            cmd(f'/execute unless items block {target} container.0 *', expect_result=1)]
+
+
 def structured_item_slots():
     range3 = '{type:"minecraft:slot_range",slots:"container.3"}'
     range5 = '{type:"minecraft:slot_range",slots:"container.5"}'
@@ -6344,6 +6943,14 @@ def structured_item_slots():
     ops += [cmd('/item fill entity @e[tag=h247,sort=nearest] ' + feet + ' with iron_boots')]
     for i in (1, 2):
         ops += [cmd(f'/execute if items entity 000000f7-0000-0000-0000-{i:012x} armor.feet iron_boots')]
+    # Every limit counts on its own, and one inside a filter counts before the filter.
+    one = '{type:"minecraft:limit_slots",limit:1,slot_source:' + all_slots + '}'
+    after = '{type:"minecraft:filtered",item_filter:{items:"minecraft:apple"},slot_source:' + limit + '}'
+    ops += clear() + [cmd('/item fill block 4 200 4 [' + one + ',' + limit + '] with gold_ingot')] + state()
+    ops += clear() + setup('/item replace block 4 200 4 container.1 with apple',
+                           '/item replace block 4 200 4 container.2 with apple')
+    ops += [cmd('/item fill block 4 200 4 ' + after + ' with emerald')] + state()
+    ops += [cmd('/item modify block 4 200 4 ' + after + ' {type:"minecraft:set_count",count:3}')] + state()
     # Named controls and composition boundaries; all expected replies come
     # from the same fresh official server, including rejection callbacks.
     ops += clear() + [cmd('/item fill block 4 200 4 container.3 with apple'),
@@ -6917,7 +7524,8 @@ def crafting_recipe_priority(world=True):
     if world:
         # Open-air ejection exercises the existing trigger route, independently
         # of insertion into a chest. The wrong recipe is a negative control.
-        for advancement in ['h295:custom_crafted', 'h295:wrong_recipe']:
+        for advancement in ['h295:custom_crafted', 'h295:wrong_recipe', 'h28909:both', 'h28909:absent',
+                            'h28909:twice']:
             ops += [cmd('/advancement grant @s only ' + advancement, expect_result=1),
                     cmd('/advancement revoke @s only ' + advancement, expect_result=1),
                     cmd('/execute unless entity @s[advancements={' + advancement + '=true}]', expect_result=1)]
@@ -6940,13 +7548,137 @@ def crafting_recipe_priority(world=True):
                 cmd('/execute unless data block 4 200 4 Items[]', expect_result=1),
                 cmd('/execute if entity @e[type=item,nbt={Item:{id:"minecraft:diamond",count:1}}]', expect_result=1),
                 cmd('/execute if entity @s[advancements={h295:custom_crafted=true}]', expect_result=1),
-                cmd('/execute unless entity @s[advancements={h295:wrong_recipe=true}]', expect_result=1)]
+                cmd('/execute unless entity @s[advancements={h295:wrong_recipe=true}]', expect_result=1),
+                cmd('/execute if entity @s[advancements={h28909:both=true}]', expect_result=1),
+                cmd('/execute unless entity @s[advancements={h28909:absent=true}]', expect_result=1),
+                cmd('/execute unless entity @s[advancements={h28909:twice=true}]', expect_result=1)]
         ops += setup('/execute store result score elapsed recipe_order run time query gametime',
                      '/scoreboard players operation elapsed recipe_order -= start recipe_order')
         ops += [cmd('/scoreboard players get elapsed recipe_order', expect_result=10)]
     ops += setup('/execute store success score identity_changed recipe_order run data modify storage h295:identity uuid set from entity @s UUID')
     ops += [cmd('/scoreboard players get identity_changed recipe_order', expect_result=0)]
     return ops + setup('/setblock 4 200 5 air', '/scoreboard objectives remove recipe_order')
+
+
+def projectile_nbt_predicates():
+    """`EntityNbtPredicate` on a projectile: `NbtPredicate.getEntityTagToCompare` is its `saveWithoutId`, so
+    `target_hit`'s projectile and `player_hurt_entity`'s direct entity can be told apart by their saved data
+    (#24865). The player's own snowball and arrow (Owner is the harness player); the egg and `pickup:2b`
+    criteria are the negative controls. A target block sees an arrow before `AbstractArrow.onHitBlock` sticks it:
+    still crit and not in the ground (`inGround:1b` the negative control). A snowball's compound carries its rider
+    as it lands, and `player_killed_entity`'s killing blow is the killing arrow's compound (`crit:0b` the negative
+    control). `/damage … by` an arrow gives the kill that arrow's compound."""
+    owner = '[I;-1608632253,-450807400,-1786055591,-2146546415]'
+    def granted(advancement, done):
+        sign = 'if' if done else 'unless'
+        return cmd(f'/execute {sign} entity @s[advancements={{{advancement}=true}}]', expect_result=1)
+    names = ('h24865:snow_target', 'h24865:egg_target', 'h24865:crit', 'h24865:pick2', 'h24865:crit_target',
+             'h24865:stuck_target', 'h24865:rider_target', 'h24865:crit_kill', 'h24865:plain_kill',
+             'h24865:damage_kill')
+    ops = setup(*('/advancement revoke @s only ' + name for name in names), '/setblock 6 210 4 minecraft:target')
+    ops += [cmd(f'/summon minecraft:snowball 4.5 210.5 4.5 {{NoGravity:1b,Motion:[1.0d,0d,0d],Owner:{owner}}}'),
+            {'op': 'tick', 'n': 3},
+            granted('h24865:snow_target', True), granted('h24865:egg_target', False)]
+    ops += setup('/summon minecraft:zombie 6.5 210 8.5 {NoAI:1b,NoGravity:1b}')
+    ops += [cmd('/summon minecraft:arrow 4.5 210.9 8.5 {NoGravity:1b,HasBeenShot:1b,crit:1b,pickup:1b,'
+                f'Motion:[1.5d,0d,0d],Owner:{owner}}}'),
+            {'op': 'tick', 'n': 3},
+            granted('h24865:crit', True), granted('h24865:pick2', False)]
+    ops += [cmd('/summon minecraft:arrow 4.5 210.5 4.5 {NoGravity:1b,HasBeenShot:1b,crit:1b,'
+                f'Motion:[1.0d,0d,0d],Owner:{owner}}}'),
+            {'op': 'tick', 'n': 3},
+            granted('h24865:crit_target', True), granted('h24865:stuck_target', False)]
+    ops += [cmd('/summon minecraft:snowball 4.5 210.5 4.5 {NoGravity:1b,Motion:[1.0d,0d,0d],'
+                f'Owner:{owner},Passengers:[{{id:"minecraft:armor_stand",Marker:1b,NoGravity:1b}}]}}'),
+            {'op': 'tick', 'n': 3},
+            granted('h24865:rider_target', True)]
+    ops += setup('/summon minecraft:zombie 6.5 210 12.5 {NoAI:1b,NoGravity:1b,Health:1f}')
+    ops += [cmd('/summon minecraft:arrow 4.5 210.9 12.5 {NoGravity:1b,HasBeenShot:1b,crit:1b,'
+                f'Motion:[1.5d,0d,0d],Owner:{owner}}}'),
+            {'op': 'tick', 'n': 8},
+            granted('h24865:crit_kill', True), granted('h24865:plain_kill', False)]
+    ops += setup('/summon minecraft:zombie 6.5 210 16.5 {NoAI:1b,NoGravity:1b,Health:1f}',
+                 '/summon minecraft:arrow 2.5 215.5 16.5 {NoGravity:1b,pickup:2b,Tags:["h24865_by"]}')
+    ops += [cmd('/damage @e[type=minecraft:zombie,x=6.5,y=210,z=16.5,distance=..1,limit=1] 5 minecraft:arrow '
+                'by @e[type=minecraft:arrow,tag=h24865_by,limit=1] from @s'),
+            {'op': 'tick', 'n': 3},
+            granted('h24865:damage_kill', True)]
+    return ops + setup('/kill @e[type=!player]', '/setblock 6 210 4 air')
+
+
+def inventory_changed_components():
+    """`InventoryChangeTrigger` through `AbstractContainerMenu.triggerSlotListeners`: a slot whose stack no longer
+    `ItemStack.matches` fires, so a change of the damage alone, or of a component alone, is checked again (#24861).
+    The smite criterion is the negative control."""
+    def granted(advancement, done):
+        sign = 'if' if done else 'unless'
+        return cmd(f'/execute {sign} entity @s[advancements={{{advancement}=true}}]', expect_result=1)
+    ops = setup('/tp @s 8.5 230 8.5 0 0', '/clear @s')
+    for advancement in ('h24861:worn', 'h24861:sharp', 'h24861:smite'):
+        ops += setup('/advancement revoke @s only ' + advancement)
+    steps = [('iron_sword', False, False),
+             ('iron_sword[damage=5]', True, False),
+             ('iron_sword[damage=5,enchantments={sharpness:1}]', True, True)]
+    for stack, worn, sharp in steps:
+        ops += [cmd('/item replace entity @s hotbar.0 with ' + stack), {'op': 'tick', 'n': 2},
+                cmd('/execute if items entity @s hotbar.0 minecraft:iron_sword', expect_result=1),
+                granted('h24861:worn', worn), granted('h24861:sharp', sharp), granted('h24861:smite', False)]
+    # A single predicate sees only the changed stack, multiple predicates see the inventory.
+    ops += setup('/item replace entity @s hotbar.1 with stone')
+    ops += [{'op': 'tick', 'n': 2}, granted('h12904:both', True)]
+    ops += setup('/advancement revoke @s only h24861:worn', '/advancement revoke @s only h12904:both')
+    ops += [cmd('/item replace entity @s hotbar.2 with dirt'), {'op': 'tick', 'n': 2},
+            granted('h24861:worn', False), granted('h12904:both', True),
+            cmd('/item replace entity @s hotbar.3 with iron_sword[damage=5]'), {'op': 'tick', 'n': 2},
+            granted('h24861:worn', True)]
+    # The same worn sword in a player slot and in a box. Both predicates agree on damage,
+    # only one agrees on durability (#28906).
+    for name in ('worn', 'new', 'box_worn', 'box_new'):
+        ops += setup('/advancement revoke @s only h28906:' + name)
+    ops += [cmd('/item replace entity @s hotbar.4 with iron_sword[max_damage=100,damage=5]', expect_result=1),
+            {'op': 'tick', 'n': 2}, granted('h28906:worn', True), granted('h28906:new', False),
+            cmd('/item replace entity @s hotbar.5 with shulker_box[container=[{slot:0,item:{id:"minecraft:iron_sword",'
+                'count:1,components:{"minecraft:max_damage":100,"minecraft:damage":5}}}]]', expect_result=1),
+            {'op': 'tick', 'n': 2}, granted('h28906:box_worn', True), granted('h28906:box_new', False)]
+    # The potion inside the box uses the compound form. Both spellings of its ID must match.
+    for name in ('short', 'full', 'wrong'):
+        ops += setup('/advancement revoke @s only h28906:potion_' + name)
+    ops += [cmd('/item replace entity @s hotbar.5 with shulker_box[container=[{slot:0,item:{id:"minecraft:potion",'
+                'count:1,components:{"minecraft:potion_contents":{potion:"minecraft:swiftness"}}}}]]', expect_result=1),
+            {'op': 'tick', 'n': 2}, granted('h28906:potion_short', True), granted('h28906:potion_full', True),
+            granted('h28906:potion_wrong', False)]
+    # A chest has no armor or offhand slots. The next player menu broadcast
+    # sees both changes against the equipment held before opening the chest.
+    ops += setup('/setblock 8 229 8 stone', '/tp @s 8.5 230 8.5 0 0', '/setblock 10 230 8 chest',
+                 '/advancement revoke @s only h12904:helmet')
+    ops += [{'op': 'use_block', 'pos': [10, 230, 8], 'face': 1, 'sequence': 1},
+            {'op': 'menu_state', 'label': 'inventory-chest', 'expect_observation': {'own_slots': 27}},
+            cmd('/item replace entity @s armor.head with iron_helmet', expect_result=1),
+            cmd('/item replace entity @s weapon.offhand with iron_sword[enchantments={smite:1}]', expect_result=1),
+            {'op': 'tick', 'n': 2}, granted('h12904:helmet', False), granted('h24861:smite', False),
+            {'op': 'close_menu'}, {'op': 'tick', 'n': 2},
+            granted('h12904:helmet', True), granted('h24861:smite', True)]
+    ops += setup('/setblock 10 230 8 air', '/setblock 8 229 8 air')
+    return ops + setup('/clear @s')
+
+
+def advancement_player_conditions():
+    """Both the placed block and the clicked campfire are two blocks from the player (#28916)."""
+    ops = setup('/gamemode creative', '/clear @s', '/fill 8 229 8 10 229 8 stone',
+                '/setblock 10 230 8 air', '/tp @s 8.5 230 8.5 0 0', '/recipe take @s minecraft:stick')
+    for trigger in ('recipe_unlocked', 'placed_block', 'item_used_on_block'):
+        for kind in ('player', 'pig'):
+            ops += setup(f'/advancement revoke @s only h28916:{trigger}_{kind}')
+        if trigger == 'recipe_unlocked':
+            ops += [cmd('/recipe give @s minecraft:stick', expect_result=1)]
+        else:
+            place = trigger == 'placed_block'
+            ops += setup('/item replace entity @s weapon.mainhand with ' + ('campfire' if place else 'beef'))
+            ops += [{'op': 'use_block', 'pos': [10, 229 if place else 230, 8], 'face': 1},
+                    cmd('/execute if block 10 230 8 campfire', expect_result=1)]
+        for kind, sign in [('player', 'if'), ('pig', 'unless')]:
+            ops += [cmd(f'/execute {sign} entity @s[advancements={{h28916:{trigger}_{kind}=true}}]', expect_result=1)]
+    return ops + setup('/clear @s', '/fill 8 229 8 10 230 8 air', '/recipe take @s minecraft:stick')
 
 
 def advancement_reward_functions():
@@ -7280,8 +8012,8 @@ def piston_tnt_effects():
 
 
 def primed_tnt_fall():
-    """#12021: primed TNT is an `Entity`: `checkFallDamage` adds each step down,
-    narrowed to a float, to its double `fall_distance`, which it saves and
+    """#12021: primed TNT adds each recorded drop in double after block effects
+    to its `fall_distance`, which it saves and
     `/data` reads and writes. `PowderSnowBlock` holds it on a top 0.9 high
     once that is over 2.5 (`getCollisionShape`), and otherwise makes it stuck
     (`entityInside` -> `makeStuckInBlock`, 0.9F/1.5/0.9F), so it sinks; a
@@ -7348,6 +8080,8 @@ def end_crystal_saved_motion():
     # The chunk saves and drops its entities, then loads them back.
     ops += [cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
             {**cmd(f'/execute unless loaded {x0} {y0} {z0}', expect_result=1), 'guard': True},
+            *(gone(f'{TAG_CRYSTAL:08x}-0000-0000-0000-{n:04x}00000001')
+              for n in range(1, len(subjects) + 1)),
             cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': ring}]
     reads()
     return ops + setup(f'/kill @e[type=end_crystal,x={x0},y={y0 - 8},z={z0},dx=16,dy=32,dz=16]',
@@ -7385,8 +8119,8 @@ def armor_stand_air_refills():
 
 def end_crystal_saved_fall():
     """#14671: `Entity.load` reads `OnGround` (`getBooleanOr`) and `fall_distance`, and `saveWithoutId` writes them
-    back; `EndCrystal.tick` never moves the crystal nor runs `baseTick`, so both keep what was loaded, through a save
-    and a reload of the chunk too. Its `applyEffectsFromBlocks` still runs: a cobweb in its box makes it stuck
+    back. `EndCrystal.tick` never moves the crystal or runs `baseTick`. Its `applyEffectsFromBlocks` still clears
+    a grounded crystal's fall before a save and reload, and a cobweb in its box makes it stuck
     (`makeStuckInBlock`), which resets the fall distance; so does powder snow, whose inside shape is 0.9 tall for a
     fall over 2.5. A crystal summoned where a loaded one was killed starts from nothing, and `/tp` grounds one."""
     # Entities tick once the forced chunk's 2-column neighbourhood is loaded (ChunkMap.prepareEntityTickingChunk).
@@ -7431,10 +8165,9 @@ def end_crystal_saved_fall():
 
 
 def item_fall_distance():
-    """#13203: a dropped item is an `Entity`: `checkFallDamage` adds each step down,
-    narrowed to a float, to its double `fall_distance` outside water, the ground and water
-    reset it, and `Entity.save` / `load` keep it. A fast fall past a vine on a wall resets it
-    (`Entity.move`'s FALLDAMAGE_RESETTING cast) and a cobweb makes it stuck, which resets it."""
+    """#13203: a dropped item adds the drop between recorded positions to its double
+    `fall_distance`. Ground and water reset it, and `Entity.save` / `load` keep it.
+    A vine or a cobweb clears the previous fall before this move's drop is added."""
     sel = '@e[type=minecraft:item,tag=item_fall,limit=1]'
     ops = [cmd('/forceload add 32 32', False), {'op': 'wait_chunks', 'chunks': [[2, 2]]}]
 
@@ -7572,10 +8305,51 @@ def loaded_wolf_taming():
                        f'/forceload remove {x0} {z0}')
 
 
+def frozen_command_chunk_tickets():
+    """#16772: a block command's FULL lookup holds entities while ticket expiry is frozen."""
+    ops = setup('/tick unfreeze')
+    for index, touch in enumerate(('setblock', 'fill', 'cached fill', 'wide fill'), start=1):
+        x, y, z = 6336 + 160 * index, 200, 5504
+        block = f'{x} {y - 1} {z}'
+        wide = touch == 'wide fill'
+        end = f'{x + 64} {y - 1} {z + 1}' if wide else f'{x + 1} {y - 1} {z}'
+        forced = f'{x} {z} {x + 64} {z}' if wide else f'{x} {z}'
+        uuid = f'00004184-0000-0000-0000-{index:012x}'
+        ops += [*setup(f'/forceload add {forced}'),
+                {'op': 'wait_chunks', 'chunks': [[(x >> 4) + offset, z >> 4] for offset in range(5 if wide else 1)]},
+                *setup(f'/fill {block} {end} air'),
+                cmd(f'/summon wolf {x}.5 {y} {z}.5 '
+                    f'{{UUID:[I;16772,0,0,{index}],NoAI:1b,NoGravity:1b,PersistenceRequired:1b}}',
+                    expect_result=1),
+                {'op': 'tick', 'n': 30},
+                cmd(f'/execute if entity {uuid}', expect_result=1),
+                *setup('/tick freeze'),
+                {'op': 'tick', 'n': 2, 'allow_chunk_io': True}]
+        if touch in ('cached fill', 'wide fill'):
+            # The no-load status query primes the same lookup cache with no UNKNOWN ticket.
+            ops.append(cmd(f'/execute if loaded {x} {y} {z}', expect_result=1))
+        if touch == 'setblock':
+            ops.append(cmd(f'/setblock {block} stone', expect_result=1))
+        else:
+            ops.append(cmd(f'/fill {block} {end} stone', expect_result=130 if wide else 2))
+        # Let the chunk tracker see the FULL lookup before withdrawing the forced ticket.
+        ops += [{'op': 'tick', 'n': 2, 'allow_chunk_io': True},
+                *setup(f'/forceload remove {forced}'),
+                {'op': 'tick', 'n': 60, 'allow_chunk_io': True},
+                cmd(f'/execute unless loaded {x} {y} {z}', expect_result=1),
+                gone(uuid) if touch == 'cached fill' else cmd(f'/execute if entity {uuid}', expect_result=1),
+                *setup('/tick unfreeze'),
+                {'op': 'tick', 'n': 60, 'allow_chunk_io': True},
+                gone(uuid)]
+    return ops
+
+
 def loaded_dragon_health_above_max():
     """#16724: `LivingEntity.readAdditionalSaveData` reads the ender dragon's `Health` through
     `setHealth` too, which clamps it to its max health of 200. Read after summoning and after an
-    unload and reload (frozen, so only the save and the load count)."""
+    unload and reload. The reload is not frozen: under `/tick freeze` vanilla can keep the chunk's
+    entities loaded, so nothing would be loaded again. The `unless entity` reads show the dragon
+    gone before the chunk comes back."""
     x0, y0, z0 = 4032, 260, 3776
     chunk = [[x0 >> 4, z0 >> 4]]
     ops = [cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': chunk}]
@@ -7591,18 +8365,21 @@ def loaded_dragon_health_above_max():
             ops.append(cmd(f'/data get entity {uuid} Health'))
 
     reads()
-    ops += [cmd('/tick freeze', False), cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
+    ops += [cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
             cmd(f'/execute unless loaded {x0} {y0} {z0}', expect_result=1),
+            *(gone(uuid) for uuid in uuids),
             cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': chunk}]
     reads()
-    return ops + setup('/tick unfreeze', *[f'/kill {uuid}' for uuid in uuids], f'/forceload remove {x0} {z0}')
+    return ops + setup(*[f'/kill {uuid}' for uuid in uuids], f'/forceload remove {x0} {z0}')
 
 
 def loaded_minecart_fire():
     """#16736: a minecart has no `baseTick`, so nothing counts its fire ticks down, and `Entity.move`
     resets them only on an entity that is not on fire: a cart loaded with `Fire` above 0 keeps it.
-    Read after summoning, after a tick, and after an unload and reload (frozen, so only the save
-    and the load count). Water puts a burning cart out (`WaterFluid.entityInside`)."""
+    Read after summoning, after a tick, and after an unload and reload. The reload is not frozen:
+    under `/tick freeze` vanilla can keep the chunk's entities loaded, so nothing would be loaded
+    again. The `unless entity` reads show the carts gone before the chunk comes back. Water puts a
+    burning cart out (`WaterFluid.entityInside`)."""
     x0, y0, z0 = 3648, 260, 3776
     chunk = [[x0 >> 4, z0 >> 4]]
     subjects = [('minecart', 'Fire:100s'), ('chest_minecart', 'Fire:100s'), ('hopper_minecart', 'Fire:1s'),
@@ -7625,11 +8402,12 @@ def loaded_minecart_fire():
     reads()
     ops.append({'op': 'tick', 'n': 1})
     reads()
-    ops += [cmd('/tick freeze', False), cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
+    ops += [cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
             cmd(f'/execute unless loaded {x0} {y0} {z0}', expect_result=1),
+            *(gone(uuid) for uuid in uuids),
             cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': chunk}]
     reads()
-    return ops + setup('/tick unfreeze', f'/kill @e[type=!player,x={x0},y={y0 - 8},z={z0},dx=16,dy=32,dz=16]',
+    return ops + setup(f'/kill @e[type=!player,x={x0},y={y0 - 8},z={z0},dx=16,dy=32,dz=16]',
                        f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0} {z0 + 15} air',
                        f'/forceload remove {x0} {z0}')
 
@@ -7664,8 +8442,8 @@ def loaded_dead_mob():
                        f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0 - 1} {z0 + 15} air',
                        f'/forceload remove {x0} {z0}')
 def falling_block_fall_float():
-    """#13701: `Entity.checkFallDamage` adds each step down narrowed to a float (`fallDistance -= (float)ya`);
-    a falling block never runs `baseTick`, so it is never in water and every step counts."""
+    """#13701: since 26.4 each falling block adds the double difference between recorded
+    heights, including the rounding from adding a small movement high above the ground."""
     x0, y0, z0 = 4096 - 64, 260, 3648
     ops = [cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': [[x0 >> 4, z0 >> 4]]},
            cmd(f'/fill {x0} {y0 - 1} {z0} {x0 + 15} {y0 - 1} {z0 + 15} stone', False)]
@@ -8084,7 +8862,10 @@ def reinforcement_room(legacy=False):
     ops = setup('/tick freeze', '/gamerule spawn_mobs false', '/gamerule spawn_monsters true',
                 '/gamerule mob_drops false', '/gamerule advance_time false', '/scoreboard objectives add h300 dummy',
                 '/forceload add -64 -64 63 63', '/tp @s 0.5 -63 3.5 0 0')
-    ops += [{'op': 'settle'}]
+    # The loaded checks below cover the whole forceloaded 8x8 chunks, beyond
+    # the 5x5 the driver's settle waits for by itself: wait for those chunks
+    # to be entity-ticking (`/execute if loaded`'s bar) explicitly.
+    ops += [{'op': 'settle', 'required_chunks': [[cx, cz] for cx in range(-4, 4) for cz in range(-4, 4)]}]
     for x in range(-64, 64, 16):
         for z in range(-64, 64, 16):
             ops += [cmd(f'/execute if loaded {x} -63 {z}', expect_result=1)]
@@ -8289,6 +9070,8 @@ ISOLATED_ITEM_COUNT = frozenset({'item count predicate'})
 ISOLATED_SHULKER_LOCK = frozenset({'shulker external lock drop'})
 ISOLATED_POT_HOPPER = frozenset({'hopper pot saved slot'})
 ISOLATED_GROUPS = ISOLATED_REINFORCEMENTS | ISOLATED_RECIPES | ISOLATED_WOLF_ANGER | ISOLATED_FRAME_MAPS | ISOLATED_SPECTRAL_DURATION | ISOLATED_PICKUP_SAVE | ISOLATED_ORB_UUID | ISOLATED_STAND_FALL | ISOLATED_MAP_CRAFTING | ISOLATED_MACRO_TYPE | ISOLATED_ITEM_HEALTH | ISOLATED_POTION_ICONS | ISOLATED_JUKEBOX_CLOCK | ISOLATED_FUNCTION_FEEDBACK | ISOLATED_SEED_SYNC | ISOLATED_EFFECTIVE_PRESENCE | ISOLATED_BOAT_TREE | ISOLATED_GUEST_CLOSE | ISOLATED_POT_HOPPER | ISOLATED_ITEM_COUNT | ISOLATED_SHULKER_LOCK
+ISOLATED_GROUPS |= frozenset({'template sources'})
+ISOLATED_GROUPS |= frozenset({'stand soul speed slots'})
 
 
 def vehicle_fall_clip():
@@ -8491,6 +9274,8 @@ def primed_tnt_base_fields():
     reads()
     ops.extend([cmd(f'/forceload remove {x0} {z0}', False), {'op': 'tick', 'n': 60},
                 cmd(f'/execute unless loaded {x0} {y0} {z0}', expect_result=1),
+                *(gone(f'00004092-0000-0000-0000-{n:04x}00000001')
+                  for n in range(1, len(cases) + 1)),
                 cmd(f'/forceload add {x0} {z0}', False), {'op': 'wait_chunks', 'chunks': chunk}])
     reads()
     return ops + setup(f'/kill @e[type=tnt,x={x0},y={y0 - 8},z={z0},dx=16,dy=24,dz=16]',
@@ -8957,6 +9742,9 @@ def groups():
         ('mob team command names', mob_team_command_names()),
         ('bell server glow', bell_server_glow()),
         ('advancement reward functions', advancement_reward_functions()),
+        ('advancement player conditions', advancement_player_conditions()),
+        ('projectile nbt predicates', projectile_nbt_predicates()),
+        ('inventory changed components', inventory_changed_components()),
         ('named weather predicates', named_weather_predicates()),
         ('named smoke predicates', named_smoke_predicates()),
         ('mining_efficiency_9021', mining_efficiency_9021()),
@@ -9041,6 +9829,7 @@ def groups():
         ('loaded dead mob', loaded_dead_mob()),
         ('loaded health above max', loaded_health_above_max()),
         ('loaded wolf taming', loaded_wolf_taming()),
+        ('frozen command chunk tickets', frozen_command_chunk_tickets()),
         ('loaded dragon health above max', loaded_dragon_health_above_max()),
         ('loaded minecart fire', loaded_minecart_fire()),
         ('falling block fall float', falling_block_fall_float()),
@@ -9081,6 +9870,8 @@ def groups():
         ('levels', levels()),
         ('end portal entities', end_portal_entities()),
         ('items and loot', items_and_loot()),
+        ('loot block slot diagnostic', loot_block_slot_diagnostic()),
+        ('saved passenger horizontal position', saved_passenger_horizontal_position()),
         ('loot world pack tables', loot_world_pack_tables()),
         ('numeric array edits', numeric_array_edits()),
         ('projectile saved UUID', projectile_saved_uuid()),
@@ -9090,6 +9881,9 @@ def groups():
         ('villager wake rotation', villager_wake_rotation()),
         ('villager gossip decay', villager_gossip_decay()),
         ('cube saved Age', cube_saved_age()),
+        ('mob attribute reload', mob_attribute_reload()),
+        ('mob attribute bounds', mob_attribute_bounds()),
+        ('mob attribute snapshots', mob_attribute_snapshots()),
         ('mob baby attribute reads', mob_baby_attribute_reads()),
         ('mob partial block suffocation', mob_partial_block_suffocation()),
         ('allay invalid Brain retention', allay_invalid_brain_retention()),
@@ -9106,6 +9900,7 @@ def groups():
         ('loot give full inventory', loot_give_full_inventory()),
         ('item NBT count bounds', item_nbt_count_bounds()),
         ('item block containers', item_block_containers()),
+        ('item override empty source', item_override_empty_source()),
         ('world', world_misc()),
         ('recipe special arguments', recipe_special_arguments()),
         ('progression', progression()),
@@ -9116,6 +9911,7 @@ def groups():
         ('sulfur cube loaded health', sulfur_cube_loaded_health()),
         ('sulfur cube size attributes', sulfur_cube_size_attributes()),
         ('sulfur cube size ticks', sulfur_cube_size_ticks()),
+        ('sulfur cube pickup reach', sulfur_cube_pickup_reach()),
         ('function return feedback', function_return_feedback()),
         ('fork function feedback', fork_function_feedback_cases()),
         ('function condition fallthrough', function_condition_fallthrough()),
@@ -9158,6 +9954,7 @@ def groups():
         ('vehicle saved ground and fall', vehicle_saved_ground_and_fall()),
         ('ravager saved movement speed', ravager_saved_movement_speed()),
         ('text component key order', text_component_key_order()),
+        ('projectile honey slide', projectile_honey_slide()),
         ('primed tnt base fields', primed_tnt_base_fields()),
         # Last: it leaves the player in other food than it found.
         (player_food.GROUP, player_food.cases(cmd, setup)),

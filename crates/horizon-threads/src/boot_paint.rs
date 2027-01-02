@@ -1,91 +1,56 @@
 //! The game window's boot screen before wgpu's first frame: the renderer's
 //! device and pipelines take seconds to build, and winit's window sits white
-//! until a frame is presented. The game's boot design (`ui_theme::draw_boot`:
-//! pure black, the white wordmark, the console's last lines at the bottom
-//! left, wrapping word-wise), painted with GDI and replaced by the wgpu frames
-//! when the renderer starts drawing.
+//! until a frame is presented. The game draws its boot animation
+//! (`ui_theme::BootPainter`) on the CPU meanwhile and shows it with GDI here.
 
-use std::sync::Once;
-
-use windows_sys::Win32::Foundation::{COLORREF, HWND, RECT};
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Gdi::{
-    AddFontMemResourceEx, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
-    CreateCompatibleDC, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DT_CALCRECT, DT_CENTER,
-    DT_LEFT, DT_NOCLIP, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW,
-    FF_DONTCARE, FillRect, GetDC, OUT_DEFAULT_PRECIS, ReleaseDC, SRCCOPY, SelectObject, SetBkMode,
-    SetTextColor, TRANSPARENT,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, GetDC, ReleaseDC, SetDIBitsToDevice,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
 
-/// The wordmark on the pure black.
-const WORDMARK: COLORREF = 0x00ff_ffff;
-/// The console's lines, `0x9BA1A6` in GDI's `0x00bbggrr`.
-const CONSOLE: COLORREF = 0x00a6_a19b;
-
-/// GDI's font table is global to the process: the bundled faces register once
-/// across every paint.
-static FACES: Once = Once::new();
-
-/// Paints the client area of the window at `hwnd` black, the wordmark centred
-/// and the console's last lines at the bottom left — the same look as the
-/// game's `ui_theme::draw_boot`, which takes over when the renderer presents
-/// its first frame.
-///
-/// `semibold` and `mono` are the faces' TTF bytes (`Geist SemiBold`,
-/// `Geist Mono`), which must outlive the process: `AddFontMemResourceEx`
-/// keeps referencing them. Repainting is safe and cheap (a background thread
-/// may call this as the console's lines arrive).
-pub fn paint(hwnd: isize, semibold: &'static [u8], mono: &'static [u8], logs: &[String]) {
+/// Shows `pixels` (`0x00RRGGBB`, top row first, `width` by `height`) at the top left of the
+/// client area of the window at `hwnd`.
+pub fn paint(hwnd: isize, pixels: &[u32], width: u32, height: u32) {
+    let (Ok(w), Ok(h)) = (i32::try_from(width), i32::try_from(height)) else {
+        return;
+    };
+    if w == 0 || h == 0 || pixels.len() as u64 != u64::from(width) * u64::from(height) {
+        return;
+    }
     let hwnd = hwnd as HWND;
-    FACES.call_once(|| {
-        for font in [semibold, mono] {
-            let mut count = 0u32;
-            // SAFETY: `font` is a `'static` slice valid for the process lifetime, and
-            // `pNumFonts` (`&raw mut count`) points to writable `u32` storage.
-            unsafe {
-                AddFontMemResourceEx(
-                    font.as_ptr().cast(),
-                    font.len() as u32,
-                    std::ptr::null(),
-                    (&raw mut count).cast_const(),
-                );
-            }
-        }
-    });
-    // SAFETY: `hwnd` is a valid window handle owned by the caller on Windows; all GDI
-    // objects created below are selected out and deleted before releasing `window_dc`.
+    // SAFETY: an all-zero `BITMAPINFO` is a valid value of this plain C struct.
+    let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
+    info.bmiHeader = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w,
+        // Negative: the first row is the top one.
+        biHeight: -h,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB,
+        ..info.bmiHeader
+    };
+    // SAFETY: `hwnd` is a valid window handle owned by the caller; `pixels` holds the
+    // `width * height` 32-bit texels `info` describes (checked above), and the DC is
+    // released before returning.
     unsafe {
-        let window_dc = GetDC(hwnd);
-        if window_dc.is_null() {
+        let dc = GetDC(hwnd);
+        if dc.is_null() {
             return;
         }
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: 0,
-            bottom: 0,
-        };
-        GetClientRect(hwnd, &mut rect);
-        // Draw into a memory bitmap and copy it to the window in one blit:
-        // clearing and drawing straight to the window's DC shows the blank
-        // frame in between, so the screen flickers at every repaint.
-        let mem = CreateCompatibleDC(window_dc);
-        let bitmap = CreateCompatibleBitmap(window_dc, rect.right, rect.bottom);
-        if mem.is_null() || bitmap.is_null() {
-            if !bitmap.is_null() {
-                let _ = DeleteObject(bitmap);
-            }
-            if !mem.is_null() {
-                let _ = DeleteDC(mem);
-            }
-            let _ = ReleaseDC(hwnd, window_dc);
-            return;
-        }
-        let old_bitmap = SelectObject(mem, bitmap);
-        let hdc = mem;
-        let (w, h) = (
-            (rect.right - rect.left) as f32,
-            (rect.bottom - rect.top) as f32,
+        SetDIBitsToDevice(
+            dc,
+            0,
+            0,
+            width,
+            height,
+            0,
+            0,
+            0,
+            height,
+            pixels.as_ptr().cast(),
+            &info,
+            DIB_RGB_COLORS,
         );
         // The pure black clear.
         let brush = CreateSolidBrush(0);
@@ -125,7 +90,7 @@ pub fn paint(hwnd: isize, semibold: &'static [u8], mono: &'static [u8], logs: &[
         let old_mark = SelectObject(hdc, mark);
         SetBkMode(hdc, TRANSPARENT as i32);
         SetTextColor(hdc, WORDMARK);
-        let text: Vec<u16> = "Horizon".encode_utf16().collect();
+        let text: Vec<u16> = "King Client".encode_utf16().collect();
         let mut mark_rect = RECT {
             left: 0,
             top: top as i32,

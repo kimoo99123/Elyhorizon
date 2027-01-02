@@ -5,7 +5,7 @@
 //! `SignBlock.otherPlayerIsEditingSign`, `SignBlockEntity.tick` and
 //! `SignBlockEntity.updateSignText`.
 use super::*;
-use crate::game::{Audio, Options, Progress, Settings, lan::LanHost, load_resources};
+use crate::game::lan::LanHost;
 use horizon_client::{
     chunk::Chunk,
     items::ItemStack,
@@ -24,50 +24,28 @@ const B_UUID: u128 = 0x5100_0000_0000_000b;
 const SIGN: [i32; 3] = [4, 100, 4];
 
 /// Two players on one world and what each player's client was sent.
-struct Edits {
-    game: Game<'static>,
+struct Edits<'a> {
+    game: Game<'a>,
     inbox: Vec<(u32, mpsc::Receiver<Out>)>,
     sequence: i32,
 }
 
-impl Edits {
+impl<'a> Edits<'a> {
     /// A fresh world: the blocks `setup` names, two players beside `SIGN`
     /// (A at x+2.5, B at x-1.5, one block south).
-    fn new(setup: &[&str]) -> Self {
+    fn new(
+        setup: &[&str],
+        resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>,
+    ) -> Self {
         let root = std::path::PathBuf::from(
             std::env::var_os("HORIZON_TEST_RESOURCES")
                 .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
         );
-        let settings = Settings::default();
-        let loaded = load_resources(
-            horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-            Vec::new(),
-            None,
-            &root,
-            &settings,
-            std::time::Instant::now(),
-            false,
+        let mut game = crate::game::game_tests::tests::loaded_game(
+            resources,
+            root.clone(),
             crate::game::execution_role::ExecutionRole::IntegratedServer,
-            &Progress::new(),
-            &mut |_, _| unreachable!(),
-        )
-        .unwrap();
-        let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-        options.resources = root.clone();
-        options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-        let res: &'static _ = Box::leak(Box::new(loaded.resources));
-        let mut game = Game::new(
-            res,
-            loaded.pack,
-            loaded.gui.unwrap(),
-            options,
-            settings,
-            Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-                root.clone(),
-            )),
-            None,
-        )
-        .unwrap();
+        );
         game.build_registries();
         game.set_allow_commands(true);
         game.world
@@ -264,7 +242,8 @@ fn oak_sign() -> &'static str {
 #[test]
 #[ignore = "daily"]
 fn one_sign_belongs_to_one_editor() {
-    let mut w = Edits::new(&[oak_sign()]);
+    let mut resources = None;
+    let mut w = Edits::new(&[oak_sign()], &mut resources);
     w.click(A, SIGN);
     assert!(w.opened(A), "A's click opened no editor");
     // B's click does nothing at all, as in vanilla.
@@ -291,7 +270,8 @@ fn one_sign_belongs_to_one_editor() {
 #[test]
 #[ignore = "daily"]
 fn a_sign_lets_its_editor_go_when_they_walk_away_or_leave() {
-    let mut w = Edits::new(&[oak_sign()]);
+    let mut resources = None;
+    let mut w = Edits::new(&[oak_sign()], &mut resources);
     w.click(A, SIGN);
     assert!(w.opened(A));
     // A standing there keeps the sign, tick after tick.
@@ -315,14 +295,35 @@ fn a_sign_lets_its_editor_go_when_they_walk_away_or_leave() {
     assert!(w.opened(B), "the sign stayed A's after A left the world");
 }
 
+/// With a chunk alias the sign is stored once, and its editor stands at any alias of the place:
+/// they keep the sign there, and lose it past the same distance.
+#[test]
+#[ignore = "daily"]
+fn a_sign_keeps_its_editor_at_another_alias() {
+    let mut resources = None;
+    let mut w = Edits::new(&[oak_sign()], &mut resources);
+    w.click(A, SIGN);
+    assert!(w.opened(A));
+    crate::game::block_entity_anims::repeat_every_4_chunks(&mut w.game.world);
+    let key = (SIGN[0], SIGN[1], SIGN[2]);
+    w.move_to(A, [64.0 + 6.5, 100.0, 4.5]);
+    w.game.tick_sign_editors();
+    assert_eq!(w.game.world.block_entities.sign_editor(&key), Some(A_UUID));
+    w.move_to(A, [64.0 + 16.5, 100.0, 4.5]);
+    w.game.tick_sign_editors();
+    assert_eq!(w.game.world.block_entities.sign_editor(&key), None);
+}
+
 /// `SignBlock.useItemOn`: `otherPlayerIsEditingSign` refuses a dye while
 /// somebody edits the sign, so nothing is coloured and no dye is used up.
 #[test]
 #[ignore = "daily"]
 fn a_dye_is_refused_while_another_player_edits_the_sign() {
-    let mut w = Edits::new(&[
-        "setblock 4 100 4 oak_sign{front_text:{messages:[\"hello\",\"\",\"\",\"\"]}}",
-    ]);
+    let mut resources = None;
+    let mut w = Edits::new(
+        &["setblock 4 100 4 oak_sign{front_text:{messages:[\"hello\",\"\",\"\",\"\"]}}"],
+        &mut resources,
+    );
     w.click(A, SIGN);
     assert!(w.opened(A));
     w.hold(B, ItemStack::new("minecraft:red_dye", 4));
@@ -367,7 +368,8 @@ fn the_editor_opens_only_on_plain_text() {
         })
         .collect();
     let setup: Vec<&str> = setup.iter().map(String::as_str).collect();
-    let mut w = Edits::new(&setup);
+    let mut resources = None;
+    let mut w = Edits::new(&setup, &mut resources);
     for (i, (line, editable)) in cases.iter().enumerate() {
         let pos = [2 + (i as i32) * 2, 100, 4];
         w.click(A, pos);
@@ -380,7 +382,11 @@ fn the_editor_opens_only_on_plain_text() {
 #[test]
 #[ignore = "daily"]
 fn a_placed_sign_with_a_translated_line_opens_no_editor() {
-    let mut w = Edits::new(&["setblock 4 99 4 stone", "setblock 6 99 4 stone"]);
+    let mut resources = None;
+    let mut w = Edits::new(
+        &["setblock 4 99 4 stone", "setblock 6 99 4 stone"],
+        &mut resources,
+    );
     // The sign item's text (`DataComponents.SIGN_TEXT_FRONT`, which
     // `SignBlockEntity.applyImplicitComponents` puts on the placed sign).
     let mut stack = ItemStack::new("minecraft:oak_sign", 1);
@@ -407,12 +413,32 @@ fn a_placed_sign_with_a_translated_line_opens_no_editor() {
     assert!(w.opened(A), "a plain placed sign opened no editor");
 }
 
+/// With a chunk alias the editor's screen stays open for a player at another alias of the sign,
+/// and closes past the same distance.
+#[test]
+#[ignore = "daily"]
+fn the_sign_editor_stays_open_at_another_alias() {
+    let mut resources = None;
+    let mut w = Edits::new(&[oak_sign()], &mut resources);
+    crate::game::block_entity_anims::repeat_every_4_chunks(&mut w.game.world);
+    let at = |x: f64| horizon_core::geometry::Vec3::new(x, 100.0, 4.5);
+    let player = horizon_client::motion::PlayerMotion::new(w.game.motion, at(64.0 + 6.5));
+    w.game.player = Some(player.unwrap());
+    w.game.open_sign_editor((SIGN[0], SIGN[1], SIGN[2]), true);
+    w.game.tick_sign_editor();
+    assert!(w.game.sign_edit.is_some(), "the editor closed at once");
+    w.game.player.as_mut().unwrap().position = at(64.0 + 16.5);
+    w.game.tick_sign_editor();
+    assert!(w.game.sign_edit.is_none(), "the editor stayed open");
+}
+
 /// The control tool's `close` on the sign editor closes the editor, which keeps the typed line,
 /// rather than closing a container and leaving the editor open (#19359).
 #[test]
 #[ignore = "daily"]
 fn the_control_close_closes_the_sign_editor() {
-    let mut w = Edits::new(&[oak_sign()]);
+    let mut resources = None;
+    let mut w = Edits::new(&[oak_sign()], &mut resources);
     let pos = (SIGN[0], SIGN[1], SIGN[2]);
     w.game.open_sign_editor(pos, true);
     w.game.sign_input(None, Some("abc"));
@@ -426,4 +452,87 @@ fn the_control_close_closes_the_sign_editor() {
         "abc",
         "the typed line was lost"
     );
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_refused_sign_edit_grants_no_write_and_leaves_the_sign_free_for_staff() {
+    use mod_api::{Authority, Flow, Hooks, ModEntry, PlayerOpenSignPreEvent, ServerHost};
+
+    struct Town;
+    #[mod_api::__subscriptions]
+    impl Hooks for Town {
+        fn player_open_sign_pre(
+            &self,
+            host: &mut dyn ServerHost,
+            event: &mut PlayerOpenSignPreEvent,
+        ) -> Flow {
+            if !event.placed
+                && host.player(A_UUID) == Some(event.player)
+                && event.sign.position(host) == Some(SIGN)
+            {
+                return Flow::Cancel;
+            }
+            Flow::Continue
+        }
+    }
+
+    let town = ModEntry::new("town", Box::new(Town));
+    mod_platform::testing::with_mods(vec![town].into(), || {
+        let mut resources = None;
+        let mut w = Edits::new(&[oak_sign()], &mut resources);
+        w.game
+            .native_lifecycle
+            .begin_open(Authority::IntegratedServer);
+        w.click(A, SIGN);
+        assert!(!w.opened(A));
+        w.write(A, SIGN, ["visitor", "", "", ""]);
+        assert_eq!(w.sign(SIGN).front.lines[0], "");
+
+        w.click(B, SIGN);
+        assert!(w.opened(B));
+        w.write(B, SIGN, ["staff", "", "", ""]);
+        assert_eq!(w.sign(SIGN).front.lines[0], "staff");
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn refusing_the_placement_editor_keeps_the_sign_and_allows_a_later_edit() {
+    use mod_api::{Authority, Flow, Hooks, ModEntry, PlayerOpenSignPreEvent, ServerHost};
+
+    struct BlankSigns;
+    #[mod_api::__subscriptions]
+    impl Hooks for BlankSigns {
+        fn player_open_sign_pre(
+            &self,
+            _host: &mut dyn ServerHost,
+            event: &mut PlayerOpenSignPreEvent,
+        ) -> Flow {
+            if event.placed && event.front {
+                return Flow::Cancel;
+            }
+            Flow::Continue
+        }
+    }
+
+    let policy = ModEntry::new("blank_signs", Box::new(BlankSigns));
+    mod_platform::testing::with_mods(vec![policy].into(), || {
+        let mut resources = None;
+        let mut w = Edits::new(&["setblock 4 99 4 stone"], &mut resources);
+        w.game
+            .native_lifecycle
+            .begin_open(Authority::IntegratedServer);
+        w.hold(A, ItemStack::new("minecraft:oak_sign", 1));
+        w.click(A, [4, 99, 4]);
+        assert_eq!(w.held(A), 0);
+        assert!(!w.opened(A));
+        w.write(A, SIGN, ["early", "", "", ""]);
+        assert_eq!(w.sign(SIGN).front.lines[0], "");
+
+        w.click(A, SIGN);
+        assert!(w.opened(A));
+        w.write(A, SIGN, ["later", "", "", ""]);
+        assert_eq!(w.sign(SIGN).front.lines[0], "later");
+    });
 }

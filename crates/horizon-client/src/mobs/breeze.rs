@@ -119,6 +119,7 @@ pub(super) fn jump_vector(
     target: Vec3,
     max_velocity: f32,
     angle: i32,
+    g: f64,
     collide: Option<&MobWorld>,
 ) -> Option<Vec3> {
     let pos = m.position;
@@ -133,12 +134,11 @@ pub(super) fn jump_vector(
     let r2 = d.x * d.x + 0.0 + d.z * d.z;
     let r = r2.sqrt();
     let y = d.y;
-    let g = m.gravity();
     let sin2 = jmath::sin(f64::from(2.0 * angrad));
     let cos_sq = jmath::pow(jmath::cos(f64::from(angrad)), 2.0);
     let (sin, cos) = (jmath::sin(f64::from(angrad)), jmath::cos(f64::from(angrad)));
     let v0sq = r2 * g / (r * sin2 - 2.0 * y * cos_sq);
-    if v0sq < 0.0 {
+    if v0sq <= 0.0 || !v0sq.is_finite() {
         return None;
     }
     let v0 = v0sq.sqrt();
@@ -146,23 +146,33 @@ pub(super) fn jump_vector(
         return None;
     }
     let (v0r, v0y) = (v0 * cos, v0 * sin);
+    let (sin_xz, cos_xz) = (jmath::sin(xz), jmath::cos(xz));
+    let launch = Vec3::new(v0r * cos_xz, v0y, v0r * sin_xz).scale(f64::from(0.95_f32));
+    // LongJumpToRandomPos divides by this length when applying jump boost.
+    // Even a positive subnormal speed squared can round to zero after scaling.
+    if !launch.is_finite() || launch.length_squared() == 0.0 {
+        return None;
+    }
     if let Some(w) = collide {
-        // `ceil(r / v0r) * 2` points along the arc, each step clear of blocks.
-        let samples = (r / v0r).ceil() as i32 * 2;
-        let (sin_xz, cos_xz) = (jmath::sin(xz), jmath::cos(xz));
+        // Vanilla samples twice per predicted flight tick. Near zero gravity
+        // the same arc can take millions of ticks. Limit the sample count to
+        // the long jump's lifetime, still checking the entire arc and each
+        // transition at the mob's own size.
+        let ticks = jmath::ceil_i32(r / v0r).min(super::frog::MID_JUMP_DURATION);
+        let samples = ticks * 2;
         let mut ri = 0.0;
         let mut previous: Option<Vec3> = None;
         for _ in 0..samples - 1 {
             ri += r / f64::from(samples);
             let yi = sin / cos * ri - jmath::pow(ri, 2.0) * g / (2.0 * v0sq * jmath::pow(cos, 2.0));
             let p = Vec3::new(pos.x + ri * cos_xz, pos.y + yi, pos.z + ri * sin_xz);
-            if previous.is_some_and(|q| !clear_transition(m, w, q, p)) {
+            if !p.is_finite() || previous.is_some_and(|q| !clear_transition(m, w, q, p)) {
                 return None;
             }
             previous = Some(p);
         }
     }
-    Some(Vec3::new(v0r * jmath::cos(xz), v0y, v0r * jmath::sin(xz)).scale(f64::from(0.95_f32)))
+    Some(launch)
 }
 /// `LongJumpUtil.isClearTransition`: the box of `Pose.LONG_JUMPING` fits at
 /// points no further apart than nine tenths of its smaller side.
@@ -190,16 +200,17 @@ fn clear_transition(m: &Mob, w: &MobWorld, from: Vec3, to: Vec3) -> bool {
 }
 /// `LongJump.calculateOptimalJumpVector`: the allowed angles shuffled, the
 /// first that reaches the target.
-pub(super) fn optimal_jump_vector(m: &mut Mob, target: Vec3) -> Option<Vec3> {
+pub(super) fn optimal_jump_vector(m: &mut Mob, w: &MobWorld, target: Vec3) -> Option<Vec3> {
     let mut angles = ALLOWED_ANGLES;
     for i in (2..=angles.len()).rev() {
         let j = m.random.next_int_bound(i as i32).unwrap_or(0) as usize;
         angles.swap(i - 1, j);
     }
     let max = 0.058_333_334_f32 * m.attrs.follow_range as f32;
+    let gravity = m.gravity_in(w.attributes);
     let v = angles
         .iter()
-        .find_map(|&a| jump_vector(m, target, max, a, None))?;
+        .find_map(|&a| jump_vector(m, target, max, a, gravity, None))?;
     if m.has_effect("minecraft:jump_boost") {
         let amp = m
             .extra
@@ -325,9 +336,9 @@ pub fn client_sounds(m: &mut Mob, events: &mut Vec<MobEvent>) {
     if m.alive() {
         let roll = m.random.next_int_bound(1000).unwrap_or(999);
         let t = m.ambient_timer;
-        m.ambient_timer += 1;
+        m.ambient_timer = m.ambient_timer.wrapping_add(1);
         if roll < t {
-            m.ambient_timer = -m.ambient_interval();
+            m.ambient_timer = m.ambient_interval().wrapping_neg();
             if let Some(s) = ambient(m)
                 && !m.silent
             {
@@ -353,17 +364,16 @@ pub fn ambient(m: &Mob) -> Option<&'static str> {
 pub fn anim(m: &Mob, s: &State, p: &mut Poses, animations: &HashMap<String, Animation>) {
     let age = s.age;
     for (state, name) in [
-        (&m.anim.states[0], "IDLE"),
-        (&m.anim.states[1], "SHOOT"),
-        (&m.anim.states[2], "SLIDE"),
-        (&m.anim.states[3], "SLIDE_BACK"),
-        (&m.anim.states[4], "INHALE"),
-        (&m.anim.states[5], "JUMP"),
+        (&m.anim.states[0], "BreezeAnimation.IDLE"),
+        (&m.anim.states[1], "BreezeAnimation.SHOOT"),
+        (&m.anim.states[2], "BreezeAnimation.SLIDE"),
+        (&m.anim.states[3], "BreezeAnimation.SLIDE_BACK"),
+        (&m.anim.states[4], "BreezeAnimation.INHALE"),
+        (&m.anim.states[5], "BreezeAnimation.JUMP"),
     ] {
-        if let (Some(ms), Some(a)) = (
-            state.millis(age),
-            animations.get(&format!("BreezeAnimation.{name}")),
-        ) {
+        if let Some(ms) = state.millis(age)
+            && let Some(a) = animations.get(name)
+        {
             a.apply(ms, 1.0, p);
         }
     }
@@ -588,6 +598,8 @@ mod invulnerability_tests {
             attacker: Some(Who::Mob(2)),
             from: Some([1.0, 0.0, 0.0]),
             attacker_species: Some(Species::Breeze),
+            direct: false,
+            direct_on_fire: false,
         };
         assert!(
             !b.damage(&mut level, 3.0, other_breeze_proj),

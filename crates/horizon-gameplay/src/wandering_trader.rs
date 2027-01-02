@@ -76,7 +76,7 @@ impl Spawner {
                     ("spawn_chance", Tag::Int(self.chance)),
                 ]),
             ),
-            ("DataVersion", Tag::Int(horizon_core::version::DATA_VERSION)),
+            ("DataVersion", Tag::Int(horizon_world::WORLD_DATA_VERSION)),
         ]))
     }
     /// The file was written.
@@ -104,13 +104,19 @@ impl Spawner {
     pub fn spawned(&mut self) {
         self.chance = MIN_CHANCE;
     }
+    /// The level-wide half of `WanderingTraderSpawner.tick`: the clock and the roll against the
+    /// chance. True when a spawn attempt is due; the attempt is [`spawn`] on a level that holds
+    /// players, and [`Spawner::spawned`] follows when it succeeded.
+    pub fn attempt_due(&mut self, random: &mut impl RandomSource) -> bool {
+        let Some(chance) = self.due() else {
+            return false;
+        };
+        random.next_int_bound(100).unwrap_or(100) <= chance
+    }
     /// `WanderingTraderSpawner.tick` once its data is loaded: the clock,
     /// the chance, then the spawn.
     pub fn tick(&mut self, l: &mut impl TraderLevel) {
-        let Some(chance) = self.due() else {
-            return;
-        };
-        if l.parts().world.random.next_int_bound(100).unwrap_or(100) <= chance && l.spawn_trader() {
+        if self.attempt_due(&mut l.parts().world.random) && l.spawn_trader() {
             self.spawned();
         }
     }
@@ -232,7 +238,7 @@ pub fn find_spawn_near(
 /// `WanderingTraderSpawner.hasEnoughSpace`: every block of the 2 by 3 by 2 box from `pos` has an
 /// empty collision shape (`BlockState.getCollisionShape(level, pos)`, the empty context), so a
 /// slab, fence, carpet or bed in it refuses the spot as a full block does.
-pub fn has_space(world: &World, collision: &BlockCollisionRegistry<'_>, pos: [i32; 3]) -> bool {
+pub fn has_space(world: &World, collision: &BlockCollisionRegistry, pos: [i32; 3]) -> bool {
     let mut scene = SceneCollisions {
         world,
         binding: collision,
@@ -339,7 +345,7 @@ mod tests {
     }
 
     /// A table of three states: air (no shape), stone (a full block) and a bottom slab.
-    fn collision_fixture() -> BlockCollisionRegistry<'static> {
+    fn collision_fixture() -> BlockCollisionRegistry {
         use horizon_core::geometry::{Aabb, Axis, VoxelShape};
         use horizon_world::{collision::CachedCollisionRegistry, registry::BlockRegistry};
         fn shape_tag(shape: &VoxelShape) -> Tag {

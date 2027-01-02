@@ -2,21 +2,25 @@
 //!
 //! A running file can be renamed but not deleted, and only renamed within its volume: moving it
 //! into a %TEMP% on another drive fails with ERROR_NOT_SAME_DEVICE (os error 17). So it goes to
-//! %TEMP% when that is on the install folder's drive, else beside the install folder (its parent,
-//! always the same volume). Plain path text, so it is tested on every OS.
+//! %TEMP% when that is on the install folder's drive, else beside the install folder, else inside
+//! it when the folder stays. Plain path text, so it is tested on every OS.
 
 /// The folders to try, in order, for the running launcher at `install\horizon-launcher.exe`.
-/// %TEMP% comes first only when it is on the same drive; the install folder's parent is the
-/// fallback either way (a %TEMP% behind a junction can still be another volume).
-pub fn aside_dirs(install: &str, temp: &str) -> Vec<String> {
+/// %TEMP% comes first only when it is on the same drive. A fallback on the install volume
+/// is needed even then because %TEMP% may be behind a junction. `stays`: uninstall keeps the
+/// folder (a custom one, a volume root), so it comes last: it works where the parent is another
+/// volume (a mounted folder) or can't be written to.
+pub fn aside_dirs(install: &str, temp: &str, stays: bool) -> Vec<String> {
     let mut dirs = Vec::new();
-    if let (Some(a), Some(b)) = (volume(install), volume(temp)) {
-        if a == b {
-            dirs.push(temp.to_string());
-        }
+    let install_volume = volume(install);
+    if install_volume.is_some() && install_volume == volume(temp) {
+        dirs.push(temp.to_string());
     }
-    if let Some(parent) = parent(install) {
+    if let Some(parent) = parent(install).filter(|p| volume(p) == install_volume) {
         dirs.push(parent);
+    }
+    if stays && install_volume.is_some() {
+        dirs.push(install.to_string());
     }
     dirs
 }
@@ -45,7 +49,7 @@ fn parent(path: &str) -> Option<String> {
     let trimmed = path.trim_end_matches(['\\', '/']);
     let cut = trimmed.rfind(['\\', '/'])?;
     let parent = &trimmed[..cut];
-    // `C:\Horizon Launcher` → `C:\`, not the drive-relative `C:`.
+    // `C:\KNG Client` → `C:\`, not the drive-relative `C:`.
     Some(if parent.ends_with(':') {
         format!(r"{parent}\")
     } else {
@@ -62,14 +66,25 @@ mod tests {
         // GitHub's Windows runner: the smoke installs under D:, TEMP is on C:.
         assert_eq!(
             aside_dirs(
-                r"D:\a\_temp/setup-smoke\Horizon Launcher",
+                r"D:\a\_temp/setup-smoke\KNG Client",
                 r"C:\Users\RUNNER~1\AppData\Local\Temp"
             ),
             vec![r"D:\a\_temp/setup-smoke".to_string()]
         );
         assert_eq!(
-            aside_dirs(r"\\nas\games\Horizon Launcher", r"C:\Temp"),
+            aside_dirs(r"\\nas\games\KNG Client", r"C:\Temp"),
             vec![r"\\nas\games".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_volume_root_holds_its_own_uninstall_copy() {
+        for root in [r"D:\", r"\\?\D:\", r"\\nas\games", r"\\?\UNC\nas\games\"] {
+            assert_eq!(aside_dirs(root, r"C:\Temp", true), vec![root]);
+        }
+        assert_eq!(
+            aside_dirs(r"D:\", r"D:\Temp", true),
+            vec![r"D:\Temp", r"D:\"]
         );
     }
 
@@ -77,7 +92,7 @@ mod tests {
     fn temp_on_the_same_drive_comes_first() {
         assert_eq!(
             aside_dirs(
-                r"C:\Users\p\AppData\Local\Programs\Horizon Launcher",
+                r"C:\Users\p\AppData\Local\Programs\KNG Client",
                 r"c:\Users\p\AppData\Local\Temp\"
             ),
             vec![
@@ -86,11 +101,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            aside_dirs(r"\\?\D:\Horizon Launcher\", r"D:\Temp"),
+            aside_dirs(r"\\?\D:\KNG Client\", r"D:\Temp"),
             vec![r"D:\Temp".to_string(), r"\\?\D:\".to_string()]
         );
         assert_eq!(
-            aside_dirs(r"\\NAS\Games\Horizon Launcher", r"\\?\UNC\nas\games\tmp"),
+            aside_dirs(r"\\NAS\Games\KNG Client", r"\\?\UNC\nas\games\tmp"),
             vec![
                 r"\\?\UNC\nas\games\tmp".to_string(),
                 r"\\NAS\Games".to_string()
@@ -101,8 +116,22 @@ mod tests {
     #[test]
     fn an_unknown_temp_volume_is_never_trusted() {
         assert_eq!(
-            aside_dirs(r"C:\Games\Horizon Launcher", "tmp"),
+            aside_dirs(r"C:\Games\KNG Client", "tmp"),
             vec![r"C:\Games".to_string()]
+        );
+    }
+
+    /// A mounted folder: its path says `C:`, but %TEMP% and its parent are on another volume. Only
+    /// the folder itself is surely on its own.
+    #[test]
+    fn a_folder_that_stays_is_the_last_place() {
+        assert_eq!(
+            aside_dirs(r"C:\Games", r"C:\Temp", true),
+            vec![r"C:\Temp", r"C:\", r"C:\Games"]
+        );
+        assert_eq!(
+            aside_dirs(r"D:\Games\horizon", r"C:\Temp", true),
+            vec![r"D:\Games", r"D:\Games\horizon"]
         );
     }
 }

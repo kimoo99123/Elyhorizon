@@ -12,9 +12,11 @@ use std::{
     sync::mpsc::{self, Sender},
 };
 
-/// `profile` turns the command into the instance's first, on the thread too: a modpack's carried
-/// mods are read whole for it, tens of thousands of files in a large pack (#18074).
-pub fn client(
+/// The game's command made the instance's and launch-ready, on Play's start thread: `profile`
+/// turns the command into the instance's first (a modpack's carried mods are read whole for it,
+/// tens of thousands of files in a large pack, #18074), then the Java jars, then the pre-launch
+/// wrapper, each step said and timed.
+pub(crate) fn prepare(
     mut command: Command,
     profile: impl FnOnce(&mut Command) -> Result<(), String> + Send + 'static,
     launch: Launch,
@@ -79,7 +81,8 @@ pub fn with_consent<T>(tx: &Sender<Msg>, prepare: impl FnOnce(Permission<'_>) ->
     let ask = |missing: &[&JarRef]| {
         let (reply, answer) = mpsc::channel();
         let jars = missing.iter().map(|jar| (*jar).clone()).collect();
-        tx.send(Msg::JarConsent { jars, reply }).is_ok() && answer.recv().unwrap_or(false)
+        crate::play_step::send_now(tx, Msg::JarConsent { jars, reply })
+            && answer.recv().unwrap_or(false)
     };
     prepare(Permission::Ask(&ask))
 }
@@ -94,18 +97,7 @@ pub fn consent(
         "Download {count} original Java jars from Modrinth?",
         &[("count", &jars.len().to_string())],
     );
-    let mut detail = tr("Only assets and data are used; Java code is never run. Each file is checked against the manifest's SHA-512.").to_owned();
-    for jar in jars {
-        detail.push_str("\n\n");
-        detail.push_str(&trf(
-            "{id} {version}\nSHA-512: {hash}",
-            &[
-                ("id", jar.id()),
-                ("version", jar.version()),
-                ("hash", jar.sha512()),
-            ],
-        ));
-    }
+    let detail = consent_detail(&jars);
     match cx.update_window(window, |_, window, cx| {
         window.prompt(
             PromptLevel::Warning,
@@ -126,42 +118,107 @@ pub fn consent(
     }
 }
 
+/// Jars the consent prompt names one by one; the rest are counted. The prompt doesn't scroll, so
+/// a pack that layers a hundred jars pushed its buttons below the screen (#31623). Every file is
+/// still checked against its SHA-512 whether it is listed or not.
+const LISTED_JARS: usize = 8;
+
+fn consent_detail(jars: &[JarRef]) -> String {
+    let mut detail = tr("Only assets and data are used; Java code is never run. Each file is checked against the manifest's SHA-512.").to_owned();
+    for jar in jars.iter().take(LISTED_JARS) {
+        detail.push_str("\n\n");
+        detail.push_str(&trf(
+            "{id} {version}\nSHA-512: {hash}",
+            &[
+                ("id", jar.id()),
+                ("version", jar.version()),
+                ("hash", jar.sha512()),
+            ],
+        ));
+    }
+    let hidden = jars.len().saturating_sub(LISTED_JARS);
+    if hidden > 0 {
+        detail.push_str("\n\n");
+        detail.push_str(&trf("…and {count} more", &[("count", &hidden.to_string())]));
+    }
+    detail
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Play turns the command into the instance's on the launch's thread, never the window's: a
-    /// modpack's carried mods are read whole there (#18074). Its error ends the start like any
-    /// other, as the message the window shows.
+    /// The profile comes first and its error ends the start like any other, as the message the
+    /// window shows, before any jar is looked at.
     #[test]
-    fn the_profile_is_applied_off_the_calling_thread() {
+    fn a_profile_error_ends_the_start_before_the_jars() {
         let (tx, rx) = mpsc::channel();
-        let window = std::thread::current().id();
-        let profile = move |_: &mut Command| -> Result<(), String> {
-            match std::thread::current().id() == window {
-                true => Err("on the window's thread".into()),
-                false => Err("port the pack first".into()),
-            }
-        };
-        let run = Some("port:big".to_owned());
-        client(
+        let profile = |_: &mut Command| -> Result<(), String> { Err("port the pack first".into()) };
+        let mut steps = crate::play_step::Steps::new(&tx);
+        let prepared = prepare(
             Command::new("game"),
             profile,
-            Launch::default(),
-            Default::default(),
-            run,
-            tx,
+            &Launch::default(),
+            &Default::default(),
+            &tx,
+            &mut steps,
         );
-        let wait = std::time::Duration::from_secs(30);
-        // It says its step first, then ends.
-        let Msg::PlayStep(step) = rx.recv_timeout(wait).unwrap() else {
-            panic!("no step said");
-        };
-        assert_eq!(step, tr("Applying the instance's profile…"));
-        let Msg::JarClient { run, prepared } = rx.recv_timeout(wait).unwrap() else {
-            panic!("not the start's end");
-        };
-        assert_eq!(run.as_deref(), Some("port:big"));
-        assert_eq!((*prepared).unwrap_err(), "port the pack first");
+        assert_eq!(prepared.unwrap_err(), "port the pack first");
+        let said: Vec<String> = rx
+            .try_iter()
+            .filter_map(|m| match m {
+                Msg::PlayStep(step) => Some(step),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said, [tr("Applying the instance's profile…")]);
+    }
+
+    /// `prepare` must not emit `"Starting the game…"` because `launcher_play` emits it when
+    /// actually spawning the game process (otherwise the Console shows the line twice, #29619).
+    #[test]
+    fn prepare_does_not_emit_starting_the_game_before_spawn() {
+        let (tx, rx) = mpsc::channel();
+        let mut steps = crate::play_step::Steps::new(&tx);
+        let mut command = Command::new("game");
+        command.arg("--help");
+        let prepared = prepare(
+            command,
+            |_| Ok(()),
+            &Launch::default(),
+            &Default::default(),
+            &tx,
+            &mut steps,
+        );
+        assert!(prepared.is_ok());
+        steps.end();
+        let said: Vec<String> = rx
+            .try_iter()
+            .filter_map(|m| match m {
+                Msg::PlayStep(step) => Some(step),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            said,
+            [
+                tr("Applying the instance's profile…"),
+                tr("Preparing Java jars…"),
+            ]
+        );
+    }
+
+    /// A pack layering 107 jars names eight of them and counts the other 99, so the prompt
+    /// keeps a height its buttons fit under (#31623).
+    #[test]
+    fn the_consent_prompt_counts_the_jars_past_the_first_few() {
+        let jars: Vec<JarRef> = (0..107)
+            .map(|n| JarRef::new(format!("jar{n}"), "1.0".into(), "a".repeat(128)).unwrap())
+            .collect();
+        let detail = consent_detail(&jars);
+        assert_eq!(detail.matches("SHA-512: ").count(), 8);
+        assert!(detail.contains("jar7 1.0") && !detail.contains("jar8 1.0"));
+        assert!(detail.ends_with("…and 99 more"));
+        assert!(!consent_detail(&jars[..8]).contains("more"));
     }
 }

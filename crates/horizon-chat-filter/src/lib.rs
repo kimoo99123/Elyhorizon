@@ -1,4 +1,4 @@
-//! The dedicated server's chat filter (docs/chat-filter.md), without the game: `server.toml`'s
+//! The dedicated server's chat filter (docs/mutes.md), without the game: `server.toml`'s
 //! `[chat_filter]`, the matcher for the slur list (`data/slurs.txt`, or the owner's `words_file`), and
 //! the escalation (a refused message, then a mute, then a temporary ban), with the mutes kept in a file
 //! so that they outlive a restart. The server's hub (`horizon_client::lan`) asks it, through the engine's
@@ -12,9 +12,7 @@ mod normalise;
 
 use horizon_server_files::chat_guard::{self, ChatGuard, Loaded, Place};
 pub use horizon_server_files::chat_guard::{Action, Mute};
-pub use horizon_server_files::duration::{
-    DurationUnit, duration_parts, duration_text, now_millis, parse_duration,
-};
+pub use horizon_server_files::duration::{duration_text, now_millis};
 pub use normalise::{Run, Text};
 
 /// The list built into the game, used when `words_file` is empty.

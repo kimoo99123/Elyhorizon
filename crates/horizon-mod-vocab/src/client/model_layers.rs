@@ -143,6 +143,41 @@ impl PartPose {
             ..self
         }
     }
+
+    /// Whether every position, rotation and scale component is finite.
+    pub fn is_finite(self) -> bool {
+        self.to_array().into_iter().all(f32::is_finite)
+    }
+
+    /// Packs the nine pose numbers in `[x, y, z, x_rot, y_rot, z_rot, x_scale, y_scale, z_scale]` order.
+    pub const fn to_array(self) -> [f32; 9] {
+        [
+            self.x,
+            self.y,
+            self.z,
+            self.x_rot,
+            self.y_rot,
+            self.z_rot,
+            self.x_scale,
+            self.y_scale,
+            self.z_scale,
+        ]
+    }
+
+    /// Unpacks the nine pose numbers from `[x, y, z, x_rot, y_rot, z_rot, x_scale, y_scale, z_scale]`.
+    pub const fn from_array(v: [f32; 9]) -> Self {
+        Self {
+            x: v[0],
+            y: v[1],
+            z: v[2],
+            x_rot: v[3],
+            y_rot: v[4],
+            z_rot: v[5],
+            x_scale: v[6],
+            y_scale: v[7],
+            z_scale: v[8],
+        }
+    }
 }
 
 /// One box of a part (`CubeDefinition`), as a [`CubeListBuilder`] adds it.
@@ -622,6 +657,27 @@ impl ModelPart {
             .map(|(_, c)| c)
     }
 
+    /// The part at a slash-separated path such as `body/arm`. An empty path
+    /// names this part, as in [`Self::part_index`]. Returns `None` if any child
+    /// in the path is missing.
+    pub fn get_part(&self, path: &str) -> Option<&ModelPart> {
+        let mut part = self;
+        for name in path.split('/').filter(|name| !name.is_empty()) {
+            part = part.get_child(name)?;
+        }
+        Some(part)
+    }
+
+    /// The mutable part at a slash-separated path. Use this to pose a nested
+    /// part of a model tree before drawing it.
+    pub fn get_part_mut(&mut self, path: &str) -> Option<&mut ModelPart> {
+        let mut part = self;
+        for name in path.split('/').filter(|name| !name.is_empty()) {
+            part = part.get_child_mut(name)?;
+        }
+        Some(part)
+    }
+
     /// Its parts by name, in the order they draw.
     pub fn children(&self) -> impl Iterator<Item = (&str, &ModelPart)> {
         self.children.iter().map(|(n, c)| (n.as_str(), c))
@@ -707,6 +763,37 @@ impl ModelPart {
         }
         Some(part)
     }
+    /// How many parts it has, itself and every part under it.
+    pub fn part_count(&self) -> u32 {
+        1 + self
+            .children
+            .iter()
+            .map(|(_, c)| c.part_count())
+            .sum::<u32>()
+    }
+
+    /// The index of the part at `path` (`head/hat`, names joined by `/`; empty is this part) in
+    /// a model the game keeps (`DrawClientHost::keep_model`): this part is 0, then each part
+    /// in depth-first order of [`children`](Self::children), a part before the parts under it.
+    /// A `kept_model` draw names its parts by this index. None when no part has that path.
+    pub fn part_index(&self, path: &str) -> Option<u32> {
+        let mut part = self;
+        let mut index = 0;
+        for name in path.split('/').filter(|name| !name.is_empty()) {
+            index += 1;
+            let mut found = None;
+            for (child_name, child) in &part.children {
+                if child_name == name {
+                    found = Some(child);
+                    break;
+                }
+                index += child.part_count();
+            }
+            part = found?;
+        }
+        Some(index)
+    }
+
     /// Puts it and every part under it back at their initial poses, as
     /// `Model.resetPose` does before each frame's `setupAnim`.
     pub fn reset_all_poses(&mut self) {
@@ -966,5 +1053,48 @@ mod tests {
         let mut empty = value;
         empty["parts"] = serde_json::json!([]);
         assert!(serde_json::from_value::<MeshDefinition>(empty).is_err());
+    }
+
+    #[test]
+    fn posing_a_nested_part_changes_only_the_named_branch() {
+        let leaf = |x| ModelPart::new(Vec::new(), Vec::new(), PartPose::offset(x, 0.0, 0.0));
+        let branch = |x| ModelPart::new(Vec::new(), vec![("arm".into(), leaf(x))], PartPose::ZERO);
+        let mut model = ModelPart::new(
+            Vec::new(),
+            vec![("left".into(), branch(1.0)), ("right".into(), branch(2.0))],
+            PartPose::ZERO,
+        );
+
+        model
+            .get_part_mut("/left/arm/")
+            .unwrap()
+            .offset_pos([3.0, 0.0, 0.0]);
+        assert_eq!(model.get_part("left/arm").unwrap().x, 4.0);
+        assert_eq!(model.get_part("right/arm").unwrap().x, 2.0);
+        assert!(model.get_part_mut("missing/arm").is_none());
+        assert!(model.get_part("left/arm/tip").is_none());
+
+        model.get_part_mut("").unwrap().offset_pos([5.0, 0.0, 0.0]);
+        assert_eq!(model.x, 5.0);
+        model.reset_all_poses();
+        assert_eq!(model.get_part("left/arm").unwrap().x, 1.0);
+    }
+
+    /// A tree `a(b, c(d))` under the root: indices go depth first, a part before its children.
+    #[test]
+    fn part_indices_go_depth_first_in_child_order() {
+        let leaf = |children| ModelPart::new(Vec::new(), children, PartPose::ZERO);
+        let c = leaf(vec![("d".into(), leaf(Vec::new()))]);
+        let a = leaf(vec![("b".into(), leaf(Vec::new())), ("c".into(), c)]);
+        let root = leaf(vec![("a".into(), a), ("e".into(), leaf(Vec::new()))]);
+        assert_eq!(root.part_index(""), Some(0));
+        assert_eq!(root.part_index("a"), Some(1));
+        assert_eq!(root.part_index("a/b"), Some(2));
+        assert_eq!(root.part_index("a/c"), Some(3));
+        assert_eq!(root.part_index("a/c/d"), Some(4));
+        assert_eq!(root.part_index("e"), Some(5));
+        assert_eq!(root.part_index("a/x"), None);
+        assert_eq!(root.part_index("d"), None);
+        assert_eq!(root.part_count(), 6);
     }
 }

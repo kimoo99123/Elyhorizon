@@ -1,4 +1,4 @@
-//! Gives the Windows executable Horizon's icon and its stack, as horizon-client's
+//! Gives the Windows executable King Client's icon and its stack
 //! (`packaging/windows/exe.rs`).
 #[path = "../../packaging/windows/exe.rs"]
 mod windows_exe;

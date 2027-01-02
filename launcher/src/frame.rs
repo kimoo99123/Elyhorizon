@@ -1,5 +1,5 @@
 //! The glass look's frame (the mockup's `launcher-app.tsx`): the sidebar plate with the
-//! instances, the launcher's update, Sculk's card, Discord and the links; the top bar with the
+//! instances, the launcher's update, Discord and the links; the top bar with the
 //! pages in a glass tab strip, the player, Microsoft sign-in and Settings; and the menus they open.
 //! Dark appearance only for now (`docs/design-system.md`, "Glass").
 use super::*;
@@ -39,8 +39,8 @@ pub(crate) fn row_phase(id: &str, running: &[&str], starting: Option<&str>) -> O
     }
 }
 
-/// The rail's distance from the window's edges (`m-3.5`).
-pub const MARGIN: f32 = 14.;
+/// The top bar's room at its right end.
+const MARGIN: f32 = 14.;
 
 /// The rail's width at rest (icons) and open (icons and names), while the pointer is on it.
 pub const RAIL: f32 = 80.;
@@ -53,7 +53,7 @@ pub fn keep_clear(w: f32, h: f32, home: bool) -> rain::Keep {
     const TOP: f32 = 32. + MARGIN + theme::TOPBAR;
     const HERO: f32 = 400.;
     const HERO_WIDTH: f32 = 640.;
-    let left = MARGIN + RAIL;
+    let left = RAIL;
     let body = if home { HERO } else { TOP };
     rain::Keep([
         [0., 0., w, TOP],
@@ -148,8 +148,8 @@ fn measure(rows: &Rc<RefCell<HashMap<String, Bounds<Pixels>>>>, id: String) -> i
 }
 
 impl Launcher {
-    /// An instance's icon (`InstanceIcon`), `size` square with no frame: Horizon's mark tile for
-    /// Horizon's own instance; else its picture or the block chosen for it, round at 26 %; else
+    /// An instance's icon (`InstanceIcon`), `size` square with no frame: KNG Client's mark tile for
+    /// KNG Client's own instance; else its picture or the block chosen for it, round at 26 %; else
     /// its loader's or Minecraft's mark; else its initial on its colour (the accent when none was
     /// chosen), as `ColorTile` draws it.
     pub(super) fn glass_instance_icon(&mut self, i: &Instance, size: f32) -> AnyElement {
@@ -174,7 +174,7 @@ impl Launcher {
                         .into_any_element();
                 }
             }
-            // A Horizon instance with no icon of its own: its initial on a colour of the
+            // A KNG Client instance with no icon of its own: its initial on a colour of the
             // picker's, the same each time for the same instance, so several read apart on
             // the rail. Java and modded ones keep their game's or loader's mark.
             None if i.java.is_none() && i.kind != InstanceKind::Port => {
@@ -216,7 +216,7 @@ impl Launcher {
     /// A sidebar row's state line and its dot (the mockup's `statusOf`), from what the launcher
     /// knows of the instance.
     fn row_state(&self, i: &Instance) -> (Tone, String) {
-        let running = running_ids(self.client.is_some(), self.client_run.as_ref());
+        let running = self.running_instances();
         let phase = row_phase(&i.id, &running, self.starting_instance.as_deref());
         if phase == Some(RowPhase::Running) {
             return (Tone::Live, tr("Running").into());
@@ -265,7 +265,7 @@ impl Launcher {
                     summary.map_or_else(|| tr("Modpack").into(), |p| p.summary()),
                 )
             }
-            InstanceKind::Pack => (Tone::Off, tr("From Horizon's registry").into()),
+            InstanceKind::Pack => (Tone::Off, tr("From KNG Client's registry").into()),
         }
     }
 
@@ -322,10 +322,18 @@ impl Launcher {
                 InstanceKind::Default | InstanceKind::Own => {
                     !(on_packs && self.pack_open.is_some()) && selected.as_ref() == Some(&i.id)
                 }
+                InstanceKind::Pack => {
+                    !(on_packs && self.pack_open.is_some())
+                        && selected.as_ref() == Some(&i.id)
+                        && crate::instances_page::registry_pack_on_home(
+                            &self.instances.list,
+                            &i.work,
+                        )
+                        .is_some()
+                }
                 InstanceKind::Port => {
                     on_packs && self.pack_open.as_deref() == Some(&i.id["port:".len()..])
                 }
-                InstanceKind::Pack => false,
             };
             let state = self.row_state(&i);
             let icon = self.glass_instance_icon(&i, 38.);
@@ -348,6 +356,7 @@ impl Launcher {
                 .child(
                     ui::icon_button(
                         format!("side-more-{}", i.id),
+                        tr("More"),
                         "more-vertical",
                         32.,
                         18.,
@@ -406,7 +415,7 @@ impl Launcher {
                                 InstanceKind::Port => {
                                     this.show_modpack(Some(clicked.id["port:".len()..].into()))
                                 }
-                                InstanceKind::Pack => this.show_modpack(None),
+                                InstanceKind::Pack => this.open_registry_pack_home(&clicked.work),
                             }
                             cx.notify();
                         }))
@@ -469,15 +478,9 @@ impl Launcher {
                         .h(px(42.))
                         .px(px(17.5))
                         .rounded(px(radius::ROW))
-                        .border_1()
-                        .border_color(if active {
-                            white(ui::edge::STRONG)
-                        } else {
-                            gpui::transparent_black()
-                        })
                         .when(active, |d| d.bg(white(fill::ACTIVE)))
                         .cursor_pointer()
-                        .child(ui::hover_edge(&id, radius::ROW, fill::ROW_HOVER, true))
+                        .child(ui::hover_edge(&id, radius::ROW, fill::ROW_HOVER))
                         .child(ui::icon(icon, 19., white(ink::SOFT)).relative())
                         .child(
                             fade(ui::text(14., FontWeight::MEDIUM, ink::STRONG).relative())
@@ -492,8 +495,8 @@ impl Launcher {
             )
         };
 
-        // Add instance: the accent's outline, not the sun gradient, so Play stays the one bright
-        // button on Home.
+        // Add instance: a faint wash of the accent, not the sun gradient, so Play stays the one
+        // bright button on Home.
         let add = keyboard(
             track_hover(
                 div()
@@ -508,12 +511,8 @@ impl Launcher {
                     .px(px(17.5))
                     .rounded(px(radius::ROW))
                     .bg(ui::color(self.look.accent).opacity(0.08))
-                    .border_1()
-                    .border_color(ui::color(self.look.accent).opacity(0.5))
-                    .hover(|s| {
-                        s.bg(ui::color(self.look.accent).opacity(0.16))
-                            .border_color(ui::color(self.look.accent).opacity(0.8))
-                    })
+                    .hover(|s| s.bg(ui::color(self.look.accent).opacity(0.16)))
+                    .active(|s| s.bg(ui::color(self.look.accent).opacity(0.26)))
                     .cursor_pointer()
                     .child(ui::icon("plus-sign", 19., ui::color(soft)))
                     .child(
@@ -618,8 +617,6 @@ impl Launcher {
             .h(px(24.))
             .px(px(10.))
             .rounded_full()
-            .border_1()
-            .border_color(white(ui::edge::STRONG))
             .bg(white(fill::ACTIVE))
             .cursor_pointer()
             .child(ui::icon("arrow-down-01", 14., white(ink::STRONG)))
@@ -647,7 +644,7 @@ impl Launcher {
                     .flex_col()
                     .flex_1()
                     .min_h_0()
-                    .child(list)
+                    .child(crate::pad_nav::viewport_scope(list))
                     .when(below, |d| {
                         d.child(
                             div()
@@ -686,34 +683,9 @@ impl Launcher {
             .pt(px(4.))
             .child(rule());
         // The launcher's own update: the card while open; a dot on Settings while narrow.
-        let updating = match self.self_update {
-            SelfUpdate::Downloading(..) | SelfUpdate::Ready(_) => true,
-            SelfUpdate::Stuck(_) => !self.self_update_hidden,
-            _ => false,
-        };
+        let notice = self.launcher_update().sidebar();
         if open {
-            foot = foot.children(self.rail_update_card(soft, cx));
-            // Sculk's card (a sponsor), only where the rail is wide enough to show it.
-            // When the instances already overflow the rail, the list keeps the room.
-            if !self.settings.partner_hidden && p > 0.98 && !overflows {
-                let free = f32::from(window.viewport_size().height) - 420. - 52. * rows as f32;
-                let mut side = div().relative().mb(px(6.)).child(partner::card(
-                    "partner-side",
-                    RAIL_OPEN - 24.,
-                    free < partner::TALL_HEIGHT,
-                    &t,
-                ));
-                if self.settings.partner_seen_secs >= partner::SEEN_BEFORE_HIDE {
-                    side = side.child(partner::hide_button("partner-hide", &t).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.settings.partner_hidden = true;
-                            this.save_settings();
-                            cx.notify();
-                        }),
-                    ));
-                }
-                foot = foot.child(side);
-            }
+            foot = foot.children(notice.map(|notice| self.rail_update_card(notice, soft, cx)));
         }
 
         // Discord keeps its own blurple in every theme, as the icon at rest and the fill under the
@@ -765,13 +737,6 @@ impl Launcher {
             ));
         }
         let links = [
-            (
-                "sponsor",
-                tr("Sponsor"),
-                "favourite",
-                self.links.sponsor.clone(),
-            ),
-            ("roadmap", tr("Roadmap"), "map", self.links.roadmap.clone()),
             ("docs", tr("Documentation"), "book", self.links.docs.clone()),
             (
                 "website",
@@ -820,7 +785,7 @@ impl Launcher {
                     .absolute()
                     .top(px(9.))
                     .left(px(27.))
-                    .when(!(updating && !open), |d| d.invisible())
+                    .when(open || notice.is_none(), |d| d.invisible())
                     .child(ui::dot(Tone::Accent(soft))),
             )
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -857,7 +822,11 @@ impl Launcher {
         );
 
         let width = RAIL + (RAIL_OPEN - RAIL) * p;
-        crate::glass::plate(radius::PANEL)
+        // Flush with the window's left edge in the top bar's solid colour, so the two make one
+        // frame around the page and the column runs on unbroken under the bar.
+        div()
+            .relative()
+            .bg(crate::glass::frame_fill())
             .id("rail")
             .flex()
             .flex_col()
@@ -881,7 +850,7 @@ impl Launcher {
 
     /// The launcher's own update, as a card at the open rail's foot (while one downloads, waits,
     /// or could not be applied).
-    fn rail_update_card(&mut self, soft: u32, cx: &mut Context<Self>) -> Option<Div> {
+    fn rail_update_card(&self, notice: UpdateNotice<'_>, soft: u32, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let card = |title: String, right: Option<String>| {
             div()
@@ -890,8 +859,6 @@ impl Launcher {
                 .mb(px(6.))
                 .rounded(px(radius::ROW))
                 .bg(white(fill::FIELD))
-                .border_1()
-                .border_color(white(ui::edge::REST))
                 .p(px(12.))
                 .child(
                     div()
@@ -909,15 +876,13 @@ impl Launcher {
                         })),
                 )
         };
-        match &self.self_update {
-            SelfUpdate::Downloading(version, f) => Some(
-                card(
-                    trf("Launcher {version}", &[("version", version)]),
-                    Some(format!("{:.0}%", f * 100.)),
-                )
-                .child(div().mt(px(10.)).child(ui::bar(*f, soft))),
-            ),
-            SelfUpdate::Ready(version) => Some(
+        match notice {
+            UpdateNotice::Downloading(version, f) => card(
+                trf("Launcher {version}", &[("version", version)]),
+                Some(format!("{:.0}%", f * 100.)),
+            )
+            .child(div().mt(px(10.)).child(ui::bar(f, soft))),
+            UpdateNotice::Ready { version, .. } => {
                 card(tr("A new version is available").to_string(), None)
                     .child(
                         ui::text(12.5, FontWeight::NORMAL, ink::NOTE)
@@ -925,64 +890,53 @@ impl Launcher {
                             .child(self.launcher_ready_note(version)),
                     )
                     .child(
-                        ui::solid("update-launcher", tr("Update now"), 32., 13., &t)
-                            .mt(px(10.))
-                            .w_full()
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.apply_launcher_update(cx);
-                                cx.notify();
-                            })),
-                    ),
-            ),
-            SelfUpdate::Stuck(error) if !self.self_update_hidden => {
-                let why = self.launcher_update_help(error.as_deref());
-                let url = backend::download_page(&self.links.website);
-                Some(
-                    card(tr("A new version is available").to_string(), None)
-                        .child(
-                            ui::text(12.5, FontWeight::NORMAL, ink::NOTE)
-                                .mt(px(6.))
-                                .child(why),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
+                        self.update_button(
+                            ui::solid("update-launcher", tr("Update now"), 32., 13., &t)
                                 .mt(px(10.))
-                                .when(self.launcher_download_available(), |actions| {
-                                    actions.child(
-                                        ui::solid(
-                                            "download-launcher",
-                                            tr("Download again"),
-                                            32.,
-                                            13.,
-                                            &t,
-                                        )
-                                        .w_full()
-                                        .on_click(move |_, _, cx| cx.open_url(&url)),
-                                    )
-                                })
-                                .child(
+                                .w_full(),
+                            UpdateAction::Apply,
+                            cx,
+                        ),
+                    )
+            }
+            UpdateNotice::Recovery {
+                error, download, ..
+            } => card(tr("A new version is available").to_string(), None)
+                .child(
+                    ui::text(12.5, FontWeight::NORMAL, ink::NOTE)
+                        .mt(px(6.))
+                        .child(self.launcher_update_help(error)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .mt(px(10.))
+                        .when_some(download, |actions, action| {
+                            actions.child(
+                                self.update_button(
                                     ui::solid(
-                                        "dismiss-launcher-update",
-                                        tr("Dismiss"),
+                                        "download-launcher",
+                                        tr("Download again"),
                                         32.,
                                         13.,
                                         &t,
                                     )
-                                    .w_full()
-                                    .on_click(cx.listener(
-                                        |this, _: &ClickEvent, _, cx| {
-                                            this.self_update_hidden = true;
-                                            cx.notify();
-                                        },
-                                    )),
+                                    .w_full(),
+                                    action,
+                                    cx,
                                 ),
+                            )
+                        })
+                        .child(
+                            self.dismiss_update_button(
+                                ui::solid("dismiss-launcher-update", tr("Dismiss"), 32., 13., &t)
+                                    .w_full(),
+                                cx,
+                            ),
                         ),
-                )
-            }
-            _ => None,
+                ),
         }
     }
 
@@ -991,10 +945,17 @@ impl Launcher {
     /// Launcher settings live in the rail.
     pub(super) fn glass_topbar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
+        let has_smp = self.official_smp_address().is_some();
         let compact = self.window_width < crate::glass_home::COMPACT;
         // Near the window's smallest width (960) the page tabs need all the room: the player is
         // only a face and Sign in only its logo, each with a tooltip.
-        let tight = self.window_width < 1000.;
+        let tight = crate::glass_smp::topbar_tight(self.window_width, has_smp);
+        let search_compact = crate::glass_smp::topbar_search_compact(
+            self.window_width,
+            compact,
+            has_smp,
+            self.accounts.selected().is_none(),
+        );
         let mark = div()
             .flex()
             .flex_none()
@@ -1044,10 +1005,8 @@ impl Launcher {
                 .when(!open, |d| d.hover(|s| s.bg(white(0.09))))
                 .cursor_pointer()
                 .child(
-                    div().size(px(26.)).rounded(px(7.)).overflow_hidden().child(
-                        self.profile_heads
-                            .draw(face.as_deref(), 26., self.scale, &t),
-                    ),
+                    self.profile_heads
+                        .draw(face.as_deref(), 26., 7., self.scale, &t),
                 )
                 .children(signed_in.then(|| {
                     div()
@@ -1079,7 +1038,7 @@ impl Launcher {
                     }
                     this.account_menu = !this.account_menu;
                     if this.account_menu {
-                        this.accounts = Accounts::load();
+                        this.replace_accounts(Accounts::load());
                         this.load_profile_heads();
                     }
                     cx.notify();
@@ -1119,6 +1078,42 @@ impl Launcher {
                 &t,
             )
         });
+        // Subtle Sponsor link in the top bar so it stays accessible without cluttering Versions.
+        let sponsor = (!self.links.sponsor.is_empty()).then(|| {
+            let url = self.links.sponsor.clone();
+            let sp_id = SharedString::from("topbar-sponsor");
+            keyboard(
+                track_hover(
+                    div()
+                        .id(sp_id.clone())
+                        .relative()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(7.))
+                        .h(px(38.))
+                        .when(compact, |d| d.w(px(38.)))
+                        .when(!compact, |d| d.px(px(12.)))
+                        .rounded(px(radius::CONTROL))
+                        .bg(white(fill::ROW_HOVER))
+                        .cursor_pointer()
+                        .child(ui::hover_edge(&sp_id, radius::CONTROL, fill::HOVER))
+                        .child(ui::icon("favourite", 15., white(ink::SOFT)).relative())
+                        .when(!compact, |d| {
+                            d.child(
+                                ui::text(13.5, FontWeight::MEDIUM, ink::STRONG)
+                                    .relative()
+                                    .child(tr("Sponsor")),
+                            )
+                        })
+                        .when(compact, |d| d.tooltip(ui::tip(tr("Sponsor"))))
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                    sp_id,
+                ),
+                &t,
+            )
+        });
         // Search: the palette (⌘K or Ctrl+K anywhere), as a field-shaped button.
         let sid = SharedString::from("topbar-search");
         let key: &str = if cfg!(target_os = "macos") {
@@ -1136,17 +1131,15 @@ impl Launcher {
                     .items_center()
                     .gap(px(10.))
                     .h(px(38.))
-                    .w(px(if compact { 38. } else { 230. }))
-                    .when(compact, |d| d.justify_center())
-                    .when(!compact, |d| d.px(px(12.)))
+                    .w(px(if search_compact { 38. } else { 230. }))
+                    .when(search_compact, |d| d.justify_center())
+                    .when(!search_compact, |d| d.px(px(12.)))
                     .rounded(px(radius::CONTROL))
                     .bg(white(fill::FIELD))
-                    .border_1()
-                    .border_color(white(ui::edge::REST))
                     .cursor_pointer()
-                    .child(ui::hover_edge(&sid, radius::CONTROL, fill::HOVER, true))
+                    .child(ui::hover_edge(&sid, radius::CONTROL, fill::HOVER))
                     .child(ui::icon("search-01", 16., white(ink::QUIET)).relative())
-                    .when(!compact, |d| {
+                    .when(!search_compact, |d| {
                         d.child(
                             ui::text(13.5, FontWeight::NORMAL, ink::QUIET)
                                 .relative()
@@ -1164,12 +1157,10 @@ impl Launcher {
                                 .h(px(20.))
                                 .px(px(6.))
                                 .rounded(px(5.))
-                                .border_1()
-                                .border_color(white(ui::edge::REST))
                                 .child(key.to_string()),
                         )
                     })
-                    .when(compact, |d| d.tooltip(ui::tip(tr("Search…"))))
+                    .when(search_compact, |d| d.tooltip(ui::tip(tr("Search…"))))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.palette_toggle(window, cx);
                         cx.notify();
@@ -1178,17 +1169,19 @@ impl Launcher {
             ),
             &t,
         );
+        let smp_pill = self.glass_smp_topbar_pill(cx);
         // The build log isn't a top-bar button: it pushed the pages off the bar during a build.
         // It opens from the build card and from each mod's menu.
+        // Flush across the window's top in the rail's solid colour, so the two read as one frame
+        // around the page.
         div()
+            .bg(crate::glass::frame_fill())
             .flex()
             .flex_none()
             .items_center()
             .gap(px(12.))
             .h(px(64.))
-            .pl(px(MARGIN))
-            .pr(px(MARGIN + 8.))
-            .pt(px(4.))
+            .pr(px(MARGIN))
             .child(mark)
             .child(strip)
             .children(self.toast_in_topbar())
@@ -1199,6 +1192,8 @@ impl Launcher {
                     .flex_none()
                     .items_center()
                     .gap(px(8.))
+                    .children(smp_pill)
+                    .children(sponsor)
                     .child(search)
                     .child(account)
                     .children(sign_in),
@@ -1213,7 +1208,7 @@ impl Launcher {
         let t = self.theme;
         let soft = self.look.accent_soft;
         let now = self.accounts.selected().map(|a| a.uuid.clone());
-        let mut menu = ui::popover(250.)
+        let mut menu = ui::drop_in("account-menu", ui::popover(250.))
             .id("account-menu")
             .occlude()
             .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
@@ -1242,11 +1237,10 @@ impl Launcher {
                             div()
                                 .relative()
                                 .size(px(30.))
-                                .rounded(px(8.))
-                                .overflow_hidden()
                                 .child(self.profile_heads.draw(
                                     Some(who.as_str()),
                                     30.,
+                                    8.,
                                     self.scale,
                                     &t,
                                 )),
@@ -1316,7 +1310,13 @@ impl Launcher {
         // ends 6 px inside the row and sits in the row's middle.
         let x = f32::from(row.origin.x + row.size.width) - 6. + 12.;
         let button_top = f32::from(row.origin.y) + (f32::from(row.size.height) - 32.) / 2.;
-        let y = (button_top - 8.).min(height - 330.).max(8.);
+        // The note under Remove… takes a few lines more.
+        let tall = if confirm && instance.kind == InstanceKind::Default {
+            420.
+        } else {
+            330.
+        };
+        let y = (button_top - 8.).min(height - tall).max(8.);
         let item = |key: &'static str, icon: &'static str, label: String| {
             ui::menu_row(format!("row-menu-{key}"), icon, label, false, &t)
         };
@@ -1344,7 +1344,13 @@ impl Launcher {
             } else {
                 tr("Create a desktop shortcut")
             },
-            if confirm {
+            if instance.kind == InstanceKind::Default {
+                if confirm {
+                    tr("Click again to remove")
+                } else {
+                    tr("Remove…")
+                }
+            } else if confirm {
                 tr("Click again to delete")
             } else {
                 tr("Delete…")
@@ -1357,7 +1363,7 @@ impl Launcher {
             .max(250.)
             .min((viewport_width - 16.).max(0.));
         let x = x.min(viewport_width - width - 8.).max(8.);
-        let mut menu = ui::popover(width)
+        let mut menu = ui::drop_in("row-menu", ui::popover(width))
             .id("row-menu")
             .occlude()
             .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
@@ -1424,7 +1430,7 @@ impl Launcher {
                     },
                 )),
             );
-        // Horizon's own instance can't be deleted, nor one while a game runs.
+        // KNG Client's own instance can't be deleted, nor one while a game runs.
         let can_delete = instance.kind != InstanceKind::Default
             && self.client.is_none()
             && self.starting_client.is_none();
@@ -1444,6 +1450,15 @@ impl Launcher {
             delete.opacity(0.4).cursor_default()
         };
         menu = menu.child(div().mt(px(4.)).child(delete));
+        if confirm && instance.kind == InstanceKind::Default {
+            menu = menu.child(
+                ui::text(12.5, FontWeight::NORMAL, ink::NOTE)
+                    .px(px(12.))
+                    .pb(px(8.))
+                    .line_height(px(18.))
+                    .child(crate::instances_page::removal_note(&instance.name)),
+            );
+        }
         Some(
             deferred(anchored().position(point(px(x), px(y))).child(menu))
                 .with_priority(1)

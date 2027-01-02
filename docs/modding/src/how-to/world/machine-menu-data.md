@@ -41,6 +41,14 @@ ordinary behavior; an aborted outer transaction restores the vector that existed
 before its first write, including writes committed by children. The normal menu
 broadcast delivers committed changes to viewers.
 
+Each value reaches the screen whole, as the `i32` the server holds: `ContainerSetData`
+carries a short, as vanilla's, and when a broadcast changes more than one slot, or one whose
+value is outside the short (an energy amount in the millions) or was when last sent, the slots
+it changed go to a Horizon client whole on `horizon:menu_data` first, so a screen never shows a
+short in between. One change inside the short goes as the short alone. A 64-bit amount takes two
+slots, its low and high halves, with no cap at 2³² − 1; halves that change in the same broadcast
+reach the screen together.
+
 The public handle resolves one entity's lifecycle generation as well as its level
 and position. Removal, replacement and chunk reload make it stale; in-place data
 edits preserve it. It is not a borrowed-payload API.
@@ -63,6 +71,47 @@ indices, unknown/air/zero-count stacks and counts above the registered or
 component-overridden maximum return `BlockEntityItemError`, never a partial write
 or silent count clamp. A stale handle refuses a replacement rather than accessing
 its container; acquire a new handle for the replacement.
+
+## Transfer between two loaded levels
+
+Use `transfer_block_items` for a single pair of internal machine slots. Supply a
+`BlockSlotChange` in the acting server level and another in a different open
+level. Each change gives the holder, slot number, exact `item_slot` snapshot and
+desired replacement. `None` means empty. Neither a player nor a chunk ticket is
+required. The call never opens a level or loads a chunk.
+
+For example, to take the whole remote stack into an empty local slot and pay seven
+units from a local energy buffer, first read `source` from `remote.item_slot(host, 0)`
+and look up `battery` with the [energy capability](../../concepts/capabilities/block-energy.md).
+Then run this outside any other transaction.
+
+```rust,ignore
+use mod_api::{BlockSlotChange, transfer_block_items};
+
+let receive = BlockSlotChange::new(local, 0, None, source.clone());
+let send = BlockSlotChange::new(remote, 0, source, None);
+transfer_block_items(host, receive, send, |host, tx| {
+    battery.extract(host, tx, 7) == 7
+})?;
+```
+
+Both slots must change. Physical moves preserve the item, components and combined
+count. For a drive with encoded stock, either slot can instead keep one cell of
+the same item and change only its `minecraft:custom_data`. The mod must check its
+own stock format and balance the deposit or withdrawal. Use the original slot
+snapshots even when you construct new replacement values. The server takes physical
+stack identities from those holders, including when a WebAssembly mod sends only
+the public item value. A stack with tracked contents can move whole into an empty
+slot. Splitting or merging those identities is refused.
+
+The callback runs before final validation, so use only journaled writes there.
+Returning `false` after a partial charge restores what the handler took.
+`BlockTransferError::Changed` means a snapshot no longer matches. A removed,
+replaced or unloaded target gives `Remote(BlockEntityItemError::Stale)`. Read a
+fresh pair before trying again. A bad index, an oversized stack or a menu veto
+also aborts the charge and leaves both inventories unchanged. The same silent
+write and automation rules as `set_item_slot` apply. Send any explicit
+notifications after success.
 
 ## Skip unchanged tick write-back
 

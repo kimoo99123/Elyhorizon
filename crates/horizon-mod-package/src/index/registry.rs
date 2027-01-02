@@ -51,6 +51,12 @@ pub struct Entry {
     /// by login and always waits for a reviewer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub owner_ids: Vec<u64>,
+    /// The primary project this package is grouped under as a companion
+    /// ([`Project::companion_of`]), or None for a primary project. The
+    /// primary must be listed by an owner in common, checked when the
+    /// index is built ([`Index::check`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_of: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub license: String,
     /// Defaults to the repository's address.
@@ -183,6 +189,15 @@ impl Entry {
         if self.owners.is_empty() {
             errors.push(format!("{id}: needs at least one owner (a GitHub login)"));
         }
+        if let Some(primary) = &self.companion_of {
+            if !valid_id(primary) {
+                errors.push(format!(
+                    "{id}: companion_of {primary:?} is not [a-z0-9_]{{1,64}}"
+                ));
+            } else if primary == id {
+                errors.push(format!("{id}: companion_of is its own id"));
+            }
+        }
         // Once an entry records IDs, only they make an owner: a login added to `owners` alone would
         // silently not be one (and be refused while listed). Both lists name the same accounts.
         if !self.owner_ids.is_empty() && self.owner_ids.len() != self.owners.len() {
@@ -291,7 +306,16 @@ pub fn load(registry: &Path) -> Result<(Vec<Entry>, Vec<Revoked>), Vec<String>> 
             .map_err(|e| e.to_string())
             .and_then(|text| toml::from_str::<Entry>(&text).map_err(|e| e.to_string()));
         match parsed {
-            Ok(entry) if entry.id == stem => entries.push(entry),
+            Ok(entry) if entry.id == stem => {
+                // A version's file is found by its hash, so the hash is a path wherever an entry
+                // goes: a pull request's own text must be nothing but a hash.
+                for v in &entry.versions {
+                    if let Err(e) = hex64(&v.sha256) {
+                        errors.push(format!("{ENTRIES}/{name}: version {}: {e}", v.version));
+                    }
+                }
+                entries.push(entry);
+            }
             Ok(entry) => errors.push(format!(
                 "{ENTRIES}/{name}: its id is {:?}; the file must be {ENTRIES}/{}.toml",
                 entry.id, entry.id
@@ -400,6 +424,7 @@ pub fn project(entry: &Entry, src: &Sources) -> Result<Project, Vec<String>> {
         tags: entry.tags.clone(),
         screenshots,
         key: entry.key.as_ref().map(|k| k.trim().to_owned()),
+        companion_of: entry.companion_of.clone(),
         versions,
         downloads: 0,
         stars: 0,
@@ -513,6 +538,7 @@ fn version_at(
     }
     Ok(Version {
         native_binaries: v.native_binaries.clone(),
+        wasm: facts.wasm,
         version: v.version.clone(),
         published: v.published.clone(),
         changelog: v.changelog.clone(),
@@ -521,6 +547,8 @@ fn version_at(
         capabilities: facts.capabilities.into(),
         game: v.game.clone(),
         requires: facts.requires,
+        dependencies: facts.dependencies,
+        optional_dependencies: facts.optional_dependencies,
         file: File {
             url,
             name: v.file.clone(),
@@ -605,6 +633,93 @@ pub fn release_version(entry: &Entry, r: &Release, path: &Path) -> Result<Versio
     version_at(entry, &v, path, url)
 }
 
+/// Pre-checks a new release's required dependencies against the registry checkout's entries
+/// (`mods/*.toml`), cached repository releases (`versions/<id>.json`), and takedowns
+/// (`revoked.toml`), rejecting missing, unsatisfied, or taken-down providers before the full
+/// index is built.
+pub fn check_release_dependencies(
+    checkout: &Path,
+    entries: &[Entry],
+    revoked: &[Revoked],
+    version: &Version,
+) -> Result<(), String> {
+    let is_revoked = |id: &str, sha256: &str| {
+        revoked.iter().any(|r| {
+            r.id == id
+                && r.sha256
+                    .as_ref()
+                    .is_none_or(|h| h.eq_ignore_ascii_case(sha256))
+        })
+    };
+    for r in &version.dependencies {
+        let Some(dep) = entries.iter().find(|e| e.id == r.id) else {
+            return Err(format!("depends on {}, which is not in the registry", r.id));
+        };
+        if revoked.iter().any(|t| t.id == r.id && t.sha256.is_none()) {
+            return Err(format!("depends on {}, which was taken down", r.id));
+        }
+        let req = if r.version.is_empty() {
+            None
+        } else {
+            let parsed = semver::VersionReq::parse(&r.version).map_err(|_| {
+                format!(
+                    "depends on {} with bad version requirement {:?}",
+                    r.id, r.version
+                )
+            })?;
+            (parsed != semver::VersionReq::STAR).then_some(parsed)
+        };
+        let cached = match dep.repo {
+            Some(_) => Cache::read(checkout, &r.id)?,
+            None => Cache::default(),
+        };
+        let versions: Vec<(&str, &str)> = dep
+            .versions
+            .iter()
+            .map(|v| (v.version.as_str(), v.sha256.as_str()))
+            .chain(
+                cached
+                    .versions
+                    .iter()
+                    .map(|v| (v.version.as_str(), v.file.sha256.as_str())),
+            )
+            .collect();
+        if versions.is_empty() {
+            return Err(format!(
+                "depends on {}, which has no published version in the registry",
+                r.id
+            ));
+        }
+        let matches_req = |ver_str: &str| {
+            req.as_ref().is_none_or(|req| {
+                crate::dependencies::parse_version(ver_str).is_ok_and(|ver| req.matches(&ver))
+            })
+        };
+        let any_matching = versions.iter().any(|(ver, _)| matches_req(ver));
+        let any_available = versions
+            .iter()
+            .any(|(ver, sha)| matches_req(ver) && !is_revoked(&r.id, sha));
+        if !any_available {
+            return Err(match (any_matching, &req) {
+                (true, Some(_)) => format!(
+                    "depends on {} {}, whose matching versions were taken down",
+                    r.id, r.version
+                ),
+                (true, None) => format!("depends on {}, whose versions were taken down", r.id),
+                (false, Some(_)) => format!(
+                    "depends on {} {}, which no published version in the registry satisfies",
+                    r.id, r.version
+                ),
+                (false, None) => format!(
+                    "depends on {}, which has no published version in the registry",
+                    r.id
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// A project's page file as it would fill `entry` (which names the repository): refused when it
 /// has keys other than [`Page`]'s, or leaves the page incomplete.
 pub fn page(entry: &Entry, text: &str) -> Result<Page, String> {
@@ -668,7 +783,34 @@ pub fn build(src: &Sources) -> Result<Index, Vec<String>> {
     };
     let local = src.release.starts_with("file:///");
     index.check_with(local).map_err(|e| vec![e])?;
+    check_pack_pins(&index).map_err(|e| vec![e])?;
     Ok(index)
+}
+
+/// Publication checks the pack as a closed set. An unrelated version in the
+/// registry can satisfy the index-wide range check without being in the pack.
+/// Compatibility with a particular installed game stays a launcher decision.
+fn check_pack_pins(index: &Index) -> Result<(), String> {
+    for pack in index.projects.iter().filter(|p| p.kind == Kind::Modpack) {
+        for v in &pack.versions {
+            if let Some(missing) = index.missing_pack_dependency(v, &|_, _| true) {
+                return Err(format!(
+                    "{} {}: the modpack's pins do not satisfy {} {}",
+                    pack.id, v.version, missing.id, missing.version
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Format a built index for publication. JSON escapes, indentation and the final
+/// newline count towards the same document limits as on the reader.
+pub fn encode(index: &Index) -> Result<String, String> {
+    let mut text = serde_json::to_string_pretty(index).map_err(|e| e.to_string())?;
+    text.push('\n');
+    super::validation::document(&text)?;
+    Ok(text)
 }
 
 /// What a pull request changes, for its reviewers.
@@ -781,6 +923,14 @@ pub fn review_with_revoked(
                 old.id,
                 ids(&old.owner_ids),
                 ids(&new.owner_ids)
+            ));
+        }
+        if new.companion_of != old.companion_of {
+            r.notes.push(format!(
+                "{}: its companion group {} -> {}: check the entries share an owner",
+                old.id,
+                old.companion_of.as_deref().unwrap_or("(none)"),
+                new.companion_of.as_deref().unwrap_or("(none)")
             ));
         }
         if new.key != old.key {

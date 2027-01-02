@@ -4,13 +4,11 @@
 //! crafting animation ticks, and the menu with its toggleable slots.
 use super::*;
 use horizon_client::{
-    advancements as adv,
     containers::Crafter,
     hud::{HudBatch, rgba},
     menu::{Maps as _, Menu},
 };
 use horizon_protocol::packets::play::{self, Serverbound as S};
-use serde_json::Value;
 
 /// `CrafterBlock`'s crafting animation length.
 const CRAFTING_TICKS: i32 = 6;
@@ -61,19 +59,11 @@ fn witness_turns<'g>(
         .map(|g| g.conn)
         .collect()
 }
-/// Whether an advancement condition's `recipes` entry names the recipe.
-fn recipe_matches(condition: &Value, id: &str) -> bool {
-    match condition {
-        Value::String(s) => s == id,
-        Value::Array(list) => list.iter().any(|v| v.as_str() == Some(id)),
-        _ => true,
-    }
-}
 
 impl Game<'_> {
     /// `Level.setBlock` of one boolean property of the block at `pos`.
     pub(crate) fn set_bool_prop(&mut self, pos: Pos, key: &str, value: bool, flags: i32) {
-        let registry = self.pack.assets.registry;
+        let registry = &self.pack.assets.registry;
         let old = self.world.block(pos.0, pos.1, pos.2);
         let Some(mut state) = registry.state(old).cloned() else {
             return;
@@ -130,9 +120,18 @@ impl Game<'_> {
         let Some(crafter) = self.crafter_at(key) else {
             return Ok(());
         };
+        if crafter
+            .items
+            .iter()
+            .flatten()
+            .any(|stack| self.quarantine_holds(stack))
+        {
+            self.dispenser_event(1050, key, 0);
+            return Ok(());
+        }
         let grid: Vec<Option<ItemStack>> = crafter.items.to_vec();
         // Query active world recipes with this level's saved-map context.
-        let maps = self.level_maps(grid.iter().flatten());
+        let maps = self.level_maps();
         let found = self
             .recipes()
             .find_for(
@@ -144,7 +143,25 @@ impl Game<'_> {
             )
             .map(|(name, result)| (name.to_owned(), result))
             .filter(|(_, result)| result.count > 0);
-        let Some((recipe, mut result)) = found else {
+        let Some((recipe, result)) = found else {
+            self.dispenser_event(1050, key, 0);
+            return Ok(());
+        };
+        // The mods may replace the result `assemble` made or take it away
+        // (`prepare_block_craft`); with none left, the crafter fails as for an
+        // empty result: the fail event, nothing used.
+        let mut result = Some(result);
+        if mod_api::__private::listened(mod_api::HookId::PrepareBlockCraft) {
+            let kind = self.res.facts().get(state).name.clone();
+            let id = horizon_client::crafting::qualified(&recipe);
+            self.native_prepare_block_craft(
+                [key.0, key.1, key.2],
+                &kind,
+                Some(id.as_str()),
+                &mut result,
+            );
+        }
+        let Some(mut result) = result else {
             self.dispenser_event(1050, key, 0);
             return Ok(());
         };
@@ -167,15 +184,28 @@ impl Game<'_> {
         );
         // ItemStack.onCraftedBySystem invokes MapItem.onCraftedPostProcess
         // before dispensing, registering the derived map under its new id.
+        let maps = self.level_maps();
         Menu::map_crafted(Some(&maps), &mut result);
-        self.register_made_maps(maps);
+        self.register_made_maps(maps.finish());
         // The remainders come from the grid as it was before anything moved.
         let remainders = self
             .recipes()
-            .remainders(&recipe, &grid, 3, &|s| self.crafting_remainder(s));
-        self.crafter_eject(key, facing, result, &recipe);
+            .remainders(&self.loop_context, &recipe, &grid, 3, &|s| {
+                self.crafting_remainder(s)
+            });
+        if self.provenance_on() {
+            let count = result.count;
+            self.provenance_minted_count_by(
+                &mut result,
+                count,
+                horizon_core::provenance::MintSource::Craft,
+                horizon_core::provenance::Actor::Server,
+                [key.0, key.1, key.2],
+            );
+        }
+        self.crafter_eject(key, facing, result, &recipe, &grid);
         for rest in remainders.into_iter().flatten() {
-            self.crafter_eject(key, facing, rest, &recipe);
+            self.crafter_eject(key, facing, rest, &recipe, &grid);
         }
         // One of each input used, from the slots that held one: a part in front may have handed
         // the output on into an empty slot of this grid.
@@ -199,7 +229,15 @@ impl Game<'_> {
         Ok(())
     }
     /// `CrafterBlock.dispenseItem`: into the container in front, else out as an item.
-    fn crafter_eject(&mut self, pos: Pos, facing: Direction, stack: ItemStack, recipe: &str) {
+    /// `used` is the grid as the craft began: a mod's part may hand output back into it.
+    fn crafter_eject(
+        &mut self,
+        pos: Pos,
+        facing: Direction,
+        stack: ItemStack,
+        recipe: &str,
+        used: &[Option<ItemStack>],
+    ) {
         let target = offset(pos, facing);
         let mut rest = stack;
         let side = facing.opposite();
@@ -214,7 +252,7 @@ impl Game<'_> {
                 return;
             }
             self.spawn_dispensed(pos, facing, rest, 6);
-            self.crafter_crafted_notice(pos, facing, recipe);
+            self.crafter_crafted_notice(pos, facing, recipe, used);
             return;
         }
         self.with_container_at(target, side, |game, into| match into {
@@ -232,40 +270,34 @@ impl Game<'_> {
             return;
         }
         self.spawn_dispensed(pos, facing, rest, 6);
-        self.crafter_crafted_notice(pos, facing, recipe);
+        self.crafter_crafted_notice(pos, facing, recipe, used);
     }
     /// The trigger and the sound and particle events after an ejected result.
-    fn crafter_crafted_notice(&mut self, pos: Pos, facing: Direction, recipe: &str) {
+    fn crafter_crafted_notice(
+        &mut self,
+        pos: Pos,
+        facing: Direction,
+        recipe: &str,
+        used: &[Option<ItemStack>],
+    ) {
         // The crafter crafts in its scheduled tick, outside any player's turn,
         // and a server has no player of its own: each of the level's players
         // the trigger reaches hears it in their own turn.
         let near = crafter_witnesses(pos, self.level_players_iter());
         if !near.is_empty() {
+            const TRIGGER: &str = "minecraft:crafter_recipe_crafted";
             let id = horizon_client::crafting::qualified(recipe);
             let me = horizon_client::lan::playerdata::ints_uuid(self.acting_uuid());
             if self.player.is_some() && !self.lan_acting_fake && near.contains(&me) {
-                self.trigger_crafter_recipe_crafted(&id);
+                self.trigger_recipe_crafted(TRIGGER, &id, used);
             }
             let guests = self.lan.iter().flat_map(|h| h.hub.guests.iter());
             for conn in witness_turns(&near, guests) {
-                self.as_guest(conn, |g| g.trigger_crafter_recipe_crafted(&id));
+                self.as_guest(conn, |g| g.trigger_recipe_crafted(TRIGGER, &id, used));
             }
         }
         self.dispenser_event(1049, pos, 0);
         self.dispenser_event(2010, pos, facing as i32);
-    }
-    /// `CrafterRecipeCraftedTrigger` for the player in place.
-    fn trigger_crafter_recipe_crafted(&mut self, id: &str) {
-        let me = self.player_entity_for("minecraft:crafter_recipe_crafted");
-        self.trigger("minecraft:crafter_recipe_crafted", move |c, w| {
-            let ctx = adv::Entities {
-                this: Some(&me),
-                origin: me.position,
-                tool: None,
-                block_pos: None,
-            };
-            adv::conditions(&c["player"], &ctx, w) && recipe_matches(&c["recipes"], id)
-        });
     }
     /// The two insert loops of `dispenseItem`: one item at a time when the
     /// container holds fewer than the stack (`Container.getMaxStackSize`) or is
@@ -485,6 +517,90 @@ mod tests {
         c.set_slot_state(4, true);
         assert_eq!(c.redstone_signal(), 1);
     }
+    #[test]
+    #[ignore = "daily"]
+    fn provenance_quarantine_redstone_crafter_waits_for_release() {
+        use crate::game::native_guest_turn_tests::with_guests;
+        use horizon_core::provenance::{
+            Actor, Loaded, Location, MintSource, Minted, Query, StackId,
+        };
+
+        with_guests(|game| {
+            game.build_registries();
+            game.set_allow_commands(true);
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
+            let pos = BlockPos::new(4, 64, 5);
+            game.block_ticks.add_empty_chunk(pos.chunk()).unwrap();
+            assert!(game.run_command("setblock 4 64 5 crafter"));
+            let key = (pos.x, pos.y, pos.z);
+            let state = game.world.block(pos.x, pos.y, pos.z);
+
+            let dir = tempfile::tempdir().unwrap();
+            let Loaded::Active(sink) = horizon_antidupe::load_from_server_toml(
+                "[antidupe]\nenabled=true\nmode='quarantine'\nlog=''",
+                dir.path(),
+            ) else {
+                panic!("expected quarantine ledger")
+            };
+            let mut log = ItemStack::new("minecraft:oak_log", 1);
+            log.stack_id = StackId::from_raw(sink.reserve(1).start);
+            sink.minted(&Minted {
+                tick: 0,
+                id: log.stack_id,
+                item: log.item.clone(),
+                count: 1,
+                actor: Actor::Server,
+                source: MintSource::Command,
+                at: Location::Block {
+                    dim: 0,
+                    pos: [4, 64, 5],
+                    slot: 0,
+                },
+            });
+            assert!(
+                sink.query_as(0, &Query::Quarantine(log.stack_id), 1, Actor::Server)
+                    .lines[0]
+                    .ends_with("held.")
+            );
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .set_provenance(Some(sink.clone()));
+            let mut crafter = Crafter::default();
+            crafter.items[0] = Some(log.clone());
+            game.world
+                .block_entities
+                .insert(key, BlockEntity::Crafter(crafter));
+            game.crafter_dispense(pos, state).unwrap();
+            assert_eq!(
+                game.crafter_at(key).unwrap().items[0]
+                    .as_ref()
+                    .unwrap()
+                    .stack_id
+                    .raw(),
+                log.stack_id.raw()
+            );
+            assert!(game.dropped.is_empty());
+
+            assert!(
+                sink.query_as(0, &Query::Release(log.stack_id), 2, Actor::Server)
+                    .lines[0]
+                    .ends_with("released.")
+            );
+            game.lan.as_mut().unwrap().hub.drain_provenance_alerts();
+            game.crafter_dispense(pos, state).unwrap();
+            assert!(game.crafter_at(key).unwrap().items[0].is_none());
+            assert!(
+                game.dropped
+                    .iter()
+                    .any(|drop| drop.stack.item.as_ref() == "minecraft:oak_planks")
+            );
+        });
+    }
+
     /// `CrafterBlockEntity.setSlotState`: a slot toggled in the menu lands on
     /// the block entity itself, whose `setChanged` marks the chunk.
     #[test]
@@ -540,18 +656,6 @@ mod tests {
         // A full stack accepts nothing.
         c.items[2] = stack("minecraft:stick", 64);
         assert!(!c.can_place(2, &stick, 64));
-    }
-    #[test]
-    fn recipes_condition_accepts_a_name_or_a_list() {
-        assert!(recipe_matches(
-            &serde_json::json!("minecraft:crafter"),
-            "minecraft:crafter"
-        ));
-        assert!(!recipe_matches(
-            &serde_json::json!(["minecraft:stick"]),
-            "minecraft:crafter"
-        ));
-        assert!(recipe_matches(&Value::Null, "minecraft:crafter"));
     }
     /// `CrafterRecipeCraftedTrigger` reaches every player whose box meets the
     /// 17-block box around the crafter. A server has no player of its own, so
@@ -619,6 +723,7 @@ mod tests {
                 Direction::East,
                 ItemStack::new("minecraft:pumpkin_pie", 3),
                 "minecraft:pumpkin_pie",
+                &[],
             );
             let cart = game.carts.first().expect("the cart is still there");
             assert_eq!(cart.items[0].as_ref().map(|s| s.count), Some(3));
@@ -632,6 +737,7 @@ mod tests {
             Direction::East,
             ItemStack::new("minecraft:pumpkin_pie", 3),
             "minecraft:pumpkin_pie",
+            &[],
         );
         let boat = game.boats.first().expect("the boat is still there");
         assert_eq!(boat.items[0].as_ref().map(|s| s.count), Some(3));
@@ -660,6 +766,7 @@ mod tests {
             Direction::Down,
             ItemStack::new("minecraft:pumpkin_pie", 9),
             "minecraft:pumpkin_pie",
+            &[],
         );
         assert_eq!(game.composter_level([pos.0, pos.1, pos.2]), Some(1));
         let dropped: Vec<(String, u32)> = game

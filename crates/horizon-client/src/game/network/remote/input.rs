@@ -24,29 +24,127 @@ impl Game<'_> {
             && self.screen == Screen::Playing
             && self.sleeping.is_none()
             && !self.screen_over_playing();
+        // Minecraft.tick: `gui.screen() != null` → `missTime = 10000`, before
+        // handleKeybinds and its count-down, which runs only with no screen.
+        // A remote client never reaches `tick_local_hand`'s else branch, so
+        // the set runs here under the same conditions: a screen of its own
+        // (`Screen::Playing` is vanilla's null), the title screen, sleeping,
+        // or a screen over the world (a book, sign, dialog or prompt is a
+        // vanilla `Screen`). The loading screen rides over `Playing` with
+        // none of these, as on the local path; its close grabs through
+        // `capture_vanilla_grab` instead.
+        let screen_open = self.screen != Screen::Playing
+            || self.title.is_some()
+            || self.sleeping.is_some()
+            || self.screen_over_playing();
+        if screen_open {
+            self.hand_input.clicks.miss_time = 10000;
+        }
         // MultiPlayerGameMode.tick, first in Minecraft.tick, screen or not: the slot
         // chosen since the last tick (the wheel, the last tick's number keys, the
         // server's SetHeldSlot) goes out before anything else of this tick.
         self.remote_send_carried();
+        // ClientPacketListener.tick runs right after ensureHasSentCarriedItem
+        // inside MultiPlayerGameMode.tick, so a newly ready profile key pair
+        // sends ChatSessionUpdate before handleKeybinds and player movement.
+        self.tick_chat_session();
         if stop || !ready {
             self.stop_remote_mining();
         }
         if !ready {
             // A screen's opening released the keys (`KeyMapping.releaseAll`).
-            self.hotbar_presses.clear();
+            self.hand_input.hotbar.clear();
+            self.legacy_block_suppressed = None;
             return;
         }
+        if !self.right {
+            self.legacy_block_suppressed = None;
+        }
+        // The remote client's handleKeybinds path (integrated and dedicated
+        // servers): offer the same replaceable click input as the local hand.
+        // `attack` and `use_item` stay bound to `key.attack` / `key.use`
+        // (`self.left` / `self.right`, which include agent and pad holds)
+        // rather than raw `mouse_held()`, so rebound mouse buttons do not
+        // trigger `attack_down` or `use_down`.
         let (attack, use_item) = (self.left, self.right);
-        input.tick(&mut RemoteInputWorld(self), attack, use_item);
+        let [attack_clicks, use_clicks, _] = input.queued();
+        let adjusted =
+            self.apply_remote_click_input(false, [attack_clicks, use_clicks], attack, use_item);
+        if adjusted.attack_clicks != attack_clicks {
+            input.set_queued(
+                horizon_client::interaction_input::Button::Attack,
+                adjusted.attack_clicks,
+            );
+        }
+        if adjusted.use_clicks != use_clicks {
+            input.set_queued(
+                horizon_client::interaction_input::Button::Use,
+                adjusted.use_clicks,
+            );
+        }
+        input.tick(
+            &mut RemoteInputWorld(self),
+            adjusted.attack_down,
+            adjusted.use_down,
+        );
         // Minecraft.tick counts `missTime` down after `handleKeybinds`, so a miss's 10
-        // ticks start after this tick's attack.
-        if self.clicks.miss_time > 0 {
-            self.clicks.miss_time -= 1;
+        // ticks start after this tick's attack. With a screen open there is
+        // no count-down (the screen tick above keeps it at 10000).
+        if !screen_open && self.hand_input.clicks.miss_time > 0 {
+            self.hand_input.clicks.miss_time -= 1;
         }
         if let Some(r) = self.remote.as_mut() {
             input.merge_queued(std::mem::take(&mut r.input));
             r.input = input;
         }
+    }
+
+    /// Dispatches `client_click_input` for the remote client (`held_repeat`
+    /// `false` before queued clicks, `true` before held repeats) and syncs
+    /// `right_click_delay` into `use_delay` so mods control remote repeats.
+    fn apply_remote_click_input(
+        &mut self,
+        held_repeat: bool,
+        queued: [u32; 2],
+        attack_down: bool,
+        use_down: bool,
+    ) -> mod_api::ClickInput {
+        let right_click_delay = i32::try_from(self.use_delay).unwrap_or(i32::MAX);
+        let vanilla = mod_api::ClickInput {
+            miss_time: self.hand_input.clicks.miss_time,
+            right_click_delay,
+            use_delay: self.use_delay,
+            attack_clicks: queued[0],
+            use_clicks: queued[1],
+            attack_down,
+            use_down,
+        };
+        let mut replacement = None;
+        self.native_client_click_input(mod_api::__private::ClientClickInputCall {
+            held_repeat,
+            vanilla,
+            input: &mut replacement,
+        });
+        let Some(adjusted) = replacement else {
+            return vanilla;
+        };
+        let (miss_time, use_delay, right_click_delay) =
+            crate::game::resolve_click_delays(vanilla, adjusted);
+        self.hand_input.clicks.miss_time = miss_time;
+        self.use_delay = use_delay;
+        self.hand_input.clicks.right_click_delay = right_click_delay;
+        adjusted
+    }
+
+    /// Second `client_click_input` phase (`held_repeat = true`) on a connected
+    /// client, after queued clicks and before held use/attack repeats.
+    pub(super) fn remote_held_repeat_click_input(
+        &mut self,
+        attack_down: bool,
+        use_down: bool,
+    ) -> (bool, bool) {
+        let adjusted = self.apply_remote_click_input(true, [0, 0], attack_down, use_down);
+        (adjusted.attack_down, adjusted.use_down)
     }
 
     /// `MultiPlayerGameMode.ensureHasSentCarriedItem`: the server hears of a
@@ -64,28 +162,28 @@ impl Game<'_> {
 
     /// `MultiPlayerGameMode.attack` runs `Player.attack` on this client too: its
     /// `isSweepAttack` for a damaging hit on `target` (`living`: a
-    /// `LivingEntity`, which may be hit critically), heard by native mods on
-    /// both sides. Only the server sweeps.
-    pub(super) fn remote_sweep_event_body(&mut self, target: &str, living: bool) {
-        if mod_api::__private::mods().is_empty() {
+    /// `LivingEntity`, which may be hit critically). Only the server sweeps.
+    pub(super) fn remote_sweep_event_body(&mut self, target: &str, living: bool, sent: bool) {
+        if !mod_api::__private::listened(mod_api::HookId::SweepAttack)
+            && !mod_api::__private::listened(mod_api::HookId::CriticalHitV2)
+            && !mod_api::__private::has_part_hook(mod_api::HookId::CanPerformAction)
+        {
             return;
         }
-        let speed = self
-            .own_attribute("minecraft:attack_speed")
-            .unwrap_or_else(|| self.main_hand_attack_speed());
-        let scale = self.hand_strength.scale(0.5, speed);
-        let spin = self.player.as_ref().map_or(0.0, |p| p.auto_spin_attack_dmg);
-        let damage = if spin > 0.0 {
-            spin
-        } else {
-            self.own_attribute("minecraft:attack_damage")
-                .map_or(1.0, |v| v as f32)
-        };
-        let magic = scale * (self.enchanted_damage(target, damage, None) - damage);
-        if damage <= 0.0 && magic <= 0.0 {
+        let (scale, damage) = self.remote_base_attack();
+        // Player.getEnchantedDamage returns the base unchanged on the client:
+        // no magic boost can admit a hit with zero scaled base damage here.
+        let damaging = damage * (0.2 + scale * scale * 0.8) > 0.0;
+        if !damaging {
             return;
         }
-        let crit = living && self.critical_attack(scale);
+        let mut crit = living && self.critical_attack(scale);
+        // The integrated server hears this hit over its memory connection.
+        // Only a client of an external server makes a separate mod decision.
+        if living && sent && self.input_is_external_multiplayer() {
+            let mut ignored_multiplier = if crit { 1.5 } else { 1.0 };
+            crit = self.decide_critical_hit(target, crit, &mut ignored_multiplier);
+        }
         self.sweep_decision(scale, crit, target);
     }
     /// The entity type of the boat, minecart, armor stand, primed TNT or End crystal with
@@ -93,6 +191,13 @@ impl Game<'_> {
     /// and whether it is living. A painting or item frame is not: on this
     /// client `skipAttackInteraction` hurts it and stops the attack there.
     pub(super) fn remote_attacked_object_body(&self, id: i32) -> Option<(String, bool)> {
+        if let Some(row) = self
+            .remote
+            .as_ref()
+            .and_then(|r| r.general_entities.shown(id))
+        {
+            return Some((row.kind.clone(), false));
+        }
         let id = id as u32;
         if let Some(b) = self.boats.iter().find(|b| b.id == id) {
             return Some((b.entity_type(), false));
@@ -144,7 +249,7 @@ impl Game<'_> {
         self.stop_sprint_after_extra_knockback();
     }
 
-    fn remote_attack_inputs(&mut self) -> (f32, f32, f32, bool) {
+    fn remote_base_attack(&mut self) -> (f32, f32) {
         // `getAttackStrengthScale(0.5)`: here the ticker is `hand_strength`'s
         // (`attack_ticks` only counts in the local world), and the attack
         // speed is the player's synced attribute, which a server may change.
@@ -161,6 +266,11 @@ impl Game<'_> {
             self.own_attribute("minecraft:attack_damage")
                 .map_or(1.0, |v| v as f32)
         };
+        (strength, damage)
+    }
+
+    fn remote_attack_inputs(&mut self) -> (f32, f32, f32, bool) {
+        let (strength, damage) = self.remote_base_attack();
         let knockback = self
             .own_attribute("minecraft:attack_knockback")
             .map_or(0.0, |v| v as f32);
@@ -243,8 +353,9 @@ impl Game<'_> {
                 if self.spectator() {
                     return Ok(true);
                 }
+                let agent_drop = self.agent.drop_press;
                 if let Some(r) = self.remote.as_mut() {
-                    r.pending_keys.push(key);
+                    r.pending_keys.push((key, agent_drop));
                 }
                 Ok(true)
             }
@@ -257,7 +368,7 @@ impl Game<'_> {
                     return Ok(true);
                 }
                 if let Some(r) = self.remote.as_mut() {
-                    r.pending_keys.push(key);
+                    r.pending_keys.push((key, None));
                 }
                 Ok(true)
             }
@@ -314,19 +425,31 @@ impl Game<'_> {
         self.send_action(6);
         // a mod's Stop may skip the item's release, and a mod's own release follows.
         let hand = self.used_hand();
-        if let Some((slot, ticks)) = self.using.take()
-            && let Some(hand) = hand
-            && let Some(stack) = self.stack_in(slot).cloned()
-        {
-            self.with_hand(hand, |g| {
-                if !g.use_item_stopped(&stack, ticks) {
-                    return;
-                }
-                if &*stack.item == "minecraft:trident" {
-                    g.release_trident(g.ticks_held(&stack, ticks));
-                }
-                g.mod_release_using(&stack, ticks);
-            });
+        if let Some((slot, ticks)) = self.using.take() {
+            // The stack the use began with: a slot update may already have
+            // replaced it, and the replacement must not take the release or
+            // the stop notification (as on the player's own server).
+            let started = self.remote.as_mut().and_then(|r| r.use_item.take());
+            if let Some(hand) = hand
+                && let Some(stack) = self.stack_in(slot).cloned()
+            {
+                let replaced = started
+                    .as_ref()
+                    .is_some_and(|started| started.item != stack.item);
+                let notify = started
+                    .filter(|_| replaced)
+                    .unwrap_or_else(|| stack.clone());
+                self.with_hand(hand, |g| {
+                    let time_left = super::super::item_use::ticks_left(g.use_duration, ticks);
+                    if !replaced && g.use_item_stopped(&stack, ticks) {
+                        if &*stack.item == "minecraft:trident" {
+                            g.release_trident(g.ticks_held(&stack, ticks));
+                        }
+                        g.mod_release_using(&stack, ticks);
+                    }
+                    g.stopped_using(&notify, None, hand, time_left);
+                });
+            }
         }
     }
     /// ClientPacketListener.sendChat / sendCommand, signed with a chat
@@ -386,7 +509,7 @@ impl Game<'_> {
     /// (ServerboundPlayerActionPacket SWAP_ITEM_WITH_OFFHAND at BlockPos.ZERO, facing down) and
     /// sends both slots back; nothing is predicted.
     pub(super) fn remote_swap_hands_body(&mut self) {
-        self.send_action(7);
+        self.send_action(8);
         // Equal stacks swap with no slot update to wait for.
         let (main, off) = (self.stack_in(self.selected), self.offhand.as_ref());
         let moves = !super::super::hand::matches_for_swap(main, off);
@@ -421,15 +544,9 @@ impl Game<'_> {
     }
     /// A container click: the server answers with the authoritative slots.
     pub(super) fn remote_click_body(&mut self, right: bool) {
-        let Some(size) = self
-            .renderer
-            .as_ref()
-            .map(|r| [r.config.width, r.config.height])
-        else {
-            return;
-        };
-        let batch = HudBatch::new(size, self.settings.gui_scale_inputs());
-        let Some(internal) = self.slot_at(&batch, self.cursor.0, self.cursor.1) else {
+        let cursor = self.cursor.input();
+        let batch = HudBatch::new(self.slot_viewport(), self.settings.gui_scale_inputs());
+        let Some(internal) = self.slot_at(&batch, cursor.0, cursor.1) else {
             return;
         };
         let input = if self.has_shift_down() {
@@ -451,8 +568,12 @@ impl Game<'_> {
     /// click answers with is the open menu's, not another window's.
     pub(super) fn remote_menu_state_body(&mut self, container: i32, state: i32) {
         let open = self.remote_menu().0;
-        if let Some(r) = self.remote.as_mut().filter(|_| container == open) {
-            r.state_id = state;
+        if let Some(r) = self.remote.as_mut() {
+            if container == 0 {
+                r.inventory_state_id = state;
+            } else if container == open {
+                r.menu_state_id = state;
+            }
         }
     }
 }

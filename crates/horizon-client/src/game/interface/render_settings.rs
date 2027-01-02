@@ -1,6 +1,7 @@
 //! The renderer and its settings: building it for the window, applying the video settings and a
 //! shader pack's translucent layers, and the far terrain (LOD) distances.
 use super::*;
+use horizon_client::text::{self, Text};
 
 #[derive(Default)]
 pub(super) struct FrameAttempt<K = FrameKey>(Option<K>);
@@ -23,9 +24,20 @@ impl<K: PartialEq> FrameAttempt<K> {
 }
 
 impl Game<'_> {
-    pub(super) fn renderer_for(
+    /// The window (including a hidden one) or the size of the agent's virtual framebuffer.
+    pub(super) fn render_target(&self) -> Option<horizon_client::gfx::RendererWindow<'static>> {
+        if self.options.agent_rendered() {
+            Some(horizon_client::gfx::RendererWindow::windowless(
+                self.options.window_size,
+            ))
+        } else {
+            self.window.clone().map(Into::into)
+        }
+    }
+
+    pub(super) fn renderer_for<'a>(
         &self,
-        window: Arc<Window>,
+        window: impl Into<horizon_client::gfx::RendererWindow<'a>>,
         pack: &PackResources,
         gui: &UiResources,
     ) -> Result<Renderer> {
@@ -37,7 +49,6 @@ impl Game<'_> {
             self.renderer.as_ref(),
             None,
             self.settings.horizon.effective_api(),
-            self.settings.horizon.translucent_batching,
             self.settings.vsync,
             &self.settings.horizon,
             shader_packs::picked_pack_shape(&self.settings),
@@ -76,17 +87,29 @@ impl Game<'_> {
             }
             return;
         }
+        // OpenGL's terrain is made without emissive overlays until there are some.
+        if self
+            .renderer
+            .as_mut()
+            .is_some_and(Renderer::take_emissive_rebuild)
+        {
+            if let Err(e) = self.rebuild_renderer() {
+                log::warn!("Horizon: the renderer for emissive overlays could not be made: {e}");
+            }
+            return;
+        }
         let picked = shader_packs::picked_pack(&self.settings);
         if picked.is_empty() {
             self.native_shaders.forget_selection();
         }
         let (path, outcome) = shader_packs::pick_key(picked, || {
             let path = self.native_shaders.resolve_path(
-                &Self::shader_packs_dir(),
+                Self::shader_packs_dir,
                 picked,
                 shader_packs::dev_pack().is_some(),
             );
-            let available = path.exists()
+            let available = self.native_shaders.resolved_exists()
+                && !self.native_shaders.switched_off()
                 && path.file_name().is_none_or(|f| {
                     !shader_packs::active_pack(&f.to_string_lossy(), &self.settings.mods).is_empty()
                 });
@@ -122,6 +145,8 @@ impl Game<'_> {
         {
             return;
         }
+        // A pack picked before this one makes room for the new renderer.
+        self.follow_pick();
         if let Err(e) = self.rebuild_renderer() {
             log::warn!("Horizon: the renderer for the new frame could not be made: {e}");
         }
@@ -131,7 +156,7 @@ impl Game<'_> {
     /// pipelines that come out the same and the world the old one holds (`Renderer::take_world`):
     /// only what draws in the frame is made again, and no section is meshed again.
     fn rebuild_renderer(&mut self) -> Result<()> {
-        let Some(window) = self.window.clone() else {
+        let Some(window) = self.render_target() else {
             return Ok(());
         };
         let started = std::time::Instant::now();
@@ -144,14 +169,15 @@ impl Game<'_> {
                 if let Some(renderer) = &mut self.renderer {
                     renderer.recreate_surface()?;
                 }
+                let refused = Text::tr("horizon.graphics.frame_refused", &[&error]);
+                self.system_message(refused.with_color(text::RED));
                 return Err(error);
             }
         };
         let mut world_kept = false;
         if let Some(old) = &mut self.renderer {
             renderer.resize(old.config.width, old.config.height);
-            renderer.screenshot = old.screenshot.take();
-            renderer.screenshot_result = old.screenshot_result.take();
+            renderer.adopt_screenshot_work(old);
             world_kept = renderer.take_world(old);
         }
         self.adopt(renderer, world_kept);
@@ -165,18 +191,27 @@ impl Game<'_> {
     pub(super) fn apply_settings(&mut self) {
         self.bind_mod_mappings();
         // LocalPlayer.refreshChatAbilities: the chat shows what the Chat option allows.
-        let abilities = self.chat_abilities();
-        self.ui.chat.set_abilities(&self.gui.atlas.font, abilities);
+        self.refresh_chat_abilities();
         let old_radius = self.streaming.radius;
         // The streaming sweep and LOD plan resize their views around resident terrain.
-        self.streaming.radius =
-            self.streaming_render_distance(self.remote.as_ref().map(|remote| remote.view_distance));
+        // An empty dedicated-server level keeps no circle around `(0, 0)` (vanilla has
+        // no spawn ticket): opening a parked portal dimension must not start generating
+        // `render_distance` around `(0, 0)`.
+        self.streaming.radius = if self.is_dedicated_server() {
+            self.dedicated_streaming_radius()
+        } else {
+            self.streaming_render_distance(self.remote.as_ref().map(|remote| remote.view_distance))
+        };
         // Measured on the effective radius, not on the setting: a server's view distance can cap
         // it, and then lowering the setting changes nothing that is resident (#19332).
         let render_distance_changed = old_radius != self.streaming.radius;
         // These settings change the mesh itself, so resident sections need rebuilding.
         let leaf_culling = self.effective_leaf_culling();
         let (s, st) = (&self.settings, &self.streaming);
+        let greedy_meshing = s
+            .horizon
+            .greedy_meshing_effective(s.smooth_lighting, s.biome_blend);
+        let prev_greedy = horizon_client_render::mesher::greedy_meshing();
         let reload = (
             s.biome_blend,
             s.smooth_lighting,
@@ -184,6 +219,9 @@ impl Game<'_> {
             s.better_grass_mode(),
             s.horizon.opaque_ice,
             leaf_culling,
+            greedy_meshing,
+            s.horizon.simple_distant_chunks,
+            s.horizon.simple_distant_lighting,
         ) != (
             st.biome_blend,
             st.smooth_lighting,
@@ -191,6 +229,9 @@ impl Game<'_> {
             st.better_grass_mode,
             st.opaque_ice,
             st.leaf_culling,
+            prev_greedy,
+            st.distant_detail.from,
+            st.distant_light.from,
         );
         self.streaming.biome_blend = self.settings.biome_blend;
         self.streaming.smooth_lighting = self.settings.smooth_lighting;
@@ -198,6 +239,14 @@ impl Game<'_> {
         self.streaming.better_grass_mode = self.settings.better_grass_mode();
         self.streaming.opaque_ice = self.settings.horizon.opaque_ice;
         self.streaming.leaf_culling = leaf_culling;
+        self.streaming.distant_detail.from = self.settings.horizon.simple_distant_chunks;
+        self.streaming.distant_light.from = self.settings.horizon.simple_distant_lighting;
+        if greedy_meshing != prev_greedy {
+            horizon_client_render::mesher::set_greedy_meshing(greedy_meshing);
+        }
+        horizon_client_render::mesher::set_distant_merging(
+            self.streaming.distant_detail.from > 0 || self.streaming.distant_light.from > 0,
+        );
         if reload {
             self.all_sections_changed();
         }
@@ -205,12 +254,28 @@ impl Game<'_> {
         // meshes: ask every thread's heap to give the memory back now, and
         // again once the smaller view has settled (`update_world`, #19332).
         if render_distance_changed && self.settings.render_distance < old_radius {
-            self.release_when_settled = true;
-            // Armed afresh: only the unloads this shrink causes count (`update_world`).
-            self.release_last_unload = None;
+            crate::game::world_update::set_release_pending(
+                &mut self.release_when_settled,
+                &mut self.release_last_unload,
+                true,
+            );
+            horizon_threads::release_everywhere();
+        }
+        // A LOD distance that went down frees the peak far view's tiles the
+        // same way: arm the settled release (`update_world` records the tile
+        // removals as its unloads, #19332).
+        let far = self.far_terrain_choice().0;
+        if track_far_distance_shrink(
+            &mut self.applied_far_distance,
+            far,
+            &mut self.release_when_settled,
+            &mut self.release_last_unload,
+        ) {
             horizon_threads::release_everywhere();
         }
         self.audio.master = self.settings.master_volume;
+        self.audio
+            .set_directional_audio(self.settings.directional_audio());
         if self.settings.sound_device != self.audio.device() {
             let _ = self.audio.set_device(&self.settings.sound_device);
         }
@@ -294,13 +359,16 @@ impl Game<'_> {
         self.trim_slots.forget();
         self.map_patches.clear();
         self.text_patches.get_mut().clear();
+        self.prepared_world_texts.borrow_mut().clear();
         self.kept_block_entities.get_mut().clear();
-        // Mods' dynamic textures keep their names: only their pixels go up again.
-        self.dynamic_textures.forget_uploads();
+        horizon_client::title_edition::reset_live_uploads();
         horizon_client::ui_theme::reset_atlas();
     }
 
-    pub(super) fn new_renderer(&self, window: Arc<Window>) -> Result<Renderer> {
+    pub(super) fn new_renderer<'a>(
+        &self,
+        window: impl Into<horizon_client::gfx::RendererWindow<'a>>,
+    ) -> Result<Renderer> {
         self.renderer_for(window, &self.pack, &self.gui)
     }
 
@@ -311,16 +379,43 @@ impl Game<'_> {
         self.adopt(renderer, false);
     }
 
-    /// `adopt_renderer`; with `world_kept`, a renderer that took the old one's sections and far
-    /// tiles (`Renderer::take_world`): they and the meshes on their way stay.
-    fn adopt(&mut self, mut renderer: Renderer, world_kept: bool) {
+    /// First launch only (`options.txt` was absent at startup): pick the safe
+    /// initial preset for this machine's hardware tier. Called where startup
+    /// installs the first renderer, before `apply_settings`, so the preset is
+    /// the settings the session starts with; never from `adopt`, where a later
+    /// renderer rebuild would overwrite choices the player already made. The
+    /// pending flag is consumed here every time, override or not.
+    pub(super) fn apply_first_launch_preset(&mut self) {
+        if !crate::game::take_first_launch() || self.options.distance_override.is_some() {
+            return;
+        }
+        if let Some(r) = self.renderer.as_ref() {
+            horizon_client::graphics::apply_first_launch_tier(
+                r.hardware_tier(),
+                &mut self.settings,
+            );
+            self.settings.save(&Self::options_path());
+        }
+    }
+
+    /// Bind a replacement renderer to the current world. A renderer that
+    /// took the old one's sections already has the right column layout.
+    pub(super) fn install_renderer(&mut self, mut renderer: Renderer, world_kept: bool) {
         if !world_kept {
             // A new renderer starts with the vanilla column.
             renderer.clear_sections(self.world.layout());
         }
         // And has no wall for the world border.
         self.border_renderer.invalidate();
+        self.dynamic_textures
+            .set_max_side(renderer.max_texture_side());
         self.renderer = Some(renderer);
+    }
+
+    /// `adopt_renderer`; with `world_kept`, a renderer that took the old one's sections and far
+    /// tiles (`Renderer::take_world`): they and the meshes on their way stay.
+    fn adopt(&mut self, renderer: Renderer, world_kept: bool) {
+        self.install_renderer(renderer, world_kept);
         self.forget_atlas_slots();
         if !world_kept {
             self.clear_lod();
@@ -356,9 +451,31 @@ fn effective_render_distance(option: i32, server: i32) -> i32 {
     }
 }
 
+/// Tracks `applied_far_distance` across `apply_settings` calls and arms the
+/// settled memory release when far distance decreases (#19332). Returns
+/// `true` when the decrease armed a fresh release.
+fn track_far_distance_shrink(
+    applied_far_distance: &mut u32,
+    far: u32,
+    release_when_settled: &mut bool,
+    release_last_unload: &mut Option<std::time::Instant>,
+) -> bool {
+    let shrank = far < *applied_far_distance;
+    if shrank {
+        crate::game::world_update::set_release_pending(
+            release_when_settled,
+            release_last_unload,
+            true,
+        );
+    }
+    *applied_far_distance = far;
+    shrank
+}
+
 #[cfg(test)]
 mod tests {
-    use super::FrameAttempt;
+    use super::{FrameAttempt, track_far_distance_shrink};
+    use std::time::Instant;
 
     /// The server's view distance caps the option, and only a reported one
     /// does (`Options.getEffectiveRenderDistance`).
@@ -393,5 +510,60 @@ mod tests {
             }
         }
         assert_eq!(rebuilds, 6);
+    }
+
+    /// A far-distance decrease arms the settled release and clears any stale
+    /// unload timestamp from an unfinished cycle; increasing or keeping the
+    /// same distance only updates `applied_far_distance` (#19332).
+    #[test]
+    fn far_distance_decrease_arms_settled_release_and_clears_stale_timestamp() {
+        let stale = Instant::now();
+        let mut applied_far = 0;
+        let mut release_when_settled = false;
+        let mut release_last_unload = Some(stale);
+
+        // Growing from 0 -> 128 does not arm or touch an existing timestamp.
+        assert!(!track_far_distance_shrink(
+            &mut applied_far,
+            128,
+            &mut release_when_settled,
+            &mut release_last_unload,
+        ));
+        assert_eq!(applied_far, 128);
+        assert!(!release_when_settled);
+        assert_eq!(release_last_unload, Some(stale));
+
+        // Same distance is a no-op.
+        assert!(!track_far_distance_shrink(
+            &mut applied_far,
+            128,
+            &mut release_when_settled,
+            &mut release_last_unload,
+        ));
+        assert!(!release_when_settled);
+        assert_eq!(release_last_unload, Some(stale));
+
+        // Shrinking 128 -> 32 arms afresh and clears the stale timestamp.
+        assert!(track_far_distance_shrink(
+            &mut applied_far,
+            32,
+            &mut release_when_settled,
+            &mut release_last_unload,
+        ));
+        assert_eq!(applied_far, 32);
+        assert!(release_when_settled);
+        assert_eq!(release_last_unload, None);
+
+        // Turning far terrain off (32 -> 0) also arms afresh and clears a timestamp.
+        release_last_unload = Some(stale);
+        assert!(track_far_distance_shrink(
+            &mut applied_far,
+            0,
+            &mut release_when_settled,
+            &mut release_last_unload,
+        ));
+        assert_eq!(applied_far, 0);
+        assert!(release_when_settled);
+        assert_eq!(release_last_unload, None);
     }
 }

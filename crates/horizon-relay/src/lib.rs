@@ -83,7 +83,7 @@ impl Config {
     /// The defaults with the `RELAY_*` environment variables applied: an error for a setting the relay
     /// can't run with as given ([`Config::check`]), and for a value that does not parse.
     pub fn from_env() -> Result<Self, String> {
-        Self::from_vars(|name| std::env::var(name).ok())
+        Self::from_vars(variable)
     }
 
     /// [`Config::from_env`] over any source of variables (the tests give a table). A variable that is
@@ -91,22 +91,6 @@ impl Config {
     /// without a word (`RELAY_PER_ADDRESS_LIMITS=false` behind a proxy would leave every client counted as
     /// one address).
     pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
-        fn var<T: std::str::FromStr>(
-            get: &impl Fn(&str) -> Option<String>,
-            name: &str,
-            expected: &str,
-        ) -> Result<Option<T>, String> {
-            let Some(text) = get(name) else {
-                return Ok(None);
-            };
-            let text = text.trim();
-            if text.is_empty() {
-                return Ok(None);
-            }
-            text.parse()
-                .map(Some)
-                .map_err(|_| format!("{name} is {text:?}: use {expected}"))
-        }
         const COUNT: &str = "a whole number";
         const NUMBER: &str = "a number";
         const FLAG: &str = "0 or 1";
@@ -178,6 +162,36 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// The environment variable `name`. One that isn't Unicode is set all the same: its text, with U+FFFD in it,
+/// doesn't parse, so it is refused by name instead of taken for unset.
+pub fn variable(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
+}
+
+/// The TCP port to listen on, from `PORT` as `get` gives it: 7000 when unset or empty, an error when it
+/// does not parse, as [`Config::from_vars`] has it.
+pub fn listen_port(get: impl Fn(&str) -> Option<String>) -> Result<u16, String> {
+    Ok(var(&get, "PORT", "a port from 0 to 65535")?.unwrap_or(7000))
+}
+
+/// The variable `name` as a `T`: None when unset or empty, an error naming it when it does not parse.
+fn var<T: std::str::FromStr>(
+    get: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    expected: &str,
+) -> Result<Option<T>, String> {
+    let Some(text) = get(name) else {
+        return Ok(None);
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    text.parse()
+        .map(Some)
+        .map_err(|_| format!("{name} is {text:?}: use {expected}"))
 }
 
 /// An address or a CIDR range: `10.1.2.3`, `10.0.0.0/8`, `fd00::/8`.
@@ -939,10 +953,11 @@ fn bridge(
         for s in [&guest, &host] {
             if cfg!(windows) {
                 s.set_read_timeout(Some(idle.min(WAITING_TURN)))?;
-                s.set_write_timeout(Some(idle))?;
             } else {
                 s.set_read_timeout(Some(idle))?;
             }
+            // Both directions can be blocked in write_all, with no pending read to time out.
+            s.set_write_timeout(Some(idle))?;
             let _ = s.set_nodelay(true);
             let _ = horizon_friends::set_tcp_keepalive(s);
         }
@@ -1089,6 +1104,97 @@ mod tests {
         }
     }
 
+    #[test]
+    fn documented_relay_defaults_match_config() {
+        // Check the value cells, not the explanations that follow them.
+        fn row(name: &str) -> impl Iterator<Item = &'static str> {
+            let guide = include_str!("../../../docs/play-with-friends.md");
+            let mut rows = guide.lines().filter_map(|line| {
+                let mut cells = line.trim().strip_prefix('|')?.split('|').map(str::trim);
+                (cells.next()?.trim_matches('`') == name).then_some(cells)
+            });
+            let cells = rows
+                .next()
+                .unwrap_or_else(|| panic!("missing row in guide: {name}"));
+            assert!(rows.next().is_none(), "duplicate row in guide: {name}");
+            cells
+        }
+
+        fn check(name: &str, expected: impl std::fmt::Display) {
+            let value = row(name).next().expect("missing value");
+            assert_eq!(
+                value,
+                expected.to_string(),
+                "{name} in play-with-friends.md"
+            );
+        }
+
+        fn rate(name: &str, per_minute: f64, burst: f64) {
+            let mut cells = row(name);
+            assert_eq!(
+                cells.next().unwrap(),
+                per_minute.to_string(),
+                "{name} per minute"
+            );
+            assert_eq!(cells.next().unwrap(), burst.to_string(), "{name} burst");
+        }
+
+        let config = Config::default();
+        let rates = &config.rates;
+        check("RELAY_MAX_HOSTS", config.max_hosts);
+        check("RELAY_MAX_HOSTS_PER_ADDRESS", rates.hosts_per_address);
+        check("RELAY_MAX_OPEN_PER_ADDRESS", rates.open_per_address);
+        check("RELAY_MAX_BRIDGES_PER_ADDRESS", rates.bridges_per_address);
+        check("RELAY_MAX_BRIDGES", config.max_bridges);
+        check("RELAY_MAX_PENDING_PER_HOST", config.max_pending_per_host);
+        check("RELAY_MAX_CONNECTIONS", config.max_connections);
+        check("RELAY_SESSION_KBPS", config.session_rate / 1024.0);
+        check("RELAY_TOTAL_MBPS", config.total_rate * 8.0 / 1_000_000.0);
+        check(
+            "RELAY_GLOBAL_UNKNOWN_PER_MIN",
+            config.global_unknown_per_min,
+        );
+        check(
+            "RELAY_NAMEPLATE_UNKNOWN_PER_MIN",
+            rates.nameplate_unknown_per_min,
+        );
+        check(
+            "RELAY_NAMEPLATE_UNKNOWN_BURST",
+            rates.nameplate_unknown_burst,
+        );
+        check("RELAY_PER_ADDRESS_LIMITS", u8::from(config.per_address));
+        check("RELAY_PROXY_PROTOCOL", u8::from(config.proxy_protocol));
+
+        rate(
+            "Host registrations per address",
+            rates.register_per_min,
+            rates.register_burst,
+        );
+        rate(
+            "Host registrations per site",
+            rates.site_register_per_min,
+            rates.site_register_burst,
+        );
+        rate("Joins per address", rates.join_per_min, rates.join_burst);
+        rate(
+            "Unknown short codes per site",
+            rates.site_unknown_per_min,
+            rates.site_unknown_burst,
+        );
+        check("Unknown short codes per address", rates.unknown_limit);
+
+        // Do not round a changed timeout down to the documented minute.
+        let minutes = |d: Duration| format!("{} min", d.as_secs_f64() / 60.0);
+        let seconds = |d: Duration| format!("{} s", d.as_secs_f64());
+        check("Unknown code window", minutes(rates.unknown_window));
+        check("Join block", minutes(rates.block));
+        check("Stream idle timeout", seconds(config.idle));
+        check("First line timeout", seconds(config.first_line));
+        check("Ping interval", seconds(config.ping_every));
+        check("Host timeout", seconds(config.host_timeout));
+        check("Ended code retention", minutes(config.ended_kept));
+    }
+
     /// A `RELAY_*` value that does not parse is an error naming the variable, not a default kept without a
     /// word: `RELAY_PER_ADDRESS_LIMITS=false` behind a proxy left every client counted as one address.
     #[test]
@@ -1124,6 +1230,16 @@ mod tests {
         let error = Config::from_vars(|n| (n == "RELAY_PROXY_FROM").then(|| "nowhere".to_string()))
             .unwrap_err();
         assert!(error.starts_with("RELAY_PROXY_FROM: "), "{error}");
+        // `PORT` goes the same way: `PORT=70000` listened on 7000.
+        let port =
+            |value: &'static str| listen_port(move |n| (n == "PORT").then(|| value.to_string()));
+        for value in ["70000", "http", "-1", "7000/tcp"] {
+            let error = port(value).unwrap_err();
+            assert!(error.contains("PORT") && error.contains(value), "{error}");
+        }
+        assert_eq!(port(" 7100 "), Ok(7100));
+        assert_eq!(port(""), Ok(7000));
+        assert_eq!(listen_port(|_| None), Ok(7000));
     }
 
     #[test]

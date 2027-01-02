@@ -54,17 +54,15 @@ impl Game<'_> {
             return Ok(Some(true));
         }
         let key = (pos[0], pos[1], pos[2]);
+        let mut one = self.one_from_hand(&held);
         let placed = match self.world.block_entities.get_mut(&key) {
-            Some(BlockEntity::Campfire(c)) => {
-                let mut one = held.clone();
-                c.place_food(&mut one, time)
-            }
+            Some(BlockEntity::Campfire(c)) => c.place_food(&mut one, time),
             _ => false,
         };
         if placed {
             self.native_campfire_start(pos, &held.item);
             // ItemStack.consumeAndReturn: creative keeps the item.
-            self.consume_held();
+            self.consume_held_for_transfer();
             self.award_custom_stat("interact_with_campfire", 1);
             self.post_block_game_event(
                 "minecraft:block_change",
@@ -107,7 +105,7 @@ impl Game<'_> {
             c.cooldown_tick()
         };
         if changed {
-            self.world.modified.insert((pos.0 >> 4, pos.2 >> 4));
+            self.world.mark_dirty((pos.0 >> 4, pos.2 >> 4));
         }
         if !lit {
             self.sleep_idle_campfire(pos, false);
@@ -117,11 +115,56 @@ impl Game<'_> {
             return Ok(());
         };
         let done = c.cook_tick();
-        for (_, item) in done {
+        let asking = mod_api::__private::listened(mod_api::HookId::PrepareBlockCraft);
+        for (slot, item) in done {
             // The world's table, as placing the item (`self.recipes()`) asked.
-            let result = world_recipes!(self)
-                .cook(&self.loop_context, KIND, &item)
-                .map_or_else(|| item.clone(), |r| r.result.clone());
+            let (result, recipe) = {
+                let cooking = world_recipes!(self).cook(&self.loop_context, KIND, &item);
+                (
+                    cooking.map_or_else(|| item.clone(), |r| r.result.clone()),
+                    cooking
+                        .filter(|_| asking)
+                        .map(|r| horizon_client::crafting::qualified(&r.id)),
+                )
+            };
+            let mut result = Some(result);
+            if asking {
+                let kind = self.res.facts().get(state).name.clone();
+                self.native_prepare_block_craft(
+                    [pos.0, pos.1, pos.2],
+                    &kind,
+                    recipe.as_deref(),
+                    &mut result,
+                );
+            }
+            // No result: the item stays on the fire with its time up, where `cookTick`
+            // keeps one whose result it can't make (`isItemEnabled`), and is asked about
+            // again next tick. A slot a mod filled meanwhile, or a campfire it took away,
+            // lets the item drop as it is.
+            let Some(result) = result else {
+                if let Some(BlockEntity::Campfire(c)) = self.world.block_entities.get_mut(&pos)
+                    && c.items[slot].is_none()
+                {
+                    c.items[slot] = Some(item);
+                } else {
+                    self.campfire_drop(pos, item);
+                }
+                continue;
+            };
+            // `CampfireBlockEntity.cookTick`: a result the level's enabled
+            // features do not enable (`ItemStack.isItemEnabled`) is neither
+            // dropped nor cleared — the item stays cooking in its slot, as
+            // in the no-result case above.
+            if !self.item_enabled(&result.item) {
+                if let Some(BlockEntity::Campfire(c)) = self.world.block_entities.get_mut(&pos)
+                    && c.items[slot].is_none()
+                {
+                    c.items[slot] = Some(item);
+                } else {
+                    self.campfire_drop(pos, item);
+                }
+                continue;
+            }
             self.native_block_cook([pos.0, pos.1, pos.2], &item.item, &result.item);
             self.campfire_drop(pos, result);
             self.mark_block_entity_updated(pos);
@@ -163,42 +206,50 @@ impl Game<'_> {
             if at.distance_squared(camera) >= 64.0 * 64.0 {
                 continue;
             }
-            // Direction.get2DDataValue: south 0, west 1, north 2, east 3.
-            let state = self.world.block(key.0, key.1, key.2);
-            let facing = match self
-                .pack
-                .assets
-                .registry
-                .state(state)
-                .and_then(|s| s.properties.get("facing"))
-                .map(String::as_str)
-            {
-                Some("west") => 1,
-                Some("north") => 2,
-                Some("east") => 3,
-                _ => 0,
-            };
-            let light = vertex_light(self.world.light(key.0, key.1, key.2));
-            let packed = BlockPos::new(key.0, key.1, key.2).pack();
-            for (i, stack) in c.items.iter().enumerate() {
-                let Some(stack) = stack else {
-                    continue;
-                };
-                let seed = (packed as i32).wrapping_add(i as i32);
-                let item = self.resolve_item(stack, DisplayContext::Fixed, None, seed);
-                if item.is_empty() {
-                    continue;
-                }
-                // Direction.toYRot: 90° per 2D step from south.
-                let yaw = -(((i + facing) % 4) as f32 * 90.0);
-                let pose = glam::Mat4::from_translation(
-                    (at - camera).as_vec3() + glam::Vec3::new(0.5, 0.449_218_75, 0.5),
-                ) * glam::Mat4::from_rotation_y(yaw.to_radians())
-                    * glam::Mat4::from_rotation_x(90f32.to_radians())
-                    * glam::Mat4::from_translation(glam::Vec3::new(-0.3125, -0.3125, 0.0))
-                    * glam::Mat4::from_scale(glam::Vec3::splat(0.375));
-                self.submit_item_world(&item, pose, light, out);
-            }
+            self.draw_block_entity_at(
+                [key.0, key.1, key.2],
+                camera,
+                self.frame_world_partial_tick() as f32,
+                out,
+                |out| {
+                    // Direction.get2DDataValue: south 0, west 1, north 2, east 3.
+                    let state = self.world.block(key.0, key.1, key.2);
+                    let facing = match self
+                        .pack
+                        .assets
+                        .registry
+                        .state(state)
+                        .and_then(|s| s.properties.get("facing"))
+                        .map(String::as_str)
+                    {
+                        Some("west") => 1,
+                        Some("north") => 2,
+                        Some("east") => 3,
+                        _ => 0,
+                    };
+                    let light = vertex_light(self.world.light(key.0, key.1, key.2));
+                    let packed = BlockPos::new(key.0, key.1, key.2).pack();
+                    for (i, stack) in c.items.iter().enumerate() {
+                        let Some(stack) = stack else {
+                            continue;
+                        };
+                        let seed = (packed as i32).wrapping_add(i as i32);
+                        let item = self.resolve_item(stack, DisplayContext::Fixed, None, seed);
+                        if item.is_empty() {
+                            continue;
+                        }
+                        // Direction.toYRot: 90° per 2D step from south.
+                        let yaw = -(((i + facing) % 4) as f32 * 90.0);
+                        let pose = glam::Mat4::from_translation(
+                            (at - camera).as_vec3() + glam::Vec3::new(0.5, 0.449_218_75, 0.5),
+                        ) * glam::Mat4::from_rotation_y(yaw.to_radians())
+                            * glam::Mat4::from_rotation_x(90f32.to_radians())
+                            * glam::Mat4::from_translation(glam::Vec3::new(-0.3125, -0.3125, 0.0))
+                            * glam::Mat4::from_scale(glam::Vec3::splat(0.375));
+                        self.submit_item_world(&item, pose, light, out);
+                    }
+                },
+            );
         }
     }
 

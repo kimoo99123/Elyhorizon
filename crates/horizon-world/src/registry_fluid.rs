@@ -87,16 +87,16 @@ impl<E: fmt::Display> fmt::Display for FluidQueryError<E> {
 impl<E: std::error::Error + 'static> std::error::Error for FluidQueryError<E> {}
 pub struct RegistryFluidWorld<'a, 'r, W> {
     registry: &'a FluidRegistry<'r>,
-    support: &'a BlockSupportRegistry<'r>,
+    support: &'a BlockSupportRegistry,
     world: &'a mut W,
 }
 impl<'a, 'r, W> RegistryFluidWorld<'a, 'r, W> {
     pub fn new(
         registry: &'a FluidRegistry<'r>,
-        support: &'a BlockSupportRegistry<'r>,
+        support: &'a BlockSupportRegistry,
         world: &'a mut W,
     ) -> io::Result<Self> {
-        if !std::ptr::eq(registry.registry(), support.registry()) {
+        if !registry.registry().same_installation(support.registry()) {
             return Err(invalid("fluid and support registry identities differ"));
         }
         Ok(Self {
@@ -162,6 +162,7 @@ pub trait FluidEntityWorld: FluidBlockWorld + FluidMembership {
     fn block_x(&self) -> i32;
     fn eye_y(&mut self) -> Result<f64, Self::Error>;
     fn block_z(&self) -> i32;
+    fn flow_scale(&mut self, fluid: crate::fluid::FluidKind) -> Result<f64, Self::Error>;
 }
 impl<W: FluidMembership> FluidMembership for RegistryFluidWorld<'_, '_, W> {
     fn fluid_in_tag(&self, fluid: crate::fluid::FluidKind, tag: FluidTagId) -> bool {
@@ -205,5 +206,8 @@ impl<W: FluidEntityWorld> FluidInteractionWorld for RegistryFluidWorld<'_, '_, W
     }
     fn flow(&mut self, s: FluidState, p: BlockPos) -> Result<Vec3, Self::Error> {
         crate::fluid_flow::flow_at(self, s, p)
+    }
+    fn flow_scale(&mut self, fluid: crate::fluid::FluidKind) -> Result<f64, Self::Error> {
+        self.world.flow_scale(fluid).map_err(FluidQueryError::World)
     }
 }

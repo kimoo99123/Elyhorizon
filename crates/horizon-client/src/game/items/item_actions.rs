@@ -6,16 +6,23 @@ use super::*;
 impl Game<'_> {
     /// The hand whose use ended the click, if any.
     pub(super) fn use_item(&mut self) -> Result<Option<Hand>> {
-        self.with_player_actor(|game| game.use_item_as_player())
+        self.with_player_actor(|game| game.with_use_animations(Self::use_item_as_player))
     }
 
     /// `Minecraft.startUseItem`: the main hand, then the off hand.
     pub(super) fn use_item_as_player(&mut self) -> Result<Option<Hand>> {
-        // Spectators only look (MultiPlayerGameMode.useItemOn/useItem pass),
-        // but on a server a spectator's use on a block opens the block's
-        // menu (ServerPlayerGameMode.useItemOn).
+        // `Player.interactOn`: a spectator asks the entity's MenuProvider
+        // directly, without boarding, swinging or calling Entity.interact.
+        // Like ServerPlayerGameMode.useItemOn this still passes.
         if self.spectator() {
-            if let Some(GuestUse::OnBlock(hand)) = self.guest_use
+            let entity = match self.guest_use {
+                Some(GuestUse::Entity(_, target)) => Some(target.id),
+                None => self.pick_entity_hit().flatten(),
+                _ => None,
+            };
+            if let Some(id) = entity {
+                self.open_vehicle_container(id as u32);
+            } else if let Some(GuestUse::OnBlock(hand)) = self.guest_use
                 && let Some(hit) = self.pick()
             {
                 self.with_hand(hand, |game| {
@@ -74,6 +81,18 @@ impl Game<'_> {
             }
         }
         Ok(None)
+    }
+
+    /// `ItemCooldowns.isOnCooldown` of the acting hand's stack; an empty hand never is.
+    pub(super) fn held_on_cooldown(&self) -> bool {
+        self.held().is_some_and(|stack| {
+            let default = self
+                .items()
+                .get(&stack.item)
+                .and_then(|i| i.use_cooldown.as_ref());
+            self.cooldowns
+                .is_on_cooldown(&horizon_client::cooldowns::group(stack, default))
+        })
     }
 
     /// The index in `list` of the entity an interact packet's `target` names,
@@ -158,6 +177,11 @@ impl Game<'_> {
                 return Ok(self.interaction_consumed(answer));
             }
         }
+        // `Player.interactOn` passes before `Entity.interact`, so the item's own use and the
+        // other hand follow.
+        if self.held_on_cooldown() {
+            return Ok(false);
+        }
         // `AbstractNautilus.interact` keeps a clicked nautilus
         // (`setPersistenceRequired`), used or not, before its own handling runs.
         self.nautilus_clicked(named);
@@ -229,7 +253,7 @@ impl Game<'_> {
             // explodes before that comparison.
             respawn_point: self
                 .respawn_config
-                .filter(|c| self.anchor_works() && c.dim == self.dim)
+                .filter(|c| self.anchor_works_at(c.pos) && c.dim == self.dim)
                 .map(|c| BlockPos::new(c.pos[0], c.pos[1], c.pos[2])),
         }
     }
@@ -278,6 +302,7 @@ mod interaction_click_tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn a_click_on_a_server_interaction_records_it_and_ends_there() {
         if std::env::var_os("HORIZON_TEST_RESOURCES").is_none() {
             return;

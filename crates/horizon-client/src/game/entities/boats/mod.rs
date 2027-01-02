@@ -12,20 +12,23 @@ mod lifetime_tests;
 #[cfg(test)]
 mod paddle_sound_tests;
 mod placement;
+#[cfg(test)]
+mod rider_fall_tests;
 pub(super) use placement::OutlineFluidRay;
 
 pub(super) use horizon_client_gameplay::boat_models::BoatModels;
 pub(super) use horizon_gameplay::boats::*;
 
-use super::{Game, InteractTarget, entity::Entity, entity_culling::at, view_vector};
+use super::{Game, InteractTarget, entity::Entity, entity_culling::at, pick_view_vector};
 use horizon_client::actions::Action;
+use horizon_client::entities::body_blocks::BounceRules;
 use horizon_client::entity_rules::EntityRules;
 use horizon_client::{
     blocks::Fluid,
     collisions::{EntityCollisions, SceneCollisions},
     items::ItemStack,
     mesher::Vertex,
-    mobs::anim::Poses,
+    mobs::{anim::Poses, leash::knot_state},
     motion::{BubbleColumn, RiddenBoat, bubble_column_at},
 };
 use horizon_core::{
@@ -34,6 +37,8 @@ use horizon_core::{
     random::RandomSource,
 };
 use horizon_world::collision_context::CollisionContext;
+use horizon_world::entity_move::MovementRecord;
+use horizon_world::registry::BlockStateId;
 use std::{f32::consts::PI, sync::Arc};
 
 /// The push the paddles give along the boat's yaw (`tick_boat`'s
@@ -49,16 +54,29 @@ fn paddle_push(yaw: f32, acceleration: f32) -> (f64, f64) {
 fn powder_snow_stuck() -> Vec3 {
     Vec3::new(f64::from(0.9_f32), 1.5, f64::from(0.9_f32))
 }
-/// The cells a box reaches into (deflated by 1e-5, as `Entity.checkInsideBlocks` does),
-/// in x, y, z order.
-fn reached_cells(bounds: Aabb, is: impl Fn([i32; 3]) -> bool) -> Vec<[i32; 3]> {
+/// The inclusive cell ranges touched by `Entity.checkInsideBlocks`.
+fn cell_ranges(bounds: Aabb) -> [std::ops::RangeInclusive<i32>; 3] {
     let e = f64::from(1.0e-5_f32);
     let bounds = bounds.deflate(Vec3::new(e, e, e));
-    let (lo, hi) = (bounds.min_position(), bounds.max_position());
+    let lo = bounds.min_position().components();
+    let hi = bounds.max_position().components();
+    std::array::from_fn(|i| lo[i].floor() as i32..=hi[i].floor() as i32)
+}
+
+/// The two endpoint boxes overlap. Excluding the first box by coordinate
+/// keeps the second scan linear even for a listener's 32-block-wide boat.
+fn outside_cells(bounds: Aabb) -> impl Fn([i32; 3]) -> bool {
+    let [xs, ys, zs] = cell_ranges(bounds);
+    move |[x, y, z]| !xs.contains(&x) || !ys.contains(&y) || !zs.contains(&z)
+}
+
+/// Reached cells in x, y, z order.
+fn reached_cells(bounds: Aabb, is: impl Fn([i32; 3]) -> bool) -> Vec<[i32; 3]> {
+    let [xs, ys, zs] = cell_ranges(bounds);
     let mut cells = Vec::new();
-    for x in lo.x.floor() as i32..=hi.x.floor() as i32 {
-        for y in lo.y.floor() as i32..=hi.y.floor() as i32 {
-            for z in lo.z.floor() as i32..=hi.z.floor() as i32 {
+    for x in xs {
+        for y in ys.clone() {
+            for z in zs.clone() {
                 if is([x, y, z]) {
                     cells.push([x, y, z]);
                 }
@@ -148,14 +166,20 @@ impl Game<'_> {
         z: i32,
         fluid: Option<Fluid>,
     ) -> Option<(f32, bool)> {
-        let f = self.res.facts().get(self.world.block(x, y, z));
+        self.fluid_height_in([x, y, z], fluid, |[x, y, z]| self.world.block(x, y, z))
+    }
+    /// [`Self::fluid_height_of`] over the blocks `block` reads.
+    pub(super) fn fluid_height_in(
+        &self,
+        [x, y, z]: [i32; 3],
+        fluid: Option<Fluid>,
+        block: impl Fn([i32; 3]) -> BlockStateId,
+    ) -> Option<(f32, bool)> {
+        let f = self.res.facts().get(block([x, y, z]));
         if f.fluid == Fluid::None || fluid.is_some_and(|want| f.fluid != want) {
             return None;
         }
-        let above = self
-            .res
-            .facts()
-            .get(self.world.block(x, y.wrapping_add(1), z));
+        let above = self.res.facts().get(block([x, y.wrapping_add(1), z]));
         // FluidState.getHeight: 1 under the same fluid, else amount / 9.
         let height = if above.fluid == f.fluid {
             1.0
@@ -191,7 +215,9 @@ impl Game<'_> {
         }
         (i64::from(y1) + 1) as f32
     }
-    fn boat_status(&self, b: &mut Boat) -> Status {
+    /// Return the status, water level and land friction. A boat driven by
+    /// another client only needs the status, without creating a probe entity.
+    fn boat_status(&self, b: &Boat) -> (Status, f64, f32) {
         let bb = b.bounds();
         let (lo, hi) = (bb.min_position(), bb.max_position());
         // isUnderwater
@@ -204,8 +230,7 @@ impl Game<'_> {
                         && max_y < f64::from(y as f32 + h)
                     {
                         if !source {
-                            b.water_level = hi.y;
-                            return Status::UnderFlowingWater;
+                            return (Status::UnderFlowingWater, hi.y, b.land_friction);
                         }
                         under = true;
                     }
@@ -213,34 +238,32 @@ impl Game<'_> {
             }
         }
         if under {
-            b.water_level = hi.y;
-            return Status::UnderWater;
+            return (Status::UnderWater, hi.y, b.land_friction);
         }
         // checkInWater
         let mut in_water = false;
-        b.water_level = -f64::MAX;
+        let mut water_level = -f64::MAX;
         for x in lo.x.floor() as i32..hi.x.ceil() as i32 {
             for y in lo.y.floor() as i32..(lo.y + 0.001).ceil() as i32 {
                 for z in lo.z.floor() as i32..hi.z.ceil() as i32 {
                     if let Some((h, _)) = self.fluid_height(x, y, z) {
                         // `float height = y + getHeight`: summed in float.
                         let level = f64::from(y as f32 + h);
-                        b.water_level = b.water_level.max(level);
+                        water_level = water_level.max(level);
                         in_water |= lo.y < level;
                     }
                 }
             }
         }
         if in_water {
-            return Status::InWater;
+            return (Status::InWater, water_level, b.land_friction);
         }
 
         let friction = self.boat_ground_friction(b, bb);
         if friction > 0.0 {
-            b.land_friction = friction;
-            Status::OnLand
+            (Status::OnLand, water_level, friction)
         } else {
-            Status::InAir
+            (Status::InAir, water_level, b.land_friction)
         }
     }
     /// `AbstractBoat.getGroundFriction`: average friction of the blocks whose
@@ -309,65 +332,33 @@ impl Game<'_> {
             0.0
         }
     }
-    /// `Entity.move`'s fall reset for an entity that keeps a fall and moves on
-    /// by `moved` from `from`: a move of a block or more casts up to 8 blocks
-    /// of it (`ClipContext.Block.FALLDAMAGE_RESETTING`, `ClipContext.Fluid.WATER`)
-    /// and a hit resets the fall, before the move's own drop counts.
-    pub(super) fn vehicle_fall_reset(&self, fall: f64, from: Vec3, moved: Vec3) -> f64 {
-        let length = moved.length_squared();
-        if fall == 0.0 || length < 1.0 {
-            return fall;
-        }
-        let reset = &self.res.motion().fall_reset;
-        let fluids = &self.res.motion().fluids;
-        let to = from.add_vector(moved.normalize().scale(length.sqrt().min(8.0)));
-        let hit = horizon_core::geometry::traverse_blocks(from, to, 1_000_000, |p| {
-            // A tagged block clips as a full block, not its collider.
-            let name = &self.res.facts().get(self.world.block(p.x, p.y, p.z)).name;
-            if reset.contains(&**name) && VoxelShape::block().clip(from, to, p).is_some() {
-                return Some(());
-            }
-            // The water's shape, through the shared fluid shape cache.
-            horizon_client::entities::water_clip(
-                &self.loop_context,
-                &self.world,
-                fluids,
-                from,
-                to,
-                p,
-            )
-            .then_some(())
-        });
-        if matches!(hit, Ok(Some(()))) {
+    /// `Entity.updateFluidInteraction` samples both fluids before a boat
+    /// moves. A later block pass can also mark water for the next check.
+    fn sample_boat_fluids(&self, b: &mut Boat) {
+        let (water, lava) =
+            b.push_by_fluid(&self.world, &self.res.motion().fluids, &self.loop_context);
+        b.fall_multiplier = if water > 0.0 {
             0.0
+        } else if lava > 0.0 {
+            0.5
         } else {
-            fall
-        }
+            1.0
+        };
     }
-    /// `AbstractBoat.checkFallDamage` after a move that went `moved_y` (with
-    /// `b` already where it landed): on the ground the fall resets; a move
-    /// down over anything but water (the block under its `blockPosition`)
-    /// adds to it.
+    /// `Entity.updateFallDistanceAndCheckFallDamage` scales the whole fall
+    /// before `AbstractBoat.checkFallDamage` resets it on landing.
     pub(super) fn boat_fall(&self, b: &Boat, moved_y: f64) -> f64 {
-        if b.on_ground {
+        if b.on_ground && !self.vehicle_rides(b.id) {
             return 0.0;
         }
-        if moved_y < 0.0 {
-            let below = self.res.facts().get(self.world.block(
-                b.position.x.floor() as i32,
-                (b.position.y.floor() as i32).wrapping_sub(1),
-                b.position.z.floor() as i32,
-            ));
-            if below.fluid != Fluid::Water {
-                return b.fall_distance - f64::from(moved_y as f32);
-            }
-        }
-        b.fall_distance
+        (b.fall_distance + (-moved_y).max(0.0)) * b.fall_multiplier
     }
     /// `AbstractBoat.tick` for one boat (`controlled` when the player rides it).
     pub(super) fn tick_boat(&mut self, mut b: Boat, controlled: bool) -> Boat {
+        b.last_tick = Some(self.ticks);
         b.previous = b.position;
         b.previous_yaw = b.yaw;
+        b.previous_pitch = b.pitch;
         // Entity.baseTick ends with Leashable.tickLeash, on a server only
         // (a ridden boat's lead ticks in `tick_boats`).
         if !controlled && self.remote.is_none() {
@@ -375,7 +366,7 @@ impl Game<'_> {
         }
         let had_status = std::mem::replace(&mut b.status_known, true);
         b.old_status = b.status;
-        b.status = self.boat_status(&mut b);
+        (b.status, b.water_level, b.land_friction) = self.boat_status(&b);
         b.tick_submersion();
         // `tick_boats_now` wears it off for the boats it ticks, before they burn.
         if controlled {
@@ -392,13 +383,7 @@ impl Game<'_> {
         }
         // `Entity.baseTick`: the boat is immersed and pushed by the current it
         // sits in (`isPushedByFluid`), before `floatBoat` scales the velocity.
-        // updateFluidInteraction: in water the fall resets.
-        if b.push_by_fluid(&self.world, &self.res.motion().fluids, &self.loop_context)
-            .0
-            > 0.0
-        {
-            b.fall_distance = 0.0;
-        }
+        self.sample_boat_fluids(&mut b);
         // floatBoat
         // `-getGravity()`: none with NoGravity.
         let mut vspeed = 0.0 - b.get_gravity();
@@ -416,21 +401,11 @@ impl Game<'_> {
             && b.status != Status::OnLand
         {
             // getY(1.0): the top of its box.
-            b.water_level = b.position.y + HEIGHT;
+            let height = b.height();
+            b.water_level = b.position.y + f64::from(height);
             // getWaterLevelAbove() - getBbHeight(): a float subtraction.
-            let target = f64::from(self.water_level_above(&b) - HEIGHT as f32) + 0.101;
-            let moved = Aabb::new(
-                Vec3::new(
-                    b.bounds().min_position().x,
-                    target,
-                    b.bounds().min_position().z,
-                ),
-                Vec3::new(
-                    b.bounds().max_position().x,
-                    target + HEIGHT,
-                    b.bounds().max_position().z,
-                ),
-            );
+            let target = f64::from(self.water_level_above(&b) - height) + 0.101;
+            let moved = b.bounds_for(Vec3::new(b.position.x, target, b.position.z));
             if scene.unobstructed(moved).unwrap_or(false) {
                 b.position.y = target;
                 b.velocity.y = 0.0;
@@ -439,7 +414,7 @@ impl Game<'_> {
         } else {
             match b.status {
                 Status::InWater => {
-                    buoyancy = (b.water_level - b.position.y) / HEIGHT;
+                    buoyancy = (b.water_level - b.position.y) / f64::from(b.height());
                     inv_friction = 0.9;
                 }
                 Status::UnderFlowingWater => {
@@ -508,36 +483,54 @@ impl Game<'_> {
             movement,
         );
         let movement = gate.delta();
-        if let Ok(moved) = horizon_client::move_gate::entities_resolve(
-            &mut gate,
-            &mut scene,
-            b.bounds(),
-            movement,
-            0.0,
-            b.on_ground,
-        ) {
+        if !gate.skipped()
+            && let Ok(moved) = horizon_client::move_gate::entities_resolve(
+                &mut gate,
+                &mut scene,
+                self.client_boat_bounds(&b),
+                movement,
+                0.0,
+                b.on_ground,
+            )
+        {
+            let from = b.position;
             // A step the collisions cut to under sqrt(1e-7) is dropped; the rest of the
             // move's effects still run.
             if horizon_client::entities::move_applies(movement, moved) {
-                b.fall_distance = self.vehicle_fall_reset(b.fall_distance, b.position, moved);
                 b.position = b.position.add_vector(moved);
             }
-            b.on_ground = movement.y < 0.0 && moved.y > movement.y;
-            // checkFallDamage saves lastYd before the collisions below zero it.
+            let vertical_collision = moved.y != movement.y;
+            b.on_ground = movement.y < 0.0 && vertical_collision;
+            horizon_client::entities::check_body_support(
+                &mut scene.blocks,
+                b.position,
+                self.client_boat_bounds(&b),
+                b.on_ground,
+                Some(moved),
+                None,
+                &mut b.support,
+            );
+            // Only the first block pass counts the drop.
+            let record = MovementRecord {
+                from,
+                to: b.position,
+                original: Some(movement),
+            };
+            self.boat_block_effects(&mut b, record);
+            b.fall_distance = self.boat_fall(&b, b.position.y - from.y);
+            let rules = BounceRules {
+                gravity: b.get_gravity(),
+                // AbstractBoat.getAirDrag
+                air_drag: 1.0,
+                bounciness: 0.0,
+                living: false,
+            };
+            b.velocity = self
+                .on_blocks(b.position, b.support.supporting_block)
+                .restitute(rules, b.velocity, movement, moved);
+            // checkFallDamage saves lastYd from applyEffectsFromBlocks, after the whole move.
             b.last_yd = b.velocity.y;
-            b.fall_distance = self.boat_fall(&b, moved.y);
-            if (moved.x - movement.x).abs() > 1.0e-7 {
-                b.velocity.x = 0.0;
-            }
-            if (moved.z - movement.z).abs() > 1.0e-7 {
-                b.velocity.z = 0.0;
-            }
-            if (moved.y - movement.y).abs() > 1.0e-7 {
-                b.velocity.y = 0.0;
-            }
         }
-        // AbstractBoat.tick's applyEffectsFromBlocks: powder snow or a cobweb makes the
-        // boat stuck, which slows its next move, and resets its fall.
         self.boat_stuck_in_blocks(&mut b);
         // Entity.move's last step: soul sand and honey slow the boat too.
         let factor = crate::motion::block_speed_factor_at(
@@ -545,9 +538,14 @@ impl Game<'_> {
             self.world_movement(),
             &self.loop_context,
             b.position,
-            None,
+            b.support.supporting_block,
         );
         b.velocity = horizon_world::entity_move::scale_by_block_speed(b.velocity, factor);
+        // AbstractBoat.tick runs applyEffectsFromBlocks twice, and each steps on the block.
+        let on = self.on_blocks(b.position, b.support.supporting_block);
+        for _ in 0..2 {
+            b.velocity = on.slime_step(b.on_ground, b.velocity);
+        }
         Self::tick_boat_paddles(&mut b, &mut self.audio, self.remote.is_none());
         b
     }
@@ -571,7 +569,7 @@ impl Game<'_> {
                         Status::InAir => None,
                     };
                     if let Some(sound) = sound {
-                        let v = view_vector(b.yaw, 0.0);
+                        let v = pick_view_vector(b.yaw, 0.0);
                         let (dx, dz) = if i == 1 { (-v[2], v[0]) } else { (v[2], -v[0]) };
                         let pitch = 0.8 + 0.4 * b.random.next_float();
                         if server {
@@ -604,18 +602,36 @@ impl Game<'_> {
         }
         self.boats.store_back(index, boat)
     }
-    /// Every boat but the ridden one (which ticks with its rider).
+    /// Standalone pass for native callers and fixtures. World ticks use the
+    /// fallible entry point to propagate errors from intervening level events.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "native mods may tick this vehicle type directly")
+    )]
     pub(super) fn tick_boats(&mut self) {
-        self.vehicles_ticking(true);
-        self.tick_boats_now();
-        self.vehicles_ticking(false);
+        self.tick_ordered_boats().unwrap();
     }
-    fn tick_boats_now(&mut self) {
+
+    /// Every boat but the ridden one (which ticks with its rider).
+    pub(super) fn tick_ordered_boats(&mut self) -> horizon_client::Result<()> {
+        self.native_boat_sizes();
+        self.vehicles_ticking(true);
+        let result = self.tick_boats_now();
+        self.vehicles_ticking(false);
+        result
+    }
+    /// `Entity.rideTick`: a boat that rides something ticks from rest, then its vehicle seats it.
+    fn rest_riding_boat(&mut self, i: usize) {
+        if self.boats[i].velocity != Vec3::ZERO && self.vehicle_rides(self.boats[i].id) {
+            self.boats.update(i, |b| b.velocity = Vec3::ZERO);
+        }
+    }
+    fn tick_boats_now(&mut self) -> horizon_client::Result<()> {
         // ServerLevel.tick: only entities in entity-ticking chunks tick.
         let ticking = self.entity_ticking_area();
         let mut round = self.native_tick_round();
         // A server player's boat is driven by its client (lan_vehicles.rs).
-        let driven = self.guest_vehicles();
+        let mut driven = self.guest_vehicles();
         // EntityTickEvent.Post comes once AbstractBoat.tick is over, after the
         // passes of `boat_server_passes` (lava, ejection, bubbles, contacts),
         // and before the next boat ticks, as `ServerLevel.tickNonPassenger`.
@@ -624,9 +640,49 @@ impl Game<'_> {
         // after this one by its id, so none is skipped or ticked twice.
         let mut i = 0;
         while i < self.boats.len() {
-            let id = self.boats[i].id;
+            let (id, join) = (self.boats[i].id, self.boats[i].join);
+            if self.advance_items_before_vehicle(super::ordered_tick::Batch::Carts, id, join)? {
+                let Some(slot) = self.boats.locate(join) else {
+                    // If several earlier boats also disappeared, resume at
+                    // the first surviving boat after this one.
+                    i = self
+                        .boats
+                        .iter()
+                        .position(|boat| boat.join > join)
+                        .unwrap_or(self.boats.len());
+                    continue;
+                };
+                i = slot;
+            }
 
             'boat: {
+                let p = self.boats[i].position;
+                if !(Some(id) == self.riding
+                    || driven.contains(&id)
+                    || !ticking(p.x.floor() as i32, p.z.floor() as i32))
+                    && !self.boats[i].under_water()
+                    && self.seat_counts(id).0 < self.boats[i].max_passengers()
+                    && self.pre_tick_mobs_before_vehicle(
+                        id,
+                        join,
+                        self.boats[i]
+                            .bounds()
+                            .expand_towards(self.boats[i].velocity)
+                            .inflate(Vec3::new(3.0, 2.0, 3.0)),
+                        super::creatures::PickupVehicle::Boat,
+                    )?
+                {
+                    driven = self.guest_vehicles();
+                    let Some(slot) = self.boats.locate(join) else {
+                        i = self
+                            .boats
+                            .iter()
+                            .position(|boat| boat.join > join)
+                            .unwrap_or(self.boats.len());
+                        break 'boat;
+                    };
+                    i = slot;
+                }
                 let p = self.boats[i].position;
                 if Some(id) == self.riding
                     || driven.contains(&id)
@@ -635,6 +691,8 @@ impl Game<'_> {
                     // Its rider's client moves it, but the server still wears
                     // off its damage and then burns it.
                     if ticking(p.x.floor() as i32, p.z.floor() as i32) {
+                        #[cfg(feature = "state-digest")]
+                        self.trace_dispatch(&self.boats[i], false);
                         if driven.contains(&id) {
                             self.boats.update(i, |b| b.wear_off_hurt());
                         }
@@ -650,9 +708,27 @@ impl Game<'_> {
                             game.store_boat_back(i, b);
                         });
                     }
+                    // `AbstractBoat.tick`'s non-authoritative branch: a boat
+                    // its guest drives keeps no motion on the server, so
+                    // nothing the lead tick added is broadcast as motion
+                    // (`guest_move_vehicle` likewise accepts client moves
+                    // into a motionless boat, before the passes below can
+                    // push it again). The window player's own boat is
+                    // excluded: its client copy is this boat, and its
+                    // `tick_boat` owns the motion.
+                    if driven.contains(&id)
+                        && let Some(i) = self.boats.iter().position(|b| b.id == id)
+                    {
+                        self.boats.update(i, |b| {
+                            b.velocity = Vec3::ZERO;
+                            b.delta_rotation = 0.0;
+                        });
+                    }
                     self.boat_server_passes(id, &driven, &ticking, &round);
                     break 'boat;
                 }
+                // Before the mods hear of the tick: a velocity they set in it counts.
+                self.rest_riding_boat(i);
                 let kind = if round.listening() {
                     self.boats[i].entity_type()
                 } else {
@@ -669,6 +745,8 @@ impl Game<'_> {
                 else {
                     break 'boat;
                 };
+                #[cfg(feature = "state-digest")]
+                self.trace_dispatch(&self.boats[i], false);
                 self.boats.update(i, |b| b.wear_off_hurt());
                 // Entity.baseTick burns it before it moves; the fire may break it.
                 if !self.boat_fire_tick(i) && !self.boat_below_world(i) {
@@ -695,6 +773,7 @@ impl Game<'_> {
                     .map_or(i, |k| k + 1),
             };
         }
+        Ok(())
     }
     /// The rest of `AbstractBoat.tick` on the server, for every boat, the
     /// client-driven ones too: `applyEffectsFromBlocks` (lava breaks a boat
@@ -710,6 +789,11 @@ impl Game<'_> {
         let Some(i) = self.boats.iter().position(|b| b.id == id) else {
             return;
         };
+        // A guest may stop riding between the packet and this tick without
+        // going through dismount. A later driver must not replay that path.
+        if self.boats[i].client_moves.is_some() && !driven.contains(&id) {
+            self.boats.update(i, |boat| boat.client_moves = None);
+        }
         let p = self.boats[i].position;
         if !ticking(p.x.floor() as i32, p.z.floor() as i32) || round.canceled(id) {
             return;
@@ -729,10 +813,25 @@ impl Game<'_> {
         // resets the fall of the boat the guest drives.
         if driven.contains(&id) {
             let mut b = self.boats[i].clone();
+            self.sample_boat_fluids(&mut b);
+            // Entity.commonTick sets the old position after the packet.
+            // Only the recorded moves can reach blocks along the way.
+            b.previous = b.position;
+            if let Some(moves) = b.client_moves.take() {
+                for movement in moves.ending_at(b.position) {
+                    self.boat_block_effects(&mut b, movement);
+                }
+            }
             self.boat_stuck_in_blocks(&mut b);
+            let ticks = self.ticks;
             self.boats.update(i, |boat| {
+                boat.client_moves = None;
+                // The guest supplies movement, but this is still the boat's
+                // server tick for `ServerLevel.tickPassenger`.
+                boat.last_tick = Some(ticks);
                 boat.stuck = b.stuck;
                 boat.fall_distance = b.fall_distance;
+                boat.fall_multiplier = b.fall_multiplier;
             });
             self.refresh_boat_status(i);
         }
@@ -754,20 +853,18 @@ impl Game<'_> {
     /// `Entity.canSimulateMovement`: for a boat (`AUTHORITATIVE_SIDE`) a
     /// server leaves the boat its player drives to that player's client, and a
     /// client moves only the boat its player drives.
-    fn boat_can_simulate_movement(&self, id: u32) -> bool {
+    pub(super) fn boat_can_simulate_movement(&self, id: u32) -> bool {
         if self.remote.is_some() {
             self.controls_boat(id)
         } else {
-            !self.guest_vehicles().contains(&id)
+            !self.guest_rides(id)
         }
     }
     /// `AbstractBoat.tick`: `status = getStatus()` for a boat this window
     /// does not tick (`tick_boat` sets it for the others): a client's boats
     /// other than the one it drives, and a server's boats its players drive.
     pub(super) fn refresh_boat_status(&mut self, i: usize) {
-        let b = &self.boats[i];
-        let mut probe = Boat::new(b.id, b.wood.clone(), b.position, b.yaw);
-        let status = self.boat_status(&mut probe);
+        let (status, _, _) = self.boat_status(&self.boats[i]);
         self.boats.update(i, |b| b.status = status);
         // `oldStatus = status` runs on every boat, so the next tick has one.
         self.boats.update(i, |b| b.status_known = true);
@@ -792,7 +889,7 @@ impl Game<'_> {
                 for z in lo.z.floor() as i32..=hi.z.floor() as i32 {
                     if let Some(column) = bubble_column_at(
                         &self.world,
-                        self.pack.assets.registry,
+                        &self.pack.assets.registry,
                         self.res.facts(),
                         self.collision,
                         BlockPos::new(x, y, z),
@@ -859,10 +956,13 @@ impl Game<'_> {
             self.boat_bubble_splash(i);
         }
         let (id, p) = (self.boats[i].id, self.boats[i].position);
-        // Entity.gameEvent(SPLASH, getControllingPassenger()): the window's
-        // own player when it drives the boat.
+        // Entity.gameEvent(SPLASH, getControllingPassenger()): whoever drives
+        // the boat, the window's own player or a guest (its first player
+        // passenger); a mob or an empty boat has no controlling passenger.
         let ctx = if self.riding == Some(id) && self.player.is_some() {
             self.player_context(None)
+        } else if let Some(ctx) = self.boat_guest_driver_context(id) {
+            ctx
         } else {
             self.who_context(None, None)
         };
@@ -949,41 +1049,45 @@ impl Game<'_> {
     fn boat_reached_cells(&self, b: &Boat, is: impl Fn([i32; 3]) -> bool) -> Vec<[i32; 3]> {
         let mut cells = reached_cells(b.bounds(), &is);
         if b.previous != b.position {
-            for p in reached_cells(Boat::bounds_at(b.previous), &is) {
-                if !cells.contains(&p) {
-                    cells.push(p);
-                }
-            }
+            let outside = outside_cells(b.bounds());
+            cells.extend(reached_cells(b.bounds_for(b.previous), |p| {
+                outside(p) && is(p)
+            }));
         }
         cells
     }
-    /// `Entity.makeStuckInBlock` from the powder snow (`PowderSnowBlock.entityInside`) and
-    /// cobweb (`WebBlock.entityInside`) cells a boat's box reaches into: each resets its fall
-    /// and the last one reached leaves the multiplier its next move spends.
+    /// `AbstractBoat.tick` makes a direct second pass. A cobweb or powder
+    /// snow can still stop the boat's fall, but the drop is already counted.
     fn boat_stuck_in_blocks(&self, b: &mut Boat) {
-        // `forEachBlockIntersectedBetween` visits the box before the move first and the box
-        // after it last, so a block the boat moves into wins over one it leaves.
-        let mut cells = Vec::new();
-        if b.previous != b.position {
-            cells.extend(reached_cells(Boat::bounds_at(b.previous), |_| true));
+        let direct = MovementRecord {
+            from: b.previous,
+            to: b.position,
+            original: None,
+        };
+        self.boat_block_effects(b, direct);
+    }
+    /// `Entity.checkInsideBlocks` visits the whole path. A cobweb or powder
+    /// snow resets the fall on contact and slows the next move. Water sets
+    /// the multiplier for the next fall check without resetting it itself.
+    fn boat_block_effects(&self, b: &mut Boat, movement: MovementRecord) {
+        let mut stuck = None;
+        let broken = self.fall_break_with(
+            movement,
+            |at| b.bounds_for(at),
+            |name| match name {
+                "minecraft:powder_snow" => stuck = Some(powder_snow_stuck()),
+                "minecraft:cobweb" => stuck = Some(horizon_client::falling_block::web_multiplier()),
+                _ => {}
+            },
+        );
+        if let Some(multiplier) = stuck {
+            b.stuck = multiplier;
         }
-        for cell in reached_cells(b.bounds(), |_| true) {
-            if !cells.contains(&cell) {
-                cells.push(cell);
-            }
-        }
-        for cell in cells {
-            let name = &*self
-                .res
-                .facts()
-                .get(self.world.block(cell[0], cell[1], cell[2]))
-                .name;
-            b.stuck = match name {
-                "minecraft:powder_snow" => powder_snow_stuck(),
-                "minecraft:cobweb" => horizon_client::falling_block::web_multiplier(),
-                _ => continue,
-            };
+        if broken.reset || stuck.is_some() {
             b.fall_distance = 0.0;
+        }
+        if broken.water {
+            b.fall_multiplier = 0.0;
         }
     }
     /// `BaseFireBlock.fireDamage` of a fire block at `p`.
@@ -1020,7 +1124,7 @@ impl Game<'_> {
     /// cleared. True when the fire broke it.
     fn boat_fire_passes(&mut self, i: usize) -> bool {
         let b = &self.boats[i];
-        let mut steps = vec![Boat::bounds_at(b.previous)];
+        let mut steps = vec![b.bounds_for(b.previous)];
         if b.previous != b.position {
             steps.push(b.bounds());
         }
@@ -1028,16 +1132,29 @@ impl Game<'_> {
         // water reaches it down to the lower of its two bottoms.
         let low = b.previous.y.min(b.position.y);
         let (at, top) = (b.position, b.bounds().max_position().y);
+        let from = b.previous;
         let rain = self.in_rain(at, top);
-        for _ in 0..2 {
+        for original in [Some(at.subtract(from)), None] {
             if self.boat_cactus_pass(i, &steps) {
                 return true;
             }
             let before = self.boats[i].fire_ticks;
+            // `AbstractBoat.tick` applies the recorded move, then the
+            // old-to-current segment, even for a player-driven boat.
+            let cauldrons = horizon_client::entities::swept_lava_cauldrons(
+                &self.world,
+                self.res.facts(),
+                Boat::bounds_at,
+                from,
+                at,
+                original,
+            );
             let mut in_snow = false;
+            let outside = outside_cells(steps[0]);
             let mut seen = Vec::new();
-            for &bounds in &steps {
-                let cells = reached_cells(bounds, |p| !seen.contains(&p));
+            for (step, &bounds) in steps.iter().enumerate() {
+                let cells =
+                    reached_cells(bounds, |p| !seen.contains(&p) && (step == 0 || outside(p)));
                 seen.extend_from_slice(&cells);
                 let fires: Vec<f32> = cells
                     .iter()
@@ -1059,6 +1176,15 @@ impl Game<'_> {
                         }
                     }
                 }
+                if step == 0 && cauldrons != 0 {
+                    self.boats.update(i, |b| {
+                        b.ticks_frozen = 0;
+                        b.fire_ticks = b.fire_ticks.max(300);
+                    });
+                    if self.boat_lava_hits(i, cauldrons) {
+                        return true;
+                    }
+                }
                 let water = cells.iter().any(|&p| self.water_reaches(p, low));
                 let snow: Vec<[i32; 3]> = cells
                     .iter()
@@ -1073,7 +1199,7 @@ impl Game<'_> {
                         .bool_at(horizon_client::gamerules::vanilla::MOB_GRIEFING)
                 {
                     for &cell in &snow {
-                        self.powder_snow_melt(BlockPos::new(cell[0], cell[1], cell[2]));
+                        self.powder_snow_melt_nonplayer(BlockPos::new(cell[0], cell[1], cell[2]));
                     }
                 }
                 if water || !snow.is_empty() {
@@ -1082,7 +1208,7 @@ impl Game<'_> {
                 }
             }
             let now = self.boats.update(i, |b| {
-                if in_snow {
+                if in_snow && cauldrons == 0 {
                     b.ticks_frozen = (b.ticks_frozen + 1)
                         .min(horizon_client::motion::PlayerMotion::TICKS_REQUIRED_TO_FREEZE);
                 }
@@ -1146,10 +1272,12 @@ impl Game<'_> {
     /// damage, so lava breaks a boat on its first tick inside, and the fire
     /// `lavaIgnite` lights never gets to burn it. True when the boat broke.
     fn boat_lava_tick(&mut self, i: usize) -> bool {
-        if !self.in_lava(self.boats[i].bounds()) {
-            return false;
-        }
-        for _ in 0..2 {
+        self.in_lava(self.boats[i].bounds()) && self.boat_lava_hits(i, 2)
+    }
+    /// `Entity.lavaHurt`: one attempt per contact, with sound only on
+    /// accepted hits (including the one that breaks the boat).
+    fn boat_lava_hits(&mut self, i: usize, hits: usize) -> bool {
+        for _ in 0..hits {
             let p = self.boats[i].position;
             let id = self.boats[i].id;
             let kind = self.boats[i].entity_type();
@@ -1160,9 +1288,16 @@ impl Game<'_> {
                 position: None,
             };
             let vanilla = self.saved_refuses_damage(id, "minecraft:lava", false);
-            let broke = !self.native_nonliving_invulnerable(id, &kind, source, vanilla)
-                && self.hurt_boat(i, 4.0, false);
-            self.lava_hurt_sound([p.x, p.y, p.z]);
+            if self.native_nonliving_invulnerable(id, &kind, source, vanilla) {
+                continue;
+            }
+            let silent = self.entity_silent(id);
+            let Some(broke) = self.hurt_boat_result(i, 4.0, false, None) else {
+                continue;
+            };
+            if !silent {
+                self.lava_hurt_sound([p.x, p.y, p.z]);
+            }
             if broke {
                 return true;
             }
@@ -1245,9 +1380,18 @@ impl Game<'_> {
             self.boats.update(i, |b| {
                 b.yaw = yaw;
                 b.previous_yaw = yaw;
+                b.previous_pitch = b.pitch;
             });
         }
     }
+    /// Player and dispenser placements both register the constructor UUID
+    /// before the stack's entity data is applied to the live boat.
+    pub(super) fn add_placed_boat(&mut self, mut boat: Boat) {
+        let uuid = horizon_client::save::insecure_uuid(&mut boat.random);
+        self.persist.uuids.insert(boat.id, uuid);
+        self.boats.push(boat);
+    }
+
     /// `BoatItem.use`: aim at a block or the water surface.
     pub(super) fn place_boat(&mut self, stack: &ItemStack) -> bool {
         let Some(boat) = self.boat_to_place(stack) else {
@@ -1258,9 +1402,9 @@ impl Game<'_> {
             boat.position.x.floor() as i32 >> 4,
             boat.position.z.floor() as i32 >> 4,
         );
-        self.world.modified.insert(key);
+        self.world.mark_dirty(key);
         let (id, kind, yaw) = (boat.id, boat.entity_type(), boat.yaw);
-        self.boats.push(boat);
+        self.add_placed_boat(boat);
         self.apply_item_stack_config(super::commands::Target::Boat(id), &kind, stack, true);
         // BoatItem.use: setYRot(player.getYRot()) after the stack's config.
         self.set_boat_yaw(id, yaw);
@@ -1284,23 +1428,176 @@ impl Game<'_> {
             self.post_game_event("minecraft:entity_place", at, ctx);
         }
         if !self.creative {
-            self.consume_held();
+            self.consume_held_for_transfer();
         }
         self.award_stat("used", &stack.item, 1);
         self.swing_arm();
         true
     }
-    /// The boat `BoatItem.use` would place for `stack` (its SUCCESS), or
-    /// None when it aims at nothing (PASS) or the spot is taken (FAIL).
+    /// `BoatItem.use` after its raycast: PASS when the player's eye is
+    /// inside a pickable entity's box grown by its pick radius (0 for most
+    /// entities, 1 for a pickable projectile), so no boat is placed or used
+    /// up. The acting player themself is never a candidate (vanilla queries
+    /// the entities other than the player).
+    fn eye_inside_pickable(&self) -> bool {
+        let Some([x, y, z]) = self.eye_position() else {
+            return false;
+        };
+        let eye = Vec3::new(x, y, z);
+        // `EntitySelector.CAN_BE_PICKED` is `isPickable`: a living entity is
+        // pickable while `!isRemoved`, dead or dying included (the crosshair
+        // pick's rule in `mob_hit_within`), and a player in spectator mode is
+        // skipped (`NO_SPECTATORS`).
+        if self
+            .mobs
+            .iter()
+            .filter(|m| !m.removed && !m.extra.spectator)
+            .any(|m| m.bounds().contains(eye))
+        {
+            return true;
+        }
+        if self
+            .pickable_object_targets()
+            .iter()
+            .any(|(_, b)| b.contains(eye))
+        {
+            return true;
+        }
+        if self.special_targets().iter().any(|(_, b)| b.contains(eye)) {
+            return true;
+        }
+        // `EnderDragonPart.isPickable` is unconditional while the parent is
+        // present, dying included; `special_targets` keeps Horizon's
+        // alive-gated crosshair model, so a dying dragon's parts join the
+        // guard here.
+        if self
+            .dragon
+            .iter()
+            .any(|d| d.part_boxes().iter().any(|b| b.contains(eye)))
+        {
+            return true;
+        }
+        // Paintings and cushions are `BlockAttachedEntity`s (pickable), their
+        // boxes as ([f64; 3], [f64; 3]) pairs.
+        let tuple_box = |(lo, hi): ([f64; 3], [f64; 3])| {
+            Aabb::new(
+                Vec3::new(lo[0], lo[1], lo[2]),
+                Vec3::new(hi[0], hi[1], hi[2]),
+            )
+            .contains(eye)
+        };
+        if self.paintings.iter().any(|p| tuple_box(p.bounds()))
+            || self.cushions.iter().any(|c| tuple_box(c.bounds()))
+        {
+            return true;
+        }
+        // `FallingBlockEntity.isPickable` and `Interaction.isPickable`: the
+        // resident ones in `others`, a remote server's in `interactions`
+        // (`spawn_remote_object`).
+        if self.falling.iter().any(|f| f.bounds().contains(eye)) {
+            return true;
+        }
+        if self
+            .others
+            .iter()
+            .filter_map(|o| o.interaction.as_ref().map(|s| s.bounds(o.position)))
+            .any(|b| b.contains(eye))
+            || self.interactions.values().any(|i| i.bounds().contains(eye))
+        {
+            return true;
+        }
+        // Leash knots are pickable `BlockAttachedEntity`s too: 0.375 by 0.5
+        // at the knot position (`mobs::leash::knot_state`). They live in
+        // `others` (a remote guest's knot), in `resident_entities.knots`
+        // (natural fence knots) and in `remote_knots` (a remote world's).
+        let knot_box = |p: Vec3| {
+            Aabb::new(
+                Vec3::new(p.x - 0.1875, p.y, p.z - 0.1875),
+                Vec3::new(p.x + 0.1875, p.y + 0.5, p.z + 0.1875),
+            )
+        };
+        if self
+            .others
+            .iter()
+            .filter(|o| o.kind == "minecraft:leash_knot")
+            .any(|o| knot_box(o.position).contains(eye))
+            || self
+                .resident_entities
+                .knots
+                .iter()
+                .any(|k| knot_box(knot_state(k.fence).position).contains(eye))
+            || self
+                .remote_knots
+                .values()
+                .any(|f| knot_box(knot_state(*f).position).contains(eye))
+        {
+            return true;
+        }
+        if let Some(host) = self.lan.as_ref()
+            && host
+                .hub
+                .guests
+                .iter()
+                .filter(|g| {
+                    Some(g.conn) != self.lan_acting
+                        && host.hub.here(g)
+                        && g.loaded
+                        && g.body_present()
+                        && !g.spectator()
+                })
+                .any(|g| g.bounds().contains(eye))
+        {
+            return true;
+        }
+        // During a guest turn the outer bodies (the host's saved body, guest
+        // ancestors) are not in the hub list above: they live in
+        // `lan_building_boxes`, which already omits the actor and players in
+        // other dimensions.
+        if self.lan_acting.is_some()
+            && self
+                .lan_building_boxes
+                .boxes(self.dim, self.lan.as_ref())
+                .iter()
+                .any(|(lo, hi)| tuple_box((*lo, *hi)))
+        {
+            return true;
+        }
+        // `Projectile.isPickable`: the `#minecraft:redirectable_projectile`
+        // types (a data pack can edit the tag) and the shulker bullet, each
+        // with a pick radius of 1.
+        self.creatures
+            .projectiles
+            .iter()
+            .filter(|p| self.attackable_projectile(p))
+            .any(|p| crate::game::deflect::pick_box(p).contains(eye))
+    }
+    /// The boat type `BoatItem.getBoat` and `PlaceBoatDispenseBehavior` make from a boat
+    /// item, its wood and whether it has a chest: the one its entity data names
+    /// (`TypedEntityData.getType`), None for no type or one that is no `AbstractBoat`.
+    pub(super) fn boat_item_wood(&self, stack: &ItemStack) -> Option<(Arc<str>, bool)> {
+        any_boat_wood(&stack.item)?;
+        self.dispensed_boat_wood(stack)
+    }
+
+    /// `PlaceBoatDispenseBehavior` reads the entity type even on a non-boat item.
+    pub(super) fn dispensed_boat_wood(&self, stack: &ItemStack) -> Option<(Arc<str>, bool)> {
+        let kind = self.vehicle_item_type(stack)?;
+        let (wood, chest) = any_boat_wood(&kind)?;
+        self.boat_models
+            .has(wood, chest)
+            .then(|| (Arc::from(wood), chest))
+    }
+    /// The boat `BoatItem.use` would place for `stack` (its SUCCESS), or None when it
+    /// aims at nothing (PASS), or the spot is taken or the item makes no boat (FAIL).
     pub(super) fn boat_to_place(&self, stack: &ItemStack) -> Option<Boat> {
-        let (wood, chest) = any_boat_wood(&stack.item)?;
-        if !self.boat_models.has(wood, chest) {
+        let (wood, chest) = self.boat_item_wood(stack)?;
+        let hit = self.boat_item_hit()?;
+        if self.eye_inside_pickable() {
             return None;
         }
-        let hit = self.boat_item_hit()?;
         let mut boat = Boat::new(
             self.next_entity + 1,
-            Arc::from(wood),
+            wood,
             Vec3::new(hit[0], hit[1], hit[2]),
             self.yaw,
         );
@@ -1326,13 +1623,14 @@ impl Game<'_> {
     }
     pub(super) fn boat_hit(&self) -> Option<(usize, f64)> {
         let (eye, dir) = self.aim()?;
-        let reach: f64 = self.entity_reach;
+        let reach: f64 = self.entity_interaction_range();
         let mut best: Option<(usize, f64)> = None;
+        let in_chain = self.camera_chain();
         for (i, b) in self.boats.iter().enumerate() {
-            if Some(b.id) == self.riding {
+            if in_chain(b.id) {
                 continue;
             }
-            let bb = b.bounds();
+            let bb = self.client_boat_bounds(b);
             let (lo, hi) = (bb.min_position(), bb.max_position());
             let (lo, hi) = ([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]);
             let (mut t0, mut t1) = (0.0f64, reach);
@@ -1393,34 +1691,12 @@ impl Game<'_> {
         );
         true
     }
-    /// `ContainerEntity.interactWithContainerVehicle` (`AbstractChestBoat`):
-    /// the chest's 27 slots go under a placeholder key that the menu edits; a
-    /// server hands them to the player as a `ChestMenu` (`as_guest` ->
-    /// `lan_open_container`). `AbstractChestBoat.interact` fires
-    /// `CONTAINER_OPEN` and angers the piglins that see it.
+    /// Secondary use and the inventory key while riding request the same chest menu.
     pub(super) fn open_chest_boat_container(&mut self, i: usize) {
-        let b = &self.boats[i];
-        let key = (i32::MAX - 15, super::minecarts::CART_KEY_Y, b.id as i32);
-        let at = [b.position.x, b.position.y, b.position.z];
-        let items = b.items.clone();
-        // `startOpen` shares one container, it does not reset it: a stand-in
-        // another player's menu is still editing over stays as it is.
-        if !self.world.block_entities.contains_key(&key) {
-            self.world
-                .block_entities
-                .insert(key, horizon_client::containers::BlockEntity::Chest(items));
-        }
-        self.container = Some(key);
-        self.set_screen(super::Screen::Inventory);
-        self.capture(false);
-        self.right = false;
-        let ctx = self.player_context(None);
-        self.post_game_event("minecraft:container_open", at, ctx);
-        self.anger_piglins(true);
+        self.open_vehicle_container(self.boats[i].id);
     }
-    /// `AbstractChestBoat.openCustomInventoryScreen` (`HasCustomInventoryScreen`),
-    /// the inventory key while riding a chest boat: its chest opens, not the
-    /// player's inventory.
+    /// `AbstractChestBoat.openCustomInventoryScreen`: route the rider's inventory
+    /// key to vehicle admission. The key is handled even if the menu is refused.
     pub(super) fn open_ridden_chest_boat(&mut self) -> bool {
         let Some(id) = self.riding else {
             return false;
@@ -1469,6 +1745,7 @@ impl Game<'_> {
         }
         let sweep = self.sweep_before_hit(&kind, false);
         let chest = self.boats[i].chest;
+        let victim = self.boats[i].position;
         let attacker = self.own_entity_id();
         let source = horizon_client::health::HurtSource {
             damage_type: "minecraft:player_attack",
@@ -1510,7 +1787,9 @@ impl Game<'_> {
         if damage > 0.0
             && let Some(destroyed) = hurt
         {
-            let (knockback, _) = self.extra_knockback(&kind, scale);
+            self.set_player_hurt_target(None);
+            let (knockback, _) =
+                self.extra_knockback(&kind, Some([victim.x, victim.y, victim.z]), scale);
             if knockback > 0.0 {
                 // Player.causeExtraKnockback uses Entity.push for a boat,
                 // not LivingEntity.knockback (no resistance or velocity halving).
@@ -1529,8 +1808,9 @@ impl Game<'_> {
         // Player.onAttack: the hit starts the attack strength again.
         self.attack_ticks = 0;
     }
-    /// `VehicleEntity.hurtServer`: wobble, add the damage and break past 40
-    /// (`creative`: a creative player's hit discards it straight away).
+    /// `VehicleEntity.hurtServer`: wobble, post the damage event, add the
+    /// damage and break past 40 (`creative`: a creative player's hit discards
+    /// it straight away).
     /// `AbstractChestBoat.remove` drops the chest contents for every removal
     /// reason that destroys the boat (DISCARDED included), while the boat item
     /// itself only drops on the death path (`VehicleEntity.destroy`), not when
@@ -1540,19 +1820,31 @@ impl Game<'_> {
     }
     /// Whether a spectator must be refused this boat's menu.
     pub(super) fn boat_loot_pending(&self, id: u32) -> bool {
-        matches!(
-            self.persist.raw.get(&id),
-            Some(horizon_core::nbt::Tag::Compound(map)) if map.contains_key(&"LootTable".into())
-        )
+        (self.persist.raw.get(&id))
+            .is_some_and(|tag| horizon_client::save::PendingContainerLoot::from_tag(tag).is_some())
     }
 
-    /// Existing boat access routes all use the shared unpack operation.
+    /// `AbstractChestBoat.unpackLootTable`: forward the boat and optional opener
+    /// to the shared loot roll.
     pub(super) fn unpack_boat_loot(&mut self, i: usize, player: bool) {
-        let player = player.then(|| self.native_acting_player()).flatten();
+        let player = player.then(|| self.breaking_player()).flatten();
         self.unpack_loot(
             super::container_loot::LootTarget::Boat(self.boats[i].id),
             player,
         );
+    }
+
+    /// Edits the slots of chest boat `id` (the open menu's copy while one shows
+    /// it), as `edit_cart_slots` does a cart's: `ContainerEntity`'s slot access
+    /// unpacks the loot table first.
+    pub(super) fn edit_chest_boat_slots<R>(
+        &mut self,
+        id: u32,
+        edit: impl FnOnce(&mut [Option<ItemStack>]) -> R,
+    ) -> Option<R> {
+        let i = self.boats.iter().position(|b| b.id == id && b.chest)?;
+        self.unpack_boat_loot(i, false);
+        self.edit_entity_slots(id, |slots, _| edit(slots))
     }
 
     /// `VehicleEntity.destroy(level, dropItem)`: the boat's item, carrying
@@ -1620,7 +1912,6 @@ impl Game<'_> {
             }
             if self
                 .with_destroying_vehicle(super::commands::Target::Boat(id), |game| {
-                    game.dismount_destroyed_vehicle_players(id);
                     if let Some(i) = game.boats.iter().position(|boat| boat.id == id) {
                         game.eject_boat_mobs(i, true);
                     }
@@ -1643,8 +1934,9 @@ impl Game<'_> {
             let b = self.boats.remove(i);
             // `AbstractChestBoat.remove` spills the chest through
             // `Containers.dropContents` for every destroying removal reason
-            // (the kill below, and a creative hit's discard); that has no
-            // `entity_drops` gate of its own. A plain boat has no slots.
+            // (the kill below, and a creative hit's discard); 26.4 gates that
+            // spill on the entity_drops gamerule (inside
+            // drop_vehicle_contents). A plain boat has no slots.
             self.drop_vehicle_contents(at, &b.items);
             // AbstractBoat.remove, after that: a destroyed boat drops its lead.
             self.boat_removed(&b);
@@ -1677,10 +1969,12 @@ impl Game<'_> {
         Some(destroyed)
     }
     /// AbstractBoatRenderer.
-    pub(super) fn boat_geometry(&self, camera: glam::DVec3, alpha: f64, out: &mut Vec<Vertex>) {
-        if self.boats.is_empty() {
-            return;
-        }
+    pub(super) fn boat_geometry<'a>(
+        &'a self,
+        camera: glam::DVec3,
+        alpha: f64,
+        sprite: &'a mut String,
+    ) -> impl FnMut(&Boat, &mut Vec<Vertex>) + 'a {
         let a = alpha as f32;
         let range = super::entity_culling::default_range(
             glam::DVec3::new(WIDTH, HEIGHT, WIDTH),
@@ -1688,32 +1982,50 @@ impl Game<'_> {
         );
         let mut poses = Poses::pooled();
         let mut patch_poses = Option::<horizon_client::mobs::anim::PooledPoses>::None;
-        let mut sprite = String::with_capacity(32);
-        for b in &self.boats {
+        move |b, out| {
             // LevelExtractor: the camera entity is not drawn from its own eyes.
             if self.hides_as_camera(b.id) {
-                continue;
+                return;
             }
             // EntityRenderer.shouldRender.
             let (previous, position) = (at(b.previous), at(b.position));
             let Some(sight) = self.standing_entity_sight(
                 camera, previous, position, alpha, WIDTH, HEIGHT, range, 0.0,
             ) else {
-                continue;
+                return;
             };
             let culling = self.sighted_decision(sight, || self.entity_cull_decision(b, alpha));
             if culling.hides_entity() {
-                continue;
+                return;
+            }
+            let l = self.world.light(
+                b.position.x.floor() as i32,
+                (b.position.y + 0.3).floor() as i32,
+                b.position.z.floor() as i32,
+            );
+            let packed = (u32::from(l >> 4) * 16) | ((u32::from(l & 15) * 16) << 8);
+            self.mark_motion(out.len(), Self::MOTION_OBJECT | u64::from(b.id));
+            let outline = self.drawn_outline(b.id, false, || b.entity_type());
+            if !self.mod_entity_pre(camera, out, || {
+                sprite.clear();
+                b.write_entity_type(sprite);
+                super::native_thing_draw::Thing::new(b.id, sprite, a, previous, position)
+                    .turned(Some([b.previous_yaw, b.previous_pitch]), [b.yaw, b.pitch])
+                    .aged(b.tick_count as f32)
+                    .lit(packed)
+                    .culled(culling)
+                    .outlined(outline)
+            }) {
+                return;
             }
             let entity_start = out.len();
-            self.mark_motion(entity_start, Self::MOTION_OBJECT | u64::from(b.id));
             let models = if b.chest {
                 &self.boat_models.chest_models
             } else {
                 &self.boat_models.models
             };
             let Some(model) = models.get(&*b.wood) else {
-                continue;
+                return;
             };
             sprite.clear();
             sprite.push_str(if b.chest {
@@ -1729,8 +2041,11 @@ impl Game<'_> {
                 .get(sprite.as_str())
                 .map(|r| [r.u0, r.v0, r.u1, r.v1])
             else {
-                continue;
+                return;
             };
+            sprite.clear();
+            b.write_entity_type(sprite);
+            self.mark_entity(entity_start, sprite);
             let p = glam::DVec3::new(
                 b.previous.x + (b.position.x - b.previous.x) * alpha,
                 b.previous.y + (b.position.y - b.previous.y) * alpha,
@@ -1774,12 +2089,6 @@ impl Game<'_> {
                     pose[4] = PI - pose[4];
                 }
             }
-            let l = self.world.light(
-                b.position.x.floor() as i32,
-                (b.position.y + 0.3).floor() as i32,
-                b.position.z.floor() as i32,
-            );
-            let packed = (u32::from(l >> 4) * 16) | ((u32::from(l & 15) * 16) << 8);
             horizon_client::mobs::render::draw(
                 model,
                 base,
@@ -1790,6 +2099,12 @@ impl Game<'_> {
                 0,
                 out,
             );
+            // Only the hull and paddles: the water mask after them has no outline.
+            if let Some(rgb) = outline
+                && !culling.rays_only()
+            {
+                self.mark_outline(&out[entity_start..], rgb);
+            }
             // BoatRenderer.submitTypeAdditions: the water patch hides the water
             // inside the hull unless the boat is under water (RaftRenderer has none).
             if let Some(patch) = self.boat_models.water_patch.as_ref()
@@ -1820,501 +2135,18 @@ impl Game<'_> {
                 );
             }
             self.finish_lit_entity(culling, b, out, entity_start);
+            self.lit_entity(entity_start..out.len());
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use horizon_core::nbt::Tag;
-
-    fn boat() -> Boat {
-        Boat::new(1, Arc::from("oak"), Vec3::ZERO, 0.0)
-    }
-
-    /// `AbstractBoat.getWaterLevelAbove` scans up to `ceil(maxY - lastYd)`,
-    /// with the velocity `checkFallDamage` saved before the move's collisions
-    /// zeroed it: a boat whose fall clips on the pool floor still finds the
-    /// water's surface, not the air a row higher.
-    #[test]
-    #[ignore = "daily"]
-    fn a_boat_landing_on_a_pool_floor_scans_up_to_the_water_surface() {
-        crate::game::native_entity_refs::tests::with_game(|game| {
-            game.world.chunks.insert(
-                (0, 0),
-                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
-            );
-            let registry = &game.pack.assets.registry;
-            let water = registry.default_state("minecraft:water").unwrap();
-            let stone = registry.default_state("minecraft:stone").unwrap();
-            for x in 0..3 {
-                for z in 0..3 {
-                    game.world.set(x, 199, z, stone).unwrap();
-                    game.world.set(x, 200, z, water).unwrap();
-                    game.world.set(x, 201, z, water).unwrap();
-                }
-            }
-            let mut b = boat();
-            b.position = Vec3::new(1.5, 200.2, 1.5);
-            b.velocity.y = -0.6;
-            let b = game.tick_boat(b, false);
-            assert_eq!(b.position.y, 200.0, "the fall clips on the floor");
-            assert_eq!(b.velocity.y, 0.0, "and the collision zeroes it");
-            // The source at y=201 has air above: 201 + 8/9.
-            assert_eq!(game.water_level_above(&b), 201.0 + 8.0 / 9.0);
-        });
-    }
-
-    /// `controlBoat`'s push with `Mth`'s sine table (`(float) Math.sin(i /
-    /// 10430.378350470453)`, indexed by `(long) (radians * 10430.378350470453)
-    /// & 65535`) and float products. Expected values worked out apart from
-    /// Horizon, in Python with float32 rounding; the platform's sine gives
-    /// -0.011894993484020233 for the first x.
-    #[test]
-    fn paddling_pushes_along_the_sine_table() {
-        for (yaw, acceleration, push) in [
-            (17.3, 0.04, (-0.011893643997609615, 0.03819085285067558)),
-            (-123.45, 0.04, (0.03337550163269043, -0.022047126665711403)),
-            (250.0, 0.04, (0.03758755698800087, -0.013681206852197647)),
-            (-6.736, 0.005, (0.0005863539990969002, 0.004965443629771471)),
-        ] {
-            assert_eq!(paddle_push(yaw, acceleration), push, "yaw {yaw}");
-        }
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn destruction_and_underwater_ejection_snap_rejected_passenger_descendants() {
-        for broken in [false, true] {
-            super::super::native_entity_refs::tests::with_game(|game| {
-                let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
-                let mut boat = Boat::new(71, "oak".into(), Vec3::new(10.0, 200.0, 20.0), 0.0);
-                boat.status = Status::UnderWater;
-                boat.out_of_control = 60.0;
-                game.boats.push(boat);
-                let mut rider = horizon_client::mobs::Mob::new(
-                    72,
-                    kind.clone(),
-                    Vec3::new(5.0, 190.0, 6.0),
-                    0.0,
-                );
-                rider.extra.mount = Some(71);
-                rider.extra.passenger = true;
-                game.persist
-                    .off_level
-                    .insert(72, super::super::persist::OffLevel::Mob(rider));
-                let mut child = horizon_client::mobs::Mob::new(73, kind, Vec3::ZERO, 0.0);
-                child.extra.mount = Some(72);
-                child.age = 19;
-                game.mobs.push(child);
-                if broken {
-                    assert!(game.hurt_boat(0, 5.0, true));
-                    assert!(game.boats.is_empty());
-                } else {
-                    // The actual ejection entry used by AbstractBoat.tick at 60 submerged ticks.
-                    game.eject_boat_riders(0);
-                    assert_eq!(game.boats.len(), 1);
-                }
-                let rider = game.mob_object(72).unwrap();
-                assert_eq!(rider.extra.mount, None);
-                assert!(!rider.extra.passenger);
-                assert_eq!(rider.extra.boarding_cooldown, 60);
-                // Removed vehicle: retain x/z and clamp y to the boat's y.
-                // Live underwater boat over air: getDismountLocation's box-top fallback.
-                let expected = if broken {
-                    Vec3::new(5.0, 200.0, 6.0)
-                } else {
-                    Vec3::new(10.0, 200.5625, 20.0)
-                };
-                assert_eq!(rider.position, expected);
-                let child = game.mob_object(73).unwrap();
-                assert_eq!(child.position.x, expected.x);
-                assert_eq!(child.position.z, expected.z);
-                assert!((child.position.y - expected.y - 0.86875).abs() < 1e-6);
-                assert_eq!(child.previous, child.position);
-                assert_eq!(child.age, 19);
-                assert_eq!(child.extra.mount, Some(72));
-            });
-        }
-    }
-
-    /// `AbstractBoat.tickBubbleColumn` on a client: the wobble grows while the
-    /// bubble time runs and fades after.
-    #[test]
-    fn the_wobble_grows_while_the_bubble_time_runs_and_fades_after() {
-        let mut b = boat();
-        b.bubble_time = BUBBLE_TIME;
-        for _ in 0..30 {
-            b.tick_bubble_wobble();
-        }
-        // 0.05 a tick, capped at 1.
-        assert_eq!(b.bubble_multiplier, 1.0);
-        // 10 * sin(0.5 * tickCount) * multiplier.
-        let expected = 10.0 * (0.5 * 30.0f64).sin() as f32;
-        assert!((b.bubble_angle - expected).abs() < 1.0e-4);
-        // The render angle lerps between the last two ticks.
-        let mid = b.bubble_angle(0.5);
-        assert!((mid - (b.bubble_angle_old + b.bubble_angle) / 2.0).abs() < 1.0e-5);
-        // Once the bubble time is 0 the multiplier fades by 0.1 a tick.
-        b.bubble_time = 0;
-        for _ in 0..4 {
-            b.tick_bubble_wobble();
-        }
-        assert!((b.bubble_multiplier - 0.6).abs() < 1.0e-5);
-        for _ in 0..10 {
-            b.tick_bubble_wobble();
-        }
-        assert_eq!(b.bubble_multiplier, 0.0);
-        assert_eq!(b.bubble_angle, 0.0);
-    }
-
-    /// `AbstractBoat.tickBubbleColumn` on the server: a boat held over a
-    /// column fires on the 60th tick, with the column's direction, then the
-    /// time restarts.
-    #[test]
-    fn the_bubble_countdown_fires_every_sixty_ticks_over_a_column() {
-        for down in [false, true] {
-            let mut b = boat();
-            let mut fired = Vec::new();
-            for tick in 1..=130 {
-                // What boat_above_bubble_column does each tick.
-                b.above_bubble_column = true;
-                b.bubble_down = down;
-                if b.bubble_time == 0 {
-                    b.bubble_time = BUBBLE_TIME;
-                }
-                if let Some(d) = b.tick_bubble_countdown() {
-                    fired.push((tick, d));
-                }
-                assert!(!b.above_bubble_column);
-            }
-            assert_eq!(fired, vec![(60, down), (120, down)]);
-        }
-    }
-
-    /// Leaving the column resets the time: nothing fires, and a boat with no
-    /// time left does nothing over a column until the column sets it.
-    #[test]
-    fn leaving_the_column_resets_the_bubble_countdown() {
-        let mut b = boat();
-        b.bubble_time = BUBBLE_TIME;
-        for _ in 0..30 {
-            b.above_bubble_column = true;
-            assert_eq!(b.tick_bubble_countdown(), None);
-        }
-        assert_eq!(b.bubble_time, 30);
-        // A tick away from the column.
-        assert_eq!(b.tick_bubble_countdown(), None);
-        assert_eq!(b.bubble_time, 0);
-        b.above_bubble_column = true;
-        assert_eq!(b.tick_bubble_countdown(), None);
-        assert!(b.above_bubble_column);
-    }
-
-    #[test]
-    fn a_boat_that_never_saw_a_column_does_not_wobble() {
-        let mut b = boat();
-        for _ in 0..10 {
-            b.tick_bubble_wobble();
-        }
-        assert_eq!(b.bubble_angle, 0.0);
-        assert_eq!(b.bubble_angle(0.5), 0.0);
-    }
-
-    /// #8156: the powder snow cells a boat's box reaches into, its box deflated by 1e-5.
-    #[test]
-    fn a_boat_reaches_the_powder_snow_cells_its_box_touches() {
-        let b = Boat::new(1, "oak".into(), Vec3::new(10.5, 64.0, 10.5), 0.0);
-        let snow = |cells: &'static [[i32; 3]]| move |p: [i32; 3]| cells.contains(&p);
-        // Inside, a corner cell, and a cell the box only ends against.
-        assert_eq!(
-            reached_cells(b.bounds(), snow(&[[10, 64, 10]])),
-            vec![[10, 64, 10]]
-        );
-        assert_eq!(
-            reached_cells(b.bounds(), snow(&[[9, 64, 11], [12, 64, 10], [10, 65, 10]])),
-            vec![[9, 64, 11]],
-            "the cell beyond the edge and the one above the box are not reached"
-        );
-        let edge = Boat::new(1, "oak".into(), Vec3::new(11.3125, 64.0, 10.5), 0.0);
-        assert!(reached_cells(edge.bounds(), snow(&[[12, 64, 10]])).is_empty());
-        // x, y, z order.
-        let all = reached_cells(b.bounds(), |_| true);
-        assert_eq!(all.len(), 9);
-        assert_eq!((all[0], all[8]), ([9, 64, 9], [11, 64, 11]));
-    }
-
-    /// `Entity.move`: a boat made stuck goes its velocity times the multiplier once, and
-    /// loses its velocity; one that is not goes as it did.
-    #[test]
-    fn a_stuck_boat_moves_a_part_of_its_velocity_once() {
-        let mut b = Boat::new(1, "oak".into(), Vec3::ZERO, 0.0);
-        b.velocity = Vec3::new(1.0, 0.5, 2.0);
-        assert_eq!(b.take_movement(), Vec3::new(1.0, 0.5, 2.0));
-        assert_eq!(b.velocity, Vec3::new(1.0, 0.5, 2.0));
-        b.stuck = powder_snow_stuck();
-        let moved = b.take_movement();
-        let slow = f64::from(0.9_f32);
-        assert_eq!(moved, Vec3::new(slow, 0.75, 2.0 * slow));
-        assert_eq!((b.velocity, b.stuck), (Vec3::ZERO, Vec3::ZERO));
-        b.velocity = Vec3::new(0.0, 0.1, 1.0);
-        assert_eq!(b.take_movement(), Vec3::new(0.0, 0.1, 1.0), "spent");
-    }
-
-    /// `Entity.saveWithoutId` writes `TicksFrozen` only while positive; `Entity.load` reads it.
-    #[test]
-    fn a_boat_saves_and_loads_ticks_frozen() {
-        let mut b = Boat::new(
-            1,
-            std::sync::Arc::from("oak"),
-            Vec3::new(0.0, 64.0, 0.0),
-            0.0,
-        );
-        assert_eq!(b.to_nbt([0; 4], None).get("TicksFrozen"), None);
-        b.ticks_frozen = 6;
-        let saved = b.to_nbt([0; 4], None);
-        assert_eq!(saved.get("TicksFrozen"), Some(&Tag::Int(6)));
-        assert_eq!(saved_ticks_frozen(&saved), 6);
-        b.ticks_frozen = 0;
-        assert_eq!(b.to_nbt([0; 4], Some(&saved)).get("TicksFrozen"), None);
-    }
-    /// `PowderSnowBlock.entityInside`'s snowflake: only for an entity that moved sideways, and
-    /// then only when a coin falls so.
-    #[test]
-    fn a_boat_moving_sideways_in_powder_snow_throws_snowflakes_now_and_then() {
-        use horizon_core::random::LegacyRandom;
-        // Still or only rising: no coin is drawn.
-        let mut random = LegacyRandom::new(7);
-        let mut untouched = LegacyRandom::new(7);
-        assert_eq!(
-            snowflake_velocity(Vec3::new(0.0, 0.4, 0.0), &mut random),
-            None
-        );
-        assert_eq!(random.next_int(), untouched.next_int());
-        let known = Vec3::new(0.1, 0.0, 0.0);
-        // One stream, as the server's: about half the calls draw a snowflake. (Seeds a step
-        // apart would not do, their first coin is nearly always the same.)
-        let mut stream = LegacyRandom::new(42);
-        let flakes: Vec<[f64; 3]> = (0..200)
-            .filter_map(|_| snowflake_velocity(known, &mut stream))
-            .collect();
-        assert!(
-            (60..=140).contains(&flakes.len()),
-            "about half the seeds: {}",
-            flakes.len()
-        );
-        let limit = f64::from(0.083_333_336_f32);
-        for [x, y, z] in flakes {
-            assert!(x.abs() <= limit && z.abs() <= limit);
-            assert_eq!(y, f64::from(0.05_f32));
-        }
-        // Either horizontal axis is enough.
-        assert!(
-            (0..64)
-                .any(|_| { snowflake_velocity(Vec3::new(0.0, 0.0, -0.1), &mut stream).is_some() })
-        );
-    }
-}
+mod cobweb_tests;
 #[cfg(test)]
-mod cobweb_tests {
-    use super::Boat;
-    use crate::game::game_tests::tests::server_game;
-    use horizon_client::chunk::Chunk;
-    use horizon_core::geometry::Vec3;
-    use std::sync::Arc;
-
-    /// `AbstractBoat.tick`'s `applyEffectsFromBlocks` calls `WebBlock.entityInside`, which
-    /// makes the boat stuck: its next move goes a quarter of the speed across and a
-    /// twentieth down, its velocity is spent and its fall is reset. A boat outside the web
-    /// moves as it did and keeps falling.
-    #[test]
-    #[ignore = "daily"]
-    fn a_cobweb_slows_a_boat_and_resets_its_fall() {
-        let mut resources = None;
-        let mut game = server_game(&mut resources);
-        let web = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:cobweb")
-            .unwrap();
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        game.world.set(8, 64, 8, web).unwrap();
-        let boat = |x: f64| {
-            let mut b = Boat::new(1, Arc::from("oak"), Vec3::new(x, 64.0, 8.5), 0.0);
-            b.velocity = Vec3::new(1.0, 0.0, 0.0);
-            b.fall_distance = 5.0;
-            b
-        };
-        let (mut in_web, mut outside) = (boat(8.5), boat(12.5));
-        // The tick in the web sets the multiplier and resets the fall.
-        in_web = game.tick_boat(in_web, false);
-        outside = game.tick_boat(outside, false);
-        let (web_fall, free_fall) = (in_web.fall_distance, outside.fall_distance);
-        // The next move spends the multiplier.
-        let (web_from, free_from) = (in_web.position, outside.position);
-        in_web = game.tick_boat(in_web, false);
-        outside = game.tick_boat(outside, false);
-        let (web_moved, free_moved) = (
-            in_web.position.subtract(web_from),
-            outside.position.subtract(free_from),
-        );
-        assert!(
-            free_moved.x > 0.5,
-            "the boat outside the web moves: {free_moved:?}"
-        );
-        assert_eq!(
-            web_moved.x,
-            free_moved.x * 0.25,
-            "a quarter of the speed across"
-        );
-        assert_eq!(web_moved.z, 0.0);
-        assert!(
-            (web_moved.y - free_moved.y * f64::from(0.05_f32)).abs() < 1e-12,
-            "a twentieth down: {} against {}",
-            web_moved.y,
-            free_moved.y
-        );
-        assert_eq!(
-            in_web.velocity,
-            Vec3::ZERO,
-            "the multiplier and velocity are spent"
-        );
-        assert_eq!(web_fall, 0.0, "makeStuckInBlock resets the fall");
-        assert!(
-            free_fall > 5.0,
-            "a boat outside the web keeps falling: {free_fall}"
-        );
-    }
-
-    /// A boat whose box reaches a cobweb and, after the move, powder snow takes
-    /// the multiplier of the block vanilla's traversal reaches last: the one
-    /// after the move, not the one it leaves.
-    #[test]
-    #[ignore = "daily"]
-    fn a_boat_leaving_a_cobweb_for_powder_snow_takes_the_powder_snow() {
-        let mut resources = None;
-        let mut game = server_game(&mut resources);
-        let (web, snow) = {
-            let registry = &game.pack.assets.registry;
-            (
-                registry.default_state("minecraft:cobweb").unwrap(),
-                registry.default_state("minecraft:powder_snow").unwrap(),
-            )
-        };
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        game.world.set(8, 64, 8, web).unwrap();
-        game.world.set(10, 64, 8, snow).unwrap();
-        let mut boat = Boat::new(1, Arc::from("oak"), Vec3::new(8.5, 64.0, 8.5), 0.0);
-        // Far enough in one move to leave the cobweb's cell and reach the snow's.
-        boat.velocity = Vec3::new(2.0, 0.0, 0.0);
-        boat = game.tick_boat(boat, false);
-        // The same boat without the stored multiplier: the next move is the full one.
-        let mut free = boat.clone();
-        free.stuck = Vec3::ZERO;
-        let (from, free_from) = (boat.position, free.position);
-        boat = game.tick_boat(boat, false);
-        free = game.tick_boat(free, false);
-        let (moved, free_moved) = (
-            boat.position.subtract(from),
-            free.position.subtract(free_from),
-        );
-        assert!(
-            free_moved.x > 1.0,
-            "the boat outside the blocks moves: {free_moved:?}"
-        );
-        assert!(
-            (moved.x - free_moved.x * f64::from(0.9_f32)).abs() < 1e-12,
-            "powder snow's across multiplier: {} against {}",
-            moved.x,
-            free_moved.x
-        );
-        assert!(
-            (moved.y - free_moved.y * 1.5).abs() < 1e-12,
-            "powder snow's down multiplier: {} against {}",
-            moved.y,
-            free_moved.y
-        );
-    }
-}
+mod drop_tests;
 #[cfg(test)]
-mod drop_tests {
-    use crate::game::game_tests::tests::server_game;
-
-    /// `VehicleEntity.destroy`: a broken boat drops its item under the
-    /// vehicle's `CustomName` (`DataComponents.CUSTOM_NAME`).
-    #[test]
-    #[ignore = "daily"]
-    fn a_broken_boat_drops_its_item_under_its_name() {
-        let mut resources = None;
-        let mut game = server_game(&mut resources);
-        game.build_registries();
-        game.set_allow_commands(true);
-        assert!(game.run_command(r#"summon oak_boat 8.5 64 8.5 {CustomName:"Raft"}"#));
-        assert_eq!(game.boats.len(), 1);
-        assert_eq!(game.hurt_boat_result(0, 100.0, false, None), Some(true));
-        assert!(game.boats.is_empty(), "the boat is broken");
-        assert_eq!(game.dropped.len(), 1, "the boat item alone");
-        let stack = &game.dropped[0].stack;
-        assert_eq!(&*stack.item, "minecraft:oak_boat");
-        assert_eq!(
-            stack.custom_name().as_deref(),
-            Some("Raft"),
-            "the drop is named as the boat was"
-        );
-    }
-}
+mod slime_tests;
 #[cfg(test)]
-mod small_move_tests {
-    use super::Boat;
-    use crate::game::game_tests::tests::server_game;
-    use horizon_client::chunk::Chunk;
-    use horizon_core::geometry::Vec3;
-    use std::sync::Arc;
-
-    /// `Entity.move` drops a step that the collisions cut and that is shorter than
-    /// `sqrt(1e-7)`: a boat on the ground creeping 1e-4 a tick (gravity's step down cut by
-    /// the floor) stays where it is, as vanilla's does; one moving 0.05 a tick still goes.
-    #[test]
-    #[ignore = "daily"]
-    fn a_boat_creeping_on_the_ground_does_not_move() {
-        let mut resources = None;
-        let mut game = server_game(&mut resources);
-        let stone = game
-            .pack
-            .assets
-            .registry
-            .default_state("minecraft:stone")
-            .unwrap();
-        game.world
-            .chunks
-            .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-        for x in 4..13 {
-            game.world.set(x, 63, 8, stone).unwrap();
-        }
-        let boat = |vx: f64| {
-            let mut b = Boat::new(1, Arc::from("oak"), Vec3::new(8.5, 64.0, 8.5), 0.0);
-            b.velocity = Vec3::new(vx, 0.0, 0.0);
-            b.on_ground = true;
-            b
-        };
-        let creeping = game.tick_boat(boat(1.0e-4), false);
-        assert_eq!(
-            creeping.position,
-            Vec3::new(8.5, 64.0, 8.5),
-            "the tiny step is dropped"
-        );
-        assert!(creeping.on_ground, "it stays on the ground");
-        let moving = game.tick_boat(boat(0.05), false);
-        assert!(
-            moving.position.x > 8.5,
-            "a real step goes: {:?}",
-            moving.position
-        );
-    }
-}
+mod small_move_tests;
+#[cfg(test)]
+mod tests;

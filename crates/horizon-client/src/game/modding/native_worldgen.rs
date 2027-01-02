@@ -3,14 +3,15 @@ use super::api_values::block_state::{self, Index};
 use horizon_mod_runtime::block_definitions::Blocks;
 use horizon_world::{registry::BlockRegistry, worldgen::placement::PlacementQueryError};
 use mod_api::{BlockKey, BlockMetadata, BlockState};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 /// No thread-local game, Host, registry rebuild or name resolution is needed by workers.
 pub(in crate::game) struct WorkerResources {
     pub index: Arc<Index>,
-    pub metadata: &'static Blocks,
+    pub metadata: Arc<Blocks>,
     air: BlockState,
     air_blocks: [Option<BlockKey>; 3],
+    biome_keys: RwLock<Option<Arc<mod_api::__private::BiomeKeys>>>,
 }
 impl WorkerResources {
     pub fn get(registry: &BlockRegistry) -> Result<&Self, PlacementQueryError> {
@@ -20,8 +21,25 @@ impl WorkerResources {
             .and_then(|resource| resource.downcast_ref())
             .ok_or(PlacementQueryError::Unavailable)
     }
+    /// [`get`](Self::get) as a handle of its own, for a caller that keeps using the world the
+    /// registry was borrowed from.
+    pub fn shared(registry: &BlockRegistry) -> Result<Arc<Self>, PlacementQueryError> {
+        registry
+            .mod_worker_resource
+            .get()
+            .cloned()
+            .and_then(|resource| resource.downcast().ok())
+            .ok_or(PlacementQueryError::Unavailable)
+    }
+    /// Borrow through the game's own immutable registry, not the current TLS
+    /// installation. The same owner backs names, properties and conversions.
+    pub fn definitions(registry: &BlockRegistry) -> Result<&Blocks, mod_api::BlockStateError> {
+        Self::get(registry)
+            .map(|worker| worker.metadata.as_ref())
+            .map_err(|_| mod_api::BlockStateError::Unavailable)
+    }
     pub fn state(&self, block: BlockKey) -> BlockState {
-        BlockState::of(self.metadata, block, &[]).unwrap_or(self.air)
+        BlockState::of(self.metadata.as_ref(), block, &[]).unwrap_or(self.air)
     }
     pub fn state_with(
         &self,
@@ -38,6 +56,28 @@ impl WorkerResources {
     }
     pub fn is_air(&self, state: BlockState) -> bool {
         self.index.to_engine(state).is_ok() && self.air_blocks.contains(&Some(state.block()))
+    }
+    /// The active world-data generation's biome-name-to-key snapshot, if published.
+    pub fn biome_keys(&self) -> Option<Arc<mod_api::__private::BiomeKeys>> {
+        self.biome_keys
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// Publish the active world-data generation's biome keys to the worker snapshot bound to
+/// `registry`, so worldgen workers resolve engine biomes into the same `BiomeKey` generation
+/// as `Host::biome_key`.
+pub(in crate::game) fn publish_biome_keys(
+    registry: &BlockRegistry,
+    keys: Option<Arc<mod_api::__private::BiomeKeys>>,
+) {
+    if let Ok(resource) = WorkerResources::get(registry) {
+        *resource
+            .biome_keys
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = keys;
     }
 }
 
@@ -78,15 +118,16 @@ fn retain_or_prepare(
             });
         let _ = registry.mod_worker_resource.set(Arc::new(WorkerResources {
             index,
-            metadata,
+            metadata: metadata.clone(),
             air,
             air_blocks,
+            biome_keys: RwLock::new(None),
         }));
     }
     let resource = WorkerResources::get(registry)
         .map_err(|_| "worker registry contains an incompatible resource".to_owned())?;
     // Check the winning resource, not only a pre-set snapshot: another owner may win initialization.
-    if !std::ptr::eq(resource.metadata, metadata) {
+    if !Arc::ptr_eq(&resource.metadata, &metadata) {
         return Err("worker block registry belongs to a different metadata snapshot".to_owned());
     }
     super::native_block_entity_transform::prepare(registry);
@@ -124,7 +165,10 @@ mod tests {
             assert_eq!(b.index.to_engine(north), Ok(BlockStateId(2)));
             assert_eq!(a.index.to_api(BlockStateId(1)), Ok(north));
             assert_eq!(b.index.to_api(BlockStateId(2)), Ok(north));
-            assert_eq!(north.property(a.metadata, "facing"), Ok(Some("north")));
+            assert_eq!(
+                north.property(a.metadata.as_ref(), "facing"),
+                Ok(Some("north"))
+            );
             assert_eq!(a.metadata.name(north.block()), Ok("minecraft:stairs"));
         })
         .join()
@@ -138,42 +182,43 @@ mod tests {
             .join("worldgen");
         let mut first = None;
         with_game(|game| {
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let index = prepare(registry).unwrap();
-            let metadata = WorkerResources::get(registry).unwrap().metadata;
+            let metadata = WorkerResources::get(registry).unwrap().metadata.clone();
             let stone = registry.default_state("minecraft:stone").unwrap();
             let state = index.to_api(stone).unwrap();
             let data = horizon_client::vanillagen::shared_data(&root, registry).unwrap();
-            assert!(std::ptr::eq(data.registry(), registry));
-            first = Some((registry, index, metadata, stone, state, data));
+            assert!(data.registry().same_installation(registry));
+            first = Some((registry.clone(), index, metadata, stone, state, data));
         });
         let (old_registry, old_index, old_metadata, stone, state, old_data) = first.unwrap();
+        let old_worker = Arc::downgrade(&WorkerResources::shared(&old_registry).unwrap());
         with_game(|game| {
-            let registry = game.pack.assets.registry;
-            assert!(!std::ptr::eq(old_registry, registry));
+            let registry = &game.pack.assets.registry;
+            assert!(!old_registry.same_installation(registry));
             assert_eq!(
-                prepare(old_registry).err().unwrap(),
+                prepare(&old_registry).err().unwrap(),
                 "worker block registry belongs to a different metadata snapshot"
             );
             let index = prepare(registry).unwrap();
             assert!(!Arc::ptr_eq(&old_index, &index));
-            let metadata = WorkerResources::get(registry).unwrap().metadata;
-            assert!(!std::ptr::eq(old_metadata, metadata));
+            let metadata = WorkerResources::get(registry).unwrap().metadata.clone();
+            assert!(!Arc::ptr_eq(&old_metadata, &metadata));
             // Repeated queries within a lifetime share the retained index and generator data.
             assert!(Arc::ptr_eq(&index, &prepare(registry).unwrap()));
             let data = horizon_client::vanillagen::shared_data(&root, registry).unwrap();
             assert!(!Arc::ptr_eq(&old_data, &data));
-            assert!(std::ptr::eq(data.registry(), registry));
+            assert!(data.registry().same_installation(registry));
             assert!(Arc::ptr_eq(
                 &data,
                 &horizon_client::vanillagen::shared_data(&root, registry).unwrap()
             ));
-            assert!(std::ptr::eq(old_data.registry(), old_registry));
+            assert!(old_data.registry().same_installation(&old_registry));
             // A worker with no owning-thread TLS still reads the original immutable snapshot.
             std::thread::spawn(move || {
-                let worker = WorkerResources::get(old_registry).unwrap();
+                let worker = WorkerResources::get(&old_registry).unwrap();
                 assert!(Arc::ptr_eq(&worker.index, &old_index));
-                assert!(std::ptr::eq(worker.metadata, old_metadata));
+                assert!(Arc::ptr_eq(&worker.metadata, &old_metadata));
                 assert_eq!(worker.index.to_api(stone), Ok(state));
                 assert_eq!(worker.index.to_engine(state), Ok(stone));
                 assert_eq!(worker.metadata.name(state.block()), Ok("minecraft:stone"));
@@ -181,6 +226,11 @@ mod tests {
             .join()
             .unwrap();
         });
+        drop(old_data);
+        assert!(
+            old_worker.upgrade().is_none(),
+            "the first game must release its worker snapshot"
+        );
     }
 
     #[test]

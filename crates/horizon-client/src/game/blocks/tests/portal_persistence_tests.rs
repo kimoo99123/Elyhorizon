@@ -4,6 +4,86 @@ use crate::game::{Audio, Options, Progress, Settings, load_resources};
 use horizon_client::chunk::Chunk;
 use std::sync::Arc;
 
+/// A pending portal arrival and the destination entity region have separate
+/// commits. A failed removal leaves two readable copies of the same UUID.
+/// Deciding which one to admit on restart requires a cross-file policy.
+#[test]
+fn portal_arrival_still_pending_after_destination_commit() {
+    use horizon_client::{entity_nbt, save};
+    let dir = tempfile::tempdir().unwrap();
+    let world = dir.path();
+    let file = world.join("data/horizon_portal_arrivals.dat");
+    let open = || {
+        save::SaveDir::for_world(world, "minecraft:the_nether", save::LevelShape::NETHER).unwrap()
+    };
+    let uuid = [1, 2, 3, 4];
+    let arrival = Arrival {
+        plan: Plan {
+            dim: Dim::Nether,
+            approximate: BlockPos::new(33, 70, 1),
+            entry_x_axis: true,
+            offset: Vec3::ZERO,
+            width: 0.9,
+            height: 0.9,
+            end: false,
+            end_entry: false,
+        },
+        tag: Tag::compound([
+            ("id", Tag::String("minecraft:pig".into())),
+            ("UUID", Tag::IntArray(uuid.to_vec())),
+            ("Pos", doubles([264.5, 70.0, 8.5])),
+            ("PortalCooldown", Tag::Int(300)),
+        ]),
+        transferred: None,
+        tnt_used_portal: false,
+        retry_ticks: 0,
+        ticket: Default::default(),
+    };
+    let write_arrivals = |arrivals: &[Arrival]| {
+        let list = arrivals.iter().map(arrival_tag).collect();
+        let root = Tag::compound([("arrivals", Tag::List(list))]);
+        save::write_dat(&file, root)
+    };
+    let pending = || {
+        let tag = save::read_dat(&file).unwrap();
+        let Some(Tag::List(entries)) = tag.get("arrivals") else {
+            panic!("missing portal arrival list");
+        };
+        entries
+            .iter()
+            .map(|a| arrival_from_tag(a).unwrap())
+            .collect::<Vec<_>>()
+    };
+    write_arrivals(&[arrival]).unwrap();
+    let mut waiting = pending();
+    assert_eq!(waiting.len(), 1);
+    let mut restored = waiting.pop().unwrap();
+    assert_eq!(restored.plan.dim, Dim::Nether);
+    assert_eq!(restored.plan.approximate, BlockPos::new(33, 70, 1));
+    assert!(open().try_load_entities(2, 0).unwrap().is_empty());
+
+    let exit = Vec3::new(33.5, 70.0, 1.5);
+    set_arrival_pose(&mut restored.tag, exit, Vec3::ZERO, [0.0; 2], [0.0; 2]);
+    open()
+        .save_entities(vec![((2, 0), vec![restored.tag])])
+        .unwrap();
+    let blocked = file.with_extension("dat_new");
+    std::fs::create_dir(&blocked).unwrap();
+    assert!(write_arrivals(&[]).is_err());
+    let waiting = pending();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(entity_nbt::uuid(&waiting[0].tag), Some(uuid));
+    let landed = open().try_load_entities(2, 0).unwrap();
+    assert_eq!(landed.len(), 1);
+    assert_eq!(entity_nbt::uuid(&landed[0]), Some(uuid));
+    assert_eq!(entity_nbt::position(&landed[0]), Some(exit));
+    assert_eq!(landed[0].get("PortalCooldown"), Some(&Tag::Int(300)));
+    std::fs::remove_dir(blocked).unwrap();
+    write_arrivals(&[]).unwrap();
+    assert!(pending().is_empty());
+    assert_eq!(open().try_load_entities(2, 0).unwrap(), landed);
+}
+
 #[test]
 #[ignore = "needs explicit HORIZON_TEST_RESOURCES and HORIZON_PORTAL_REFERENCE"]
 fn live_and_saved_portal_counters_follow_runtime_and_data_updates() {
@@ -85,9 +165,9 @@ fn live_and_saved_portal_counters_follow_runtime_and_data_updates() {
     game.handle_vehicle_portals();
     game.handle_entity_portals();
     // Projectiles run their portal pass after moving (`portal_after_move`).
-    game.handle_portals(false, true);
+    game.handle_portals(PortalPass::AfterMove);
     for id in &ids {
-        assert_eq!(game.portals.entities.get(id).unwrap().cooldown, 4);
+        assert_eq!(game.portals.level.entities.get(id).unwrap().cooldown, 4);
     }
     for id in &ids[..OWNED] {
         let target = game.level_entity(*id as i32).unwrap();
@@ -132,12 +212,12 @@ fn live_and_saved_portal_counters_follow_runtime_and_data_updates() {
     let id = ids[0];
     let mut gateway = horizon_client::end_gateway::Traveller::default();
     gateway.set_cooldown(7);
-    game.end.gateways.insert(id, gateway);
+    game.end.travel.travellers.insert(id, gateway);
     let target = game.level_entity(id as i32).unwrap();
     assert_eq!(counter(&game.command_target_nbt(target).unwrap()), 7);
     game.restore_portal_cooldown(id, &Tag::compound([("PortalCooldown", Tag::Int(3))]));
-    assert_eq!(game.end.gateways[&id].cooldown(), 3);
-    game.end.gateways.remove(&id);
+    assert_eq!(game.end.travel.travellers[&id].cooldown(), 3);
+    game.end.travel.travellers.remove(&id);
     // /data merge reads the new zero counter into the live entity, not just its raw tag.
     for id in ids[..OWNED].iter().copied() {
         let target = game.level_entity(id as i32).unwrap();
@@ -146,15 +226,15 @@ fn live_and_saved_portal_counters_follow_runtime_and_data_updates() {
             fields.insert("PortalCooldown".into(), Tag::Int(2));
         }
         game.apply_entity_nbt(target, tag).unwrap();
-        assert_eq!(game.portals.entities.get(&id).unwrap().cooldown, 2);
-        game.portals.entities.get_mut(&id).unwrap().cooldown = 5;
+        assert_eq!(game.portals.level.entities.get(&id).unwrap().cooldown, 2);
+        game.portals.level.entities.get_mut(&id).unwrap().cooldown = 5;
         let target = game.level_entity(id as i32).unwrap();
         let mut tag = game.command_target_nbt(target).unwrap();
         if let Tag::Compound(fields) = &mut tag {
             fields.insert("PortalCooldown".into(), Tag::Int(0));
         }
         game.apply_entity_nbt(target, tag).unwrap();
-        assert!(!game.portals.entities.contains_key(&id));
+        assert!(!game.portals.level.entities.contains_key(&id));
     }
     let stand = Tag::compound([
         ("id", Tag::String("minecraft:armor_stand".into())),
@@ -171,23 +251,23 @@ fn live_and_saved_portal_counters_follow_runtime_and_data_updates() {
     .unwrap();
     let id = game.next_entity;
     game.restore_portal_cooldown(id, &Tag::compound([("PortalCooldown", Tag::Int(20))]));
-    game.portals.entities.get_mut(&id).unwrap().cooldown = 19;
+    game.portals.level.entities.get_mut(&id).unwrap().cooldown = 19;
     let target = game.level_entity(id as i32).unwrap();
     // An unrelated merge reads the live counter, not the loaded 20, and writes it back.
     let tag = game.command_target_nbt(target).unwrap();
     assert_eq!(counter(&tag), 19);
     game.apply_entity_nbt(target, tag).unwrap();
-    assert_eq!(game.portals.entities[&id].cooldown, 19);
-    game.portals.entities.remove(&id);
+    assert_eq!(game.portals.level.entities[&id].cooldown, 19);
+    game.portals.level.entities.remove(&id);
     let id = game.next_entity;
-    let state = game.portals.entities.entry(id).or_default();
+    let state = game.portals.level.entities.entry(id).or_default();
     state.set_inside(BlockPos::new(4, 210, 4), 300);
     game.restore_portal_cooldown(id, &Tag::compound([("PortalCooldown", Tag::Int(2))]));
-    assert!(game.portals.entities[&id].process.is_some());
-    assert_eq!(game.portals.entities[&id].cooldown, 2);
+    assert!(game.portals.level.entities[&id].process.is_some());
+    assert_eq!(game.portals.level.entities[&id].cooldown, 2);
     game.restore_portal_cooldown(id, &Tag::compound([("PortalCooldown", Tag::Int(0))]));
-    assert!(game.portals.entities[&id].process.is_some());
-    assert_eq!(game.portals.entities[&id].cooldown, 0);
+    assert!(game.portals.level.entities[&id].process.is_some());
+    assert_eq!(game.portals.level.entities[&id].cooldown, 0);
     let report = serde_json::json!({"nbt":nbt,"saved":saved});
     let owned: Vec<Vec<i64>> = reference["contact"]
         .as_array()

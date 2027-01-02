@@ -20,7 +20,7 @@ struct LavaSwim {
 }
 
 fn lava(fluid: &str) -> bool {
-    matches!(fluid, "minecraft:lava" | "minecraft:flowing_lava")
+    fluid == "minecraft:lava"
 }
 
 #[mod_api::__subscriptions]
@@ -77,7 +77,7 @@ fn motion(game: &mut Game<'_>, side: LoopSide, fluid: &str, resistant: bool) -> 
     game.world
         .chunks
         .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
-    let registry = game.pack.assets.registry;
+    let registry = &game.pack.assets.registry;
     let state = if fluid == "minecraft:flowing_lava" {
         registry
             .resolve(&BlockState {
@@ -126,8 +126,8 @@ fn motion(game: &mut Game<'_>, side: LoopSide, fluid: &str, resistant: bool) -> 
         sprint: true,
         ..Keys::default()
     };
-    // Warm up with local keys to exercise shallow-water sprint admission and the
-    // earlier eye sample required to enter swimming. Then replay with the sprint
+    // Warm up with local keys to exercise the shallow-water sprint guard,
+    // which still uses the previous eye sample. Then replay with the sprint
     // flag the client would send (the server does not run the keyboard latch).
     world.controlled_simulation_tick(keys).unwrap();
     let first_sprinting = world.player.sprinting;
@@ -162,7 +162,7 @@ fn motion(game: &mut Game<'_>, side: LoopSide, fluid: &str, resistant: bool) -> 
         .unwrap();
     run.dive_delta = world.player.velocity.y - without_sneak;
     *world.player = before_dive;
-    if side == LoopSide::Server && lava(fluid) {
+    if side == LoopSide::Server && fluid.ends_with("lava") {
         world.player.velocity = Vec3::new(0.0, 0.0, 0.2);
         world.server_travel().unwrap();
         assert_eq!(
@@ -181,7 +181,11 @@ fn exercise(game: &mut Game<'_>, side: LoopSide) {
                 "lava_swim",
                 Box::new(LavaSwim {
                     side,
-                    expected_fluid: fluid,
+                    // 26.4 registers each fluid once: flowing lava is lava.
+                    expected_fluid: match fluid {
+                        "minecraft:flowing_lava" => "minecraft:lava",
+                        other => other,
+                    },
                 }),
             )]
         } else {
@@ -197,7 +201,7 @@ fn exercise(game: &mut Game<'_>, side: LoopSide) {
     assert!(modded_lava.swimming);
     assert!(
         !modded_lava.first_sprinting,
-        "the first eye sample is not submerged yet"
+        "the shallow-water check still sees dry eyes on the first tick"
     );
     assert!(
         modded_lava.position.z > vanilla_lava.position.z + 1.0,

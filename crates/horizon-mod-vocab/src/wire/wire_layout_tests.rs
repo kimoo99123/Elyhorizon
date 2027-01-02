@@ -2,6 +2,7 @@
 use super::*;
 use crate::*;
 use horizon_core::nbt::{Compound, JavaString};
+use std::collections::BTreeSet;
 
 pub(super) fn install_layout_resources() {
     let _ = crate::wire::install_resource_access(crate::wire::ResourceAccess {
@@ -31,6 +32,113 @@ fn fields<T: Wire, F: Wire + std::fmt::Debug + PartialEq>(value: T, expected: F)
 }
 fn id(s: &str) -> Identifier {
     Identifier::parse(s).unwrap()
+}
+
+#[test]
+fn older_renderers_distinguish_terrain_refusals_from_range_and_capacity_errors() {
+    let mut guest = Writer::for_revision(2);
+    guest.put(&InstanceError::CapacityExceeded);
+    guest.put_owned(InstanceError::TerrainRefused);
+    guest.put(&GroupError::OutOfRange);
+    guest.put(&GroupError::CapacityExceeded);
+    guest.put_owned(GroupError::TerrainRefused);
+    let expected = [3u32, 4, 4, 5, 6].map(u32::to_le_bytes).concat();
+    assert_eq!(guest.bytes(), expected);
+    let mut input = Reader::for_revision(&expected, 2);
+    assert_eq!(
+        input.take::<InstanceError>().unwrap(),
+        InstanceError::CapacityExceeded
+    );
+    assert_eq!(
+        input.take::<InstanceError>().unwrap(),
+        InstanceError::TerrainRefused
+    );
+    assert_eq!(input.take::<GroupError>().unwrap(), GroupError::OutOfRange);
+    assert_eq!(
+        input.take::<GroupError>().unwrap(),
+        GroupError::CapacityExceeded
+    );
+    assert_eq!(
+        input.take::<GroupError>().unwrap(),
+        GroupError::TerrainRefused
+    );
+}
+
+#[test]
+fn a_panel_click_before_fluid_wells_always_has_an_item() {
+    let _keys = Keys::new();
+    let stack = Stack {
+        item: ItemKey::from_slot(0).unwrap(),
+        count: 2,
+        components: String::new(),
+    };
+    let click = |stack| PanelEvent::SlotClicked {
+        recipe: 7,
+        slot: 1,
+        stack,
+        right: true,
+    };
+    let mut guest = Writer::new();
+    guest.put(&(3u32, 7u32, 1u32, stack.clone(), true));
+    let mut sent = Writer::for_revision(2);
+    sent.put(&click(Some(stack.clone())));
+    assert_eq!(sent.bytes(), guest.bytes());
+    let mut input = Reader::for_revision(guest.bytes(), 2);
+    assert_eq!(input.take::<PanelEvent>().unwrap(), click(Some(stack)));
+    assert!(input.rest().is_empty());
+    let mut sent = Writer::for_revision(2);
+    sent.put(&click(None));
+    assert!(matches!(sent.error(), Some(WireError::Newer(_))));
+}
+
+#[test]
+fn a_special_model_part_used_to_name_its_model_directly() {
+    let mut part = SpecialModelPart::new("example:skillet").translated([0.0, 3.0, 0.0]);
+    part.tints = vec![0xfeed_beef];
+    for revision in [1, 2] {
+        let mut guest = Writer::new();
+        guest.put("example:skillet");
+        guest.put(&part.transform);
+        guest.put(&vec![0xfeed_beefu32]);
+        if revision == 2 {
+            part.item_transform = Some(ItemModelTransform::IDENTITY);
+            guest.put(&Some(ItemModelTransform::IDENTITY));
+        }
+        let mut sent = Writer::for_revision(revision);
+        sent.put_owned(part.clone());
+        assert_eq!(sent.bytes(), guest.bytes());
+        let mut input = Reader::for_revision(guest.bytes(), revision);
+        assert_eq!(input.take::<SpecialModelPart>().unwrap(), part);
+        assert!(input.rest().is_empty());
+    }
+}
+
+#[test]
+fn earlier_named_slot_groups_keep_their_name_and_cannot_erase_the_new_coverage() {
+    let mut guest = Writer::new();
+    guest.put("curios:ring");
+    let group = NamedSlotGroup::new(
+        "curios:ring",
+        Some(BTreeSet::from([EquipmentSlot::OffHand])),
+    )
+    .unwrap();
+    let mut sent = Writer::for_revision(2);
+    sent.put(&group);
+    assert_eq!(sent.bytes(), guest.bytes());
+    let mut input = Reader::for_revision(guest.bytes(), 2);
+    assert_eq!(
+        input.take::<NamedSlotGroup>().unwrap(),
+        NamedSlotGroup::new("curios:ring", None).unwrap()
+    );
+    let mut input = Reader::for_revision(guest.bytes(), 2);
+    assert_eq!(input.take_back(&group).unwrap(), group);
+    let mut invalid = Writer::new();
+    invalid.put("bad:name:here");
+    assert!(
+        Reader::for_revision(invalid.bytes(), 2)
+            .take::<NamedSlotGroup>()
+            .is_err()
+    );
 }
 
 #[test]
@@ -67,7 +175,19 @@ fn checked_records_have_declared_field_bytes() {
     let key = ItemKey::from_slot(0).unwrap();
     let mut stack = ItemStack::new(key, 7).unwrap();
     stack.set_damage(11);
-    fields(stack.clone(), (key, 7u32, Some(11u32), None::<Components>));
+    let mut tracked = stack.clone();
+    crate::__private::set_item_stack_origin(
+        &mut tracked,
+        horizon_core::provenance::StackId::new(1, 7),
+    );
+    fields(
+        tracked.clone(),
+        (key, 7u32, Some(11u32), None::<Components>),
+    );
+    let mut encoded = Writer::new();
+    encoded.put(&tracked);
+    let decoded: ItemStack = Reader::decode(encoded.bytes()).unwrap();
+    assert!(!crate::__private::item_stack_origin(&decoded).is_tracked());
     fields(
         ItemResource::of(&stack),
         (ItemStack::new(key, 1)
@@ -97,6 +217,25 @@ fn checked_records_have_declared_field_bytes() {
             running: true,
         },
         (-3i32, "example:goal".to_owned(), true),
+    );
+    let enchantment_description = Text::translate("enchantment.minecraft.sharpness", Vec::new());
+    fields(
+        EnchantmentInfo::new(
+            "minecraft:sharpness".to_owned(),
+            5,
+            10,
+            1,
+            false,
+            enchantment_description.clone(),
+        ),
+        (
+            "minecraft:sharpness".to_owned(),
+            5u32,
+            10u32,
+            1u32,
+            false,
+            enchantment_description,
+        ),
     );
     fields(
         Corners {
@@ -186,6 +325,12 @@ fn handle_records_have_declared_field_bytes() {
     fields(RaidRef::new(level, -1), (level, -1i32));
     fields(WaterTicket::new(level, 59), (level, 59u64));
     fields(player, (entity, 0x1234u128));
+    let objective = crate::__private::game::objective_ref(epoch, 0x123456789);
+    fields(objective, (epoch, 0x123456789u64));
+    fields(
+        ScoreEntry::new(objective, ScoreHolder::Player(player)),
+        (objective, ScoreHolder::Player(player)),
+    );
     fields(
         GlobalPos::new(id("example:moon"), pos),
         (id("example:moon"), pos),
@@ -217,6 +362,7 @@ fn handle_records_have_declared_field_bytes() {
     fields(ModelRef::from_parts(31, 7).unwrap(), (31u64, 7u32));
     fields(InstanceGroupRef::from_parts(37, 9).unwrap(), (37u64, 9u32));
     fields(RenderPipelineRef::from_parts(41, 5).unwrap(), (41u64, 5u32));
+    fields(RenderTypeRef::from_id(43).unwrap(), (43u64,));
     fields(AttachmentHolder::Entity(entity), (0u32, entity));
     fields(AttachmentHolder::Player(player), (1u32, player));
     fields(
@@ -592,7 +738,11 @@ fn registration_and_attribute_records_have_declared_field_bytes() {
     let named = ItemAttributeModifier::named(
         id("minecraft:luck"),
         AttributeModifier::new(id("example:ring"), 1.0, AttributeOperation::AddValue),
-        NamedSlotGroup::new("curios:ring").unwrap(),
+        NamedSlotGroup::new(
+            "curios:ring",
+            Some(BTreeSet::from([EquipmentSlot::OffHand])),
+        )
+        .unwrap(),
     );
     fields(
         named.clone(),
@@ -600,7 +750,13 @@ fn registration_and_attribute_records_have_declared_field_bytes() {
             id("minecraft:luck"),
             AttributeModifier::new(id("example:ring"), 1.0, AttributeOperation::AddValue),
             EquipmentSlotGroup::Any,
-            Some(NamedSlotGroup::new("curios:ring").unwrap()),
+            Some(
+                NamedSlotGroup::new(
+                    "curios:ring",
+                    Some(BTreeSet::from([EquipmentSlot::OffHand])),
+                )
+                .unwrap(),
+            ),
         ),
     );
     fields(
@@ -1014,6 +1170,7 @@ fn every_attachment_error_and_write_case_has_declared_tag_type() {
         AttachmentError::UnsupportedHolder("dragonpart"),
         (8u32, "dragonpart"),
     );
+    fields(AttachmentError::ReadOnlyHolder, (9u32,));
     fields(AttachmentRowError::HolderBusy, (2u32,));
     fields(
         AttachmentRowError::UnsupportedHolder("dragonpart"),
@@ -1135,6 +1292,7 @@ fn out_of_scan_projections_keep_their_fields_both_ways() {
 
     both_ways(ModelRef(31, 7), (31u64, 7u32));
     both_ways(RenderPipelineRef(41, 5), (41u64, 5u32));
+    both_ways(RenderTypeRef(43), (43u64,));
     both_ways(InstanceGroupRef(37, 9), (37u64, 9u32));
 
     both_ways(ItemKey(1), (1u32,));
@@ -1175,23 +1333,46 @@ fn out_of_scan_projections_keep_their_fields_both_ways() {
         (&[(resource, 5u64)][..], 3)
     );
 
+    use crate::wire::published;
     use crate::world::ticket_controller::{ControllerInfo, TEST_CONTROLLERS};
-    let table: &'static [ControllerInfo] = Box::leak(Box::new([
+    let table = std::sync::Arc::from([
         ControllerInfo {
             id: "example:quarry".into(),
             mod_id: "example",
             validates: false,
+            footprint: TicketFootprint::Vanilla,
         },
         ControllerInfo {
             id: "example:pump".into(),
             mod_id: "example",
             validates: true,
+            footprint: TicketFootprint::Compact3x3,
         },
-    ]));
+    ]);
     let before = TEST_CONTROLLERS.replace(Some(table));
-    let controller = TicketController { slot: 1 };
+    let controller = TicketController {
+        slot: 1,
+        registered_id: "",
+    };
     assert_eq!(controller.slot(), 1);
-    both_ways(controller, (1u32,));
+    assert_eq!(controller.id(), "example:pump");
+    both_ways(controller, (1u32, "example:pump".to_string()));
+    let mut old = Writer::for_revision(2);
+    published::put_ticket_controller(&mut old, controller);
+    assert_eq!(old.bytes(), 1u32.to_le_bytes());
+    let read = |slot: u32| {
+        published::take_ticket_controller(&mut Reader::for_revision(&slot.to_le_bytes(), 2))
+            .map(TicketController::id)
+    };
+    assert_eq!(read(1).unwrap(), "example:pump");
+    assert!(read(7).is_err());
+    // Host decoding still refuses a slot outside the installed table.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut out = Writer::new();
+        out.put(&(7u32, "example:unknown".to_string()));
+        assert!(Reader::decode::<TicketController>(out.bytes()).is_err());
+    }
     TEST_CONTROLLERS.set(before);
 
     let holder = AttachmentHolder::Entity(EntityRef::new(WorldEpoch::new(43), 29));
@@ -1315,6 +1496,27 @@ fn the_derive_compiles_where_prelude_names_are_shadowed_and_means_the_same() {
     );
 }
 
+/// A general entity type's category travels as its variant's tag: `Misc` first, as it was
+/// alone, then the spawning categories in their order. A reorder would read a mod's monster
+/// as another category.
+#[test]
+fn general_entity_category_tags_are_pinned() {
+    for (category, tag) in [
+        (GeneralEntityCategory::Misc, 0u32),
+        (GeneralEntityCategory::Monster, 1),
+        (GeneralEntityCategory::Creature, 2),
+        (GeneralEntityCategory::WaterCreature, 3),
+    ] {
+        let mut encoded = Writer::new();
+        encoded.put(&category);
+        let mut expected = Writer::new();
+        expected.put(&tag);
+        assert_eq!(encoded.bytes(), expected.bytes(), "{category:?}");
+        let mut reader = Reader::new(encoded.bytes());
+        assert_eq!(reader.take::<GeneralEntityCategory>().unwrap(), category);
+    }
+}
+
 #[test]
 fn a_node_command_is_its_command_bytes_then_its_node() {
     // `register_commands` and `register_client_commands` share `Command`, which carries no node:
@@ -1330,6 +1532,9 @@ fn a_node_command_is_its_command_bytes_then_its_node() {
             out.put(&"pay <amount:integer>".to_owned());
             out.put(&3u8);
             out.put(&None::<String>);
+            // Then the alias list (empty) and the secret flag (off).
+            out.put(&Vec::<String>::new());
+            out.put(&false);
         })
     );
     let node = PermissionNode {
@@ -1346,4 +1551,29 @@ fn a_node_command_is_its_command_bytes_then_its_node() {
             out.put(&node);
         })
     );
+}
+
+#[test]
+fn enchantment_info_wire_fields_match_declared_order() {
+    let description = Text::translate("enchantment.minecraft.sharpness", Vec::new());
+    let info = EnchantmentInfo::new(
+        "minecraft:sharpness".to_owned(),
+        5,
+        10,
+        1,
+        false,
+        description.clone(),
+    );
+    let mut encoded = Writer::new();
+    encoded.put(&info);
+    let mut expected = Writer::new();
+    expected.put(&"minecraft:sharpness".to_owned());
+    expected.put(&5u32);
+    expected.put(&10u32);
+    expected.put(&1u32);
+    expected.put(&false);
+    expected.put(&description);
+    assert_eq!(encoded.bytes(), expected.bytes());
+    let decoded: EnchantmentInfo = Reader::decode(encoded.bytes()).unwrap();
+    assert_eq!(decoded, info);
 }

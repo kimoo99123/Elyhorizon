@@ -43,8 +43,8 @@ fn custom_ingredient_tags_reach_hook_and_matching_record() {
             "list": [1, 128], "nested": {"enabled": true}});
             super::Ingredient::resolve(&mut source, &context);
             let parsed = super::Ingredient::parse(&source, &items).unwrap();
-            let (_, data) = parsed.custom.unwrap();
-            assert_custom_tags(&data);
+            let (_, data) = parsed.custom.as_ref().unwrap();
+            assert_custom_tags(data);
             assert!(!data.contains_key(&"horizon:resolved_items".into()));
 
             // Refusal leaves the kind unanswered just as an unknown kind does;
@@ -121,6 +121,7 @@ fn ingredient_depth_128_matches_clones_and_drops_on_two_mib_stack() {
                 ingredient = parent;
             }
             let stack = horizon_items::items::ItemStack {
+                stack_id: horizon_core::provenance::StackId::NONE,
                 item: "sample:item".into(),
                 count: 1,
                 damage: 0,
@@ -141,7 +142,7 @@ fn ingredient_depth_128_matches_clones_and_drops_on_two_mib_stack() {
 #[ignore = "daily"]
 fn vanilla_recipe_corpus_preserves_ingredient_membership_and_order() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/horizon-client/26.3/data/minecraft/recipe");
+        .join("../../.local/horizon-client/26.4.1/data/minecraft/recipe");
     let mut checked = 0;
     for entry in std::fs::read_dir(root).unwrap() {
         let entry = entry.unwrap();
@@ -191,4 +192,72 @@ fn vanilla_recipe_corpus_preserves_ingredient_membership_and_order() {
         }
     }
     assert!(checked > 1000, "incomplete recipe corpus: {checked}");
+}
+
+/// What one recipe makes, another can ask for: vanilla 26.3 keeps `{"a": 1, "b": 0.5}` as
+/// `{a:1b,b:0.5f}` on both sides.
+#[test]
+fn a_result_is_the_item_an_ingredient_asks_for() {
+    use horizon_core::nbt::Tag;
+    let mut items = crate::crafting::tests::registry(&["stick"]);
+    std::sync::Arc::make_mut(&mut items.component_registry)
+        .by_registry
+        .entry("minecraft:data_component_type".into())
+        .or_default()
+        .ids
+        .push("minecraft:custom_data".into());
+    let load = LoadContext::new(
+        DataLoadOrigin::ServerDataLoad,
+        std::sync::Arc::new(LoadInputs::new(Default::default(), Default::default())),
+        [],
+    );
+    let context = load.loop_context(horizon_world::native_load_context::LoopSide::Server, []);
+    let data = json!({"text": "x", "byte": 1, "short": 300, "int": 70000, "long": 5000000000i64,
+        "float": 0.0078125, "double": 0.1, "flag": true, "list": [1, 2], "nested": {"half": 0.5}});
+    for key in ["custom_data", "minecraft:custom_data"] {
+        let components = json!({key: data});
+        let made = crate::crafting::Template::parse(
+            &json!({"id": "minecraft:stick", "count": 1, "components": components}),
+        )
+        .unwrap();
+        let ask = |components: &Value| {
+            super::Ingredient::parse(
+                &json!({"type": "neoforge:components", "items": "minecraft:stick",
+                    "components": components}),
+                &items,
+            )
+            .unwrap()
+        };
+        assert!(ask(&components).test_in(&context, &made.create()), "{key}");
+        let mut other = components.clone();
+        other[key]["nested"]["half"] = json!(0.25);
+        assert!(!ask(&other).test_in(&context, &made.create()), "{key}");
+        // The same data as SNBT text.
+        let text = json!({key: "{text:x,byte:1b,short:300s,int:70000,long:5000000000L,float:0.0078125f,double:0.1d,flag:1b,list:[1b,2b],nested:{half:0.5f}}"});
+        let written = crate::crafting::Template::parse(
+            &json!({"id": "minecraft:stick", "count": 1, "components": text}),
+        )
+        .unwrap();
+        assert!(
+            ask(&components).test_in(&context, &written.create()),
+            "{key}, as text"
+        );
+    }
+    // A number a codec reads keeps the type the codec writes, also beside raw data further in.
+    let tag = crate::item_data::components_json_to_tag(
+        &json!({"minecraft:max_stack_size": 16, "minecraft:bees": [
+        {"entity_data": {"id": "minecraft:bee", "Age": 1}, "min_ticks_in_hive": 5}]}),
+    );
+    let bee = Tag::compound([
+        (
+            "entity_data",
+            Tag::compound([
+                ("id", Tag::String("minecraft:bee".into())),
+                ("Age", Tag::Byte(1)),
+            ]),
+        ),
+        ("min_ticks_in_hive", Tag::Int(5)),
+    ]);
+    assert_eq!(tag.get("minecraft:max_stack_size"), Some(&Tag::Int(16)));
+    assert_eq!(tag.get("minecraft:bees"), Some(&Tag::List(vec![bee])));
 }

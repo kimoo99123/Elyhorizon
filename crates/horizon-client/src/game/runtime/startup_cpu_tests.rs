@@ -25,7 +25,39 @@ fn a_folder_without_prepared_files_is_named_before_loading() {
     );
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("horizon-resources.json"), "{}").unwrap();
+    std::fs::write(root.join("registries.json"), "{}").unwrap();
+    // The command report is optional at startup. The launcher repairs it when it can, while
+    // LAN's command loader treats an absent report as no built-in command tree.
     assert_eq!(missing_resources(&root, None), None);
+
+    std::fs::write(root.join("commands.json"), "").unwrap();
+    let damaged = missing_resources(&root, None).expect("an empty command report is damaged");
+    assert!(damaged.contains("commands.json"), "{damaged}");
+    assert!(damaged.contains("horizon-prepare --prepare"), "{damaged}");
+    std::fs::remove_file(root.join("commands.json")).unwrap();
+
+    // Development checkouts keep the report in the data generator's output beside the prepared
+    // folder. The same lookup is valid for a prepared folder copied from that checkout.
+    let checkout = root.join("checkout");
+    let prepared = checkout.join(".local/horizon-client/26.3");
+    std::fs::create_dir_all(&prepared).unwrap();
+    std::fs::write(prepared.join("horizon-resources.json"), "{}").unwrap();
+    let reports = checkout.join(".local/datagen/out/reports");
+    std::fs::create_dir_all(&reports).unwrap();
+    std::fs::write(reports.join("registries.json"), "{}").unwrap();
+    assert_eq!(missing_resources(&prepared, None), None);
+
+    std::fs::remove_file(root.join("registries.json")).unwrap();
+    let missing_report = missing_resources(&root, None).expect("a missing report is reported");
+    assert!(
+        missing_report.contains("registries.json is missing"),
+        "{missing_report}"
+    );
+    assert!(
+        missing_report.contains("horizon-prepare --prepare"),
+        "{missing_report}"
+    );
+    std::fs::write(root.join("registries.json"), "{}").unwrap();
 
     // A killed export leaves an empty file behind; the error names it
     // instead of serde's "expected value at line 1 column 1".
@@ -100,4 +132,29 @@ fn worker_prepares_owned_models_and_inventory_before_handoff() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn a_server_game_can_read_and_reuse_its_creative_catalog_on_demand() {
+    let root = std::env::temp_dir().join(format!("horizon-region-catalog-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let mut prepared = GameCpuResources::load_for_game(
+        &horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
+        None,
+        resource_loader::CatalogLoad::DeferredServer,
+    )
+    .unwrap();
+    // No screen was opened during setup. A later mod query can still read the catalog.
+    std::fs::write(
+        root.join("creative-tabs.json"),
+        r#"[{"id":"minecraft:building_blocks","items":["minecraft:stone"]}]"#,
+    )
+    .unwrap();
+    assert_eq!(
+        prepared.creative_screen.tabs[0].items[0].item.as_ref(),
+        "minecraft:stone"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+    prepared.creative_screen.invalidate_catalog();
+    assert!(prepared.creative_screen.available());
 }

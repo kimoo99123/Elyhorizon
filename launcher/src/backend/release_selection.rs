@@ -35,8 +35,10 @@ pub(super) fn snapshot(tag: &str) -> Result<Vec<Release>, String> {
         time: String::new(),
         // Only its name counts: its bytes come from the bases, bound to the signature.
         asset: asset.map(|a| (a.to_owned(), 0)),
+        withdrawn: false,
         prerelease: true,
         nightly: Some(tag.to_owned()),
+        minecraft: None,
     }])
 }
 
@@ -73,7 +75,7 @@ pub(super) fn by_name(
             digest(asset).or_else(|why| fallback.map_or(Err(why), digest))
         },
     )?
-    .ok_or_else(|| format!("{tag} has no {SUMS} on Horizon's download hosts."))?;
+    .ok_or_else(|| format!("{tag} has no {SUMS} on KNG Client's download hosts."))?;
     Ok(Pinned {
         bases: bases.to_vec(),
         tag: tag.to_owned(),

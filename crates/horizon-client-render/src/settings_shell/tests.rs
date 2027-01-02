@@ -6,6 +6,18 @@ const SIZE: (f32, f32) = (854.0, 480.0);
 const SHORT: (f32, f32) = (480.0, 240.0);
 const CHANGED: Output = Output::Event(Event::Changed);
 
+#[test]
+fn a_long_tab_keeps_its_change_count() {
+    let atlas = crate::hud::test_atlas();
+    let ordinary = (style::CONTROL_W - 12.0) / 0.875;
+    let compact = style::CONTROL_W - 2.0 * tabs::collapsed_inset(&atlas);
+    for room in [ordinary, compact] {
+        let shown = fit_tab(&atlas, "Zaawansowane: 18 changed", room);
+        assert!(shown.ends_with(": 18 changed"), "{shown}");
+        assert!(atlas.font.width(&shown) <= room);
+    }
+}
+
 /// A screen with what Extras doesn't have: two pages, a slider, a value with descriptions of
 /// its own, and a row a wheel steps.
 #[derive(Default)]
@@ -19,6 +31,7 @@ struct Probe {
 const CHOICES: [(&str, &str); 2] = [("Red", "Paints it red."), ("Blue", "Paints it blue.")];
 const SLIDER: u32 = 0;
 const CHOICE: u32 = 1;
+const MODULE: u32 = 2;
 const FIRST_FILLER: u32 = 10;
 const FILLERS: u32 = 40;
 const GREY: u32 = 100;
@@ -51,6 +64,7 @@ impl Screen for Probe {
                 ..Row::new(CHOICE, "Paint".to_owned(), Value::Choice(value.to_owned()))
                     .about("Picks a colour.".to_owned())
             },
+            Row::new(MODULE, "FPS".to_owned(), Value::Module(false)),
             Row::new(GREY, "Greyed".to_owned(), Value::Press)
                 .about("Does a thing.".to_owned())
                 .blocked(Some(WHY.to_owned())),
@@ -87,9 +101,14 @@ impl Screen for Probe {
         }
         vec![CHANGED]
     }
+    fn configure(&mut self, _s: &mut Settings, row: u32) -> Vec<Output> {
+        assert_eq!(row, MODULE);
+        vec![CLICK, Output::Push(crate::options_ui::Page::Pvp)]
+    }
     fn undoes(&self) -> bool {
         true
     }
+
     fn undo(&mut self, s: &mut Settings, before: &Settings) -> Vec<Output> {
         s.fov = before.fov;
         Vec::new()
@@ -105,16 +124,43 @@ impl Screen for Probe {
     }
 }
 
+#[test]
+fn module_name_toggles_and_settings_icon_opens_its_settings() {
+    let mut shell = Shell::<Probe>::default();
+    let mut settings = Settings::default();
+    let gear = {
+        let view = shell.view(&settings, SIZE);
+        let (_, y) = shell
+            .placed(&view)
+            .find(|(row, _)| row.id == MODULE)
+            .unwrap();
+        module_settings_rect(&view.cols, y, None)
+    };
+    let outputs = shell.click(
+        &mut settings,
+        (gear[0] + gear[2] / 2.0, gear[1] + gear[3] / 2.0),
+        SIZE,
+        false,
+        false,
+        false,
+    );
+    assert_eq!(
+        outputs,
+        vec![CLICK, Output::Push(crate::options_ui::Page::Pvp)]
+    );
+    assert!(shell.screen.pressed.is_empty());
+
+    let point = middle_of(&mut shell, MODULE, SIZE);
+    let outputs = shell.click(&mut settings, point, SIZE, false, false, false);
+    assert_eq!(shell.screen.pressed, vec![(MODULE, false)]);
+    assert!(outputs.contains(&CHANGED));
+}
+
 fn middle_of(shell: &mut Shell<Probe>, row: u32, size: (f32, f32)) -> (f32, f32) {
     shell.point_at(&Settings::default(), size, row)
 }
 
-fn atlas() -> HudAtlas {
-    HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-        "/nonexistent/horizon-test-assets".into(),
-    ))
-    .unwrap()
-}
+use crate::hud::test_atlas as atlas;
 
 /// What one frame asks of a screen: a draw, then the stick's scroll, an arrow key and the wheel
 /// away from any row, at the size it was drawn at.
@@ -385,6 +431,8 @@ fn the_keyboard_walks_the_live_rows_past_the_view_and_presses_them() {
     // The arrows go on past the greyed row and rows out of view, which scroll in.
     key(&mut shell, K::ArrowDown);
     assert_eq!(shell.focus, Some(Target::Row(CHOICE)));
+    key(&mut shell, K::ArrowDown);
+    assert_eq!(shell.focus, Some(Target::Row(MODULE)));
     key(&mut shell, K::ArrowDown);
     assert_eq!(shell.focus, Some(Target::Row(FIRST_FILLER)));
     for _ in 0..30 {
@@ -839,4 +887,78 @@ fn the_right_button_steps_no_choice_as_vanillas_cycle_button() {
             .is_empty()
     );
     assert!(shell.screen.pressed.is_empty());
+}
+
+#[test]
+fn tab_highlight_slides_snapped_to_gui_pixels_and_settles() {
+    use crate::{
+        hud_kit::motion::Clock,
+        menu_style::{Surfaces, with_surfaces},
+    };
+    use std::time::{Duration, Instant};
+
+    with_surfaces(Surfaces::Flat, || {
+        let s = Settings::default();
+        let mut shell = Shell::<Probe>::default();
+        let view = shell.view(&s, SIZE);
+        let mut list = shell.page_list(&view, None);
+        let tab0 = list.places[0].1;
+        let tab1 = list.places[1].1;
+        let t0 = Instant::now();
+
+        list.lit = Some(0);
+        assert_eq!(shell.update_tab_slide(&list, Clock::new(t0, false)), None);
+
+        list.lit = Some(1);
+        let start = shell
+            .update_tab_slide(&list, Clock::new(t0, false))
+            .expect("slide starts when switching tabs");
+        assert_eq!(start[1], tab0[1]);
+
+        let mid = shell
+            .update_tab_slide(&list, Clock::new(t0 + Duration::from_millis(60), false))
+            .expect("slide in flight");
+        assert_eq!(mid[1], mid[1].round());
+        assert!(mid[1] > tab0[1] && mid[1] < tab1[1]);
+
+        let settled =
+            shell.update_tab_slide(&list, Clock::new(t0 + Duration::from_millis(300), false));
+        assert_eq!(settled, None);
+        assert!(shell.tab_slide.is_none());
+
+        list.lit = Some(0);
+        assert_eq!(shell.update_tab_slide(&list, Clock::new(t0, true)), None);
+
+        // Resizing the window mid-slide clears the stale slide instead of animating to old coordinates.
+        list.lit = Some(0);
+        assert_eq!(shell.update_tab_slide(&list, Clock::new(t0, false)), None);
+        list.lit = Some(1);
+        assert!(
+            shell
+                .update_tab_slide(&list, Clock::new(t0, false))
+                .is_some()
+        );
+        let resized_view = shell.view(&s, (SIZE.0, 260.0));
+        let mut resized_list = shell.page_list(&resized_view, None);
+        resized_list.lit = Some(1);
+        assert_ne!(resized_list.places[1].1[1], tab1[1]);
+        assert_eq!(
+            shell.update_tab_slide(
+                &resized_list,
+                Clock::new(t0 + Duration::from_millis(60), false)
+            ),
+            None
+        );
+        assert!(shell.tab_slide.is_none());
+    });
+}
+
+#[test]
+fn rows_side_by_side_tile_the_line_with_a_gap() {
+    let cols = Columns::of(427.0, 240.0);
+    let slots: Vec<[f32; 4]> = (0..3).map(|i| cols.slot(100.0, (i, 3))).collect();
+    assert_eq!(slots[0][0], cols.list_x);
+    assert!((slots[2][0] + slots[2][2] - (cols.list_x + cols.list_w)).abs() < 1e-3);
+    assert!((slots[1][0] - (slots[0][0] + slots[0][2]) - 4.0).abs() < 1e-3);
+    assert!((slots[0][2] - slots[2][2]).abs() < 1e-3);
 }

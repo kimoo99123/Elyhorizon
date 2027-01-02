@@ -7,8 +7,8 @@ pipeline, not a list of hand ports. It takes a pack as players download it and p
 Horizon mods. The pipeline is AI agents in dependency order, each port checked against the
 original mod running in a dev-only Java instance.
 
-This page is the design. It builds on [mods.md](modding/src/how-to/content-mods.md) (content mods, native mods, and
-why Java jars cannot run in Horizon, so we port instead). The ATM10 inventory behind the numbers below is
+The [installation guide](modding/src/start/installing.md#installing-a-mod) explains which mod formats Horizon runs
+and why Java mods need a port. The ATM10 inventory behind the numbers below is
 [modpacks/atm10-mods.csv](modpacks/atm10-mods.csv).
 
 ## In one picture
@@ -23,7 +23,7 @@ why Java jars cannot run in Horizon, so we port instead). The ATM10 inventory be
    ▼
  dependency order (libraries first, then the mods that need them)
    │
-   ├─ carry-over (mechanical, no agent): assets/ + data/ upgraded to 26.3 formats,
+   ├─ carry-over (mechanical, no agent): assets/ + data/ upgraded to 26.4.1 formats,
    │    block and item registrations from the oracle's facts export  →  <mod>.hmod
    ├─ port (one agent per mod, tiers logic and up): a Rust native mod (a horizon-mixins
    │    bundle), iterating until its harness passes                  →  <mod>.hmod
@@ -148,15 +148,15 @@ derivative work. These rules are part of the pipeline, not advice to users:
    the mod's observed behaviour (the oracle and the harness), its own data files and its
    public documentation. The repository holds the pipeline, the API, metadata (ids, names, versions, licences, counts)
    and test fixtures we write ourselves.
-5. **Contacting authors or publishing any port is Ludovic's call.** Agents ask first.
+5. **Contacting authors or publishing any port is the council's call.** Agents ask first.
 
-This is engineering policy, not legal advice. Before anything is published, Ludovic decides,
+This is engineering policy, not legal advice. Before anything is published, the council decides,
 with advice if needed.
 
 ## What packs need, and what runs today
 
-Content mods (`.hmod`, API 0.2) carry data: blocks, items, and everything in the 26.3 data-pack and resource-pack
-formats ([mods.md](modding/src/how-to/content-mods.md#content-mods-api-02)). Behaviour that needs code is not a content-mod feature: it is
+Content mods (`.hmod`, API 0.2) carry data: blocks, items, and everything in the 26.4.1 data-pack and resource-pack
+formats ([Content mods](modding/src/how-to/content-mods.md#content-mods-api-02)). Behaviour that needs code is not a content-mod feature: it is
 written as a native mod ([modding/src/how-to/native-mods.md](modding/src/how-to/native-mods.md)), one per ported mod. What a content pack needs:
 
 | Feature | Content mod today | Needed by (ATM10 content+integration, by tier) |
@@ -194,10 +194,10 @@ ruby.hmod
 ├── horizon-mod.toml          id = "ruby", api = "0.2", side = "both", capabilities = ["registries"]
 ├── data/ruby/horizon/block/ruby_block.json
 ├── data/ruby/horizon/item/ruby.json
-├── data/ruby/recipe/ruby_block.json            (26.3 data-pack formats)
+├── data/ruby/recipe/ruby_block.json            (26.4.1 data-pack formats)
 ├── data/ruby/loot_table/blocks/ruby_block.json
 ├── data/minecraft/tags/block/mineable/pickaxe.json   (adds to a vanilla tag)
-├── assets/ruby/blockstates/ruby_block.json     (26.3 resource-pack formats)
+├── assets/ruby/blockstates/ruby_block.json     (26.4.1 resource-pack formats)
 ├── assets/ruby/models/block/ruby_block.json
 ├── assets/ruby/items/ruby.json
 ├── assets/ruby/textures/block/ruby_block.png
@@ -228,7 +228,7 @@ shape. It selects a list of boxes by one template state property:
 ```
 
 Each box is `[min_x, min_y, min_z, max_x, max_y, max_z]` in block units.
-Each value of the template property needs an entry. Up to 16 boxes form a union;
+Each value of the template property needs an entry. Multiple boxes form a union;
 an empty list is an empty shape. Invalid bounds or values reject the content root.
 Without `shapes`, both shapes remain the template's. Other properties such as
 occlusion, light, and support still come from the template.
@@ -292,6 +292,10 @@ How the game loads them, without touching vanilla's path:
   recipe, `oritech:assembler` before its port exists — is logged and skipped the same way; one
   whose namespace is vanilla's or an installed code mod's is refused whole, as that code was to
   register it.
+  Any other data file of a mod that the game can't use (a loot table, an advancement, a biome, a
+  damage type) is left out too. The log names each file with the reason, and so does the mod's
+  entry on the Mods page, except for worldgen files other than biomes. The same file in a world's
+  data pack stops the world from opening, as in vanilla.
 - Multiplayer works when the server and its players run the same content mods: a client whose
   mods add different blocks, items, effects, entity types or menus is refused when it joins.
 - Not in 0.2: worlds opened without a mod they used (vanilla turns unknown blocks into air; we
@@ -342,11 +346,19 @@ from its caller, so the launcher and CLI follow the same checked redirect rules.
 
 Some mods are a data pack in a jar: no classes, a `pack.mcmeta` and a `data/` folder (the skyblock
 packs of Skyblock Plus are). A content mod may not hold `data/minecraft`, so the carry would drop
-what they are for, such as a void world's noise settings. For a 26.2 or 26.3 pack, `port` makes
-them data packs instead: upgraded to 26.3 (`docs/datapack-upgrade.md`; a 26.3 one is copied as
-it is) into `<work>/home/new-world-datapacks/<mod>/`, with what happened in `<work>/datapacks.json`.
+what they are for, such as a void world's noise settings. For 26.2 through 26.4, `port` installs
+them in `<work>/home/new-world-datapacks/<mod>/` and records the result in `<work>/datapacks.json`.
+It upgrades 26.2 packs to 26.3 ([data pack upgrade](datapack-upgrade.md)) and copies 26.3 and 26.4 packs unchanged.
 A content mod an earlier port carried from the same jar is removed, and so is a pack in that folder
 whose jar is no longer a data-only one of the pack: `port` owns the folder.
+
+Tectonic is a data-tier content mod even though its jar has loader classes. `port` installs the
+embedded `resourcepacks/tectonic/` pack into the same new-world folder, applying the imported
+`config/tectonic.json` and turning its loader-specific conditions into vanilla overlays. A
+compatibility overlay is included only when the companion mod was carried or installed as a data
+pack; config overlays follow the staged Tectonic settings. Import stages no arbitrary overrides: it
+selects only `config/tectonic.json` from supported instance, Modrinth, CurseForge and Prism sources.
+For Modrinth packs, common, then client, then server override precedence applies.
 
 `home/` is the profile's game folder. The game copies its `new-world-datapacks/` into each world it
 creates there: Create New World shows them selected in its Data Packs screen, and a world made
@@ -378,7 +390,7 @@ play. Enable packs in the game's Resource Packs screen; importing never changes 
 
 Paths must stay within staging, links are refused, and one import is limited to 65,536 resource files and
 512 MiB of resource bytes (including both override layers). Indexed downloads are limited to 512 MiB each.
-These checks use synthetic packs and temporary profiles; in-game rendering still needs Minecraft 26.3 prepared
+These checks use synthetic packs and temporary profiles; in-game rendering still needs Minecraft 26.4.1 prepared
 resources and has not been verified for this local batch.
 
 `check <jar> <out>` takes one mod jar on its own, as the launcher's mod browser installs it
@@ -467,11 +479,11 @@ way. After those come `ClientTickEvent.Post` and `.Pre` (95, 46), `RenderLevelSt
 by SHA-1, or through a CurseForge app instance's `minecraftinstance.json`), else downloaded from
 the link the pack itself gives (a `.mrpack`'s, on the format's hosts only) or, for a CurseForge
 pack, the same file on Modrinth's public CDN, found by its SHA-1. A jar is kept only when its
-hash matches. A file only CurseForge has is listed as "CurseForge downloads coming soon" (its API
-needs a paid key; Ludovic, 2026-10-22), with the player's installed instance as the way round it.
+hash matches. A file only CurseForge has is listed as "CurseForge downloads unavailable", with
+the player's installed instance as the way round it.
 `<work>/fetch.json` says what happened to each file. On All the Mods 10 8.3's CurseForge zip
 (2026-10-17): of the 54 data-tier content mods, 42 come from Modrinth's CDN (84 MB) and 12 need
-the key or the instance; `port` then carries the 42 over (0 ported, 42 partial: the harness is a
+the installed instance; `port` then carries the 42 over (0 ported, 42 partial: the harness is a
 dev step).
 
 `inventory` reads metadata only: Modrinth answers by file hash, and the jars only if the user's
@@ -486,13 +498,14 @@ sources it adds to vanilla's atlases (`assets/minecraft/atlases/`) into `mods/<i
 keeps what a content mod may not hold (other namespaces, vanilla data) in `outside/`. Files of
 the mod's own content that the game's content loader would refuse whole also go to `outside/`,
 listed with the reason in the report's `unreadable`: paths vanilla does not read (upper case),
-and JSON that does not parse. Vanilla skips them one by one. A vanilla or convention tag
+and JSON that does not parse. Vanilla skips them one by one. So do the mod's own recipes that make or take an item the
+carry left out, and loot tables naming one (`recipes_unregistered`, `loot_tables_unregistered`): the game refuses them. A vanilla or convention tag
 with `"replace": true` is carried as it is: the game honours it as a data pack's, with a warning
 (docs/modding/src/how-to/content-mods.md); Towns and Towers' seven `minecraft:has_structure/*` biome tags are such.
 A byte-order mark is dropped. For ATM10's 42 mods that is 6 files in 4 mods, and the 42 load as
 carried. No class file is copied. It upgrades from 1.21.1 to 26.3: vanilla-type recipes (ingredients), loot tables
 (`conditions` lists become one `condition`, `functions` become `modifier`, kinds move to `type`,
-tool matches on silk touch or shears become `minecraft:tool/can_silk_touch` and
+`block_state_property` becomes `match_block`, a tag entry's `name` becomes `items`, tool matches on silk touch or shears become `minecraft:tool/can_silk_touch` and
 `minecraft:tool/can_shear`, and number providers written as a bare `{"min", "max"}` get
 `"type": "minecraft:uniform"`), and the `items/` definitions 1.21.4 introduced. 1.21.1 read such
 a bare range as uniform and 26.3 refuses it: 304 of ATM10's carried tables have them (rolls,
@@ -502,10 +515,17 @@ Blocks and items come from the NeoForge oracle when `<work>/oracle/facts.json` e
 every block the mod registers gets the vanilla template of the same vanilla class and states
 whose shapes, sounds, set type and wood type match best, with the mod's own hardness, blast
 resistance, light, tool need, friction, map colour and sounds as overrides. `--resources
-<prepared>` limits templates to blocks Horizon's tables have. `carry-report.json` lists, per
-block, what the template does not reproduce (other shapes, sounds no vanilla block has, a class
-of its own), and the blocks left out: those whose vanilla class has no vanilla block with the
-same states (Macaw's garage doors, multi-part gates). An item of a vanilla tool or armour class
+<prepared>` limits templates to blocks Horizon's tables have. Where the block's outline or collision
+isn't the template's, it declares its own per state (`shapes`, `collision_shapes`). `carry-report.json` lists, per
+block, what the template does not reproduce (sounds no vanilla block has, a class
+of its own), and the blocks left out. When no vanilla block of the class has the block's states,
+the one sharing the most of its properties is the template and the block declares the rest
+(`state_properties`, with its defaults in `default_state`): an ore with a `lit` flag, a pillar with a
+growth stage. Only a block with a property name or value the content format cannot spell (upper
+case, say) is left out for its states. A plain `HorizontalDirectionalBlock` takes glazed terracotta, since vanilla's
+class is abstract, with `push_reaction` set back to `PUSH_PULL`. An ore's template drops the experience the oracle exports for it
+(`xp_range`, a `DropExperienceBlock`'s `xpRange`): iron ore for none, diamond ore for 3–7; with facts exported before
+that, a template dropping none. An item of a vanilla tool or armour class
 (`SwordItem`, `PickaxeItem`, `ArmorItem`, ...) gets the iron item of that class and slot as its
 template, and the oracle's durability, attribute modifiers, tool rules, enchantability and repair
 items as a component patch over it, minus what the template already has (`--resources` gives the
@@ -521,6 +541,14 @@ include them with the fewest left over (models often ignore `powered` or `waterl
 block's name breaking ties (`_pane`, `_gate`, `_trapdoor`). Walls and vines have the same
 property names; sides tested as `true` / `false` make a vine (Chipped's 11 vines, which the game
 refused as walls: their blockstates did not load).
+
+A mod's own processing recipes (a crusher's, an alloy smelter's) are recipes of a type the game
+has no recipe for. When one is a plain processing recipe - an input list, an output list and a
+time - carry writes it to `data/<id>/horizon/machine/<type path>.json`, grouped by recipe type:
+inputs in 26.3's ingredient form (`"id"`, `"#tag"`), outputs with their count and chance, the
+time in ticks and the energy in FE. Only the mod's own recipe types become machines, and a recipe
+whose result is an item the mod does not declare is left out as its recipe is. `carry-report.json`
+counts the machines and their recipes.
 
 ### 1. Import
 
@@ -551,6 +579,8 @@ Per jar, without decompiling:
 - **Known mods:** a reviewed table in the repo (id → class, tier, Horizon equivalent: "sodium:
   performance, built in", "jei: client-ui, recipe viewer built in") wins over heuristics. It
   starts with ATM10's 495 rows.
+- **Tectonic:** its loader classes do not change its worldgen role; it is classified as content,
+  data tier, and `port` converts its embedded world pack.
 
 Class rules, in order: the known-mods table; client-only side → client-ui; server-only side →
 server-only; mixins only, into rendering or ticking, no content → performance; no content and
@@ -571,7 +601,7 @@ API feature exists. Cycles (rare: optional mutual integrations) are broken at op
 Mechanical, the same for every mod, and no agent:
 
 1. Extract `assets/` and `data/` from the jar into `mods/<id>/carry/`.
-2. **Upgrade to 26.3.** ATM10 is 1.21.1 and Horizon is 26.3. Item models moved to `items/`
+2. **Upgrade to 26.4.1.** ATM10 is 1.21.1 and Horizon is 26.4.1. Item models moved to `items/`
    (1.21.4), recipe ingredients and results changed shape (1.21.2), some definitions moved to
    files of their own, and some registries and tags were renamed. The upgrader is a table of these changes generated from
    vanilla's own datafixers and pack-format notes, applied per file. A file it cannot upgrade
@@ -838,6 +868,11 @@ Two cases the oracle fills in:
 
 ### 5. Code: one agent per mod
 
+This is the original porting proposal. For current native and WebAssembly projects, start with the
+[mod template](https://github.com/horizon-rust/horizon-mod-template) and the
+[exact-build SDK workflow](modding/src/how-to/native-mods/04-what-the-launcher-does.md); the older template and
+combined-game build described below are historical.
+
 For tiers logic, machines and deep, in dependency order, as many agents at once as the AI
 budget allows:
 
@@ -878,7 +913,7 @@ through the step-4 upgrader and compares only the mod's own ids and effects.
 
 ```
 python3 tools/neoforge_oracle.py export --jars <mods> --deps <their libraries> --out <work>/oracle/facts.json
-cargo run -p horizon-port-pack-cli -- carry <work> --resources .local/horizon-client/26.3
+cargo run -p horizon-port-pack-cli -- carry <work> --resources .local/horizon-client/26.4.1
 python3 tools/mod_port_harness.py --work <work>      # or --jars/--deps to export first
 ```
 
@@ -944,11 +979,11 @@ their extra code); **partial** with the failing checks, the blocks left out and 
 templates miss; **not yet** with the API tier it waits for, or the dependency; **not needed**
 for libraries, performance mods, pack tooling and what Horizon has built in. Unclassified mods
 (the 20 CurseForge-only rows the reviewed table only guesses) count as not yet. A mod made for
-1.20 or older (its `recipes/` and `loot_tables/` folders named as before 1.21, which 26.3 does
+1.20 or older (its `recipes/` and `loot_tables/` folders named as before 1.21, which 26.4 does
 not read) is carried with its data files moved to 1.21's folder names (`recipe/`, `loot_table/`,
 `tags/block/`..., counted as `folders_renamed`); a file the jar also holds under the new name
 keeps that copy. Their JSON stays 1.20's: a recipe result naming its item as `item` (before
-1.20.5), which 26.3 skips, is kept as it is and counted as `recipes_old_result`, and NBT in loot
+1.20.5), which 26.4 skips, is kept as it is and counted as `recipes_old_result`, and NBT in loot
 functions, ingredients and predicates is not upgraded yet (#10262). In the game each such file
 fails alone and the rest load: those recipes are skipped, `set_nbt` and `copy_nbt` drop their item
 without the NBT, an advancement's NBT predicate matches any item, a template's block renamed since
@@ -1014,7 +1049,7 @@ Two comparisons, both published:
 
 "10x" is claimed per metric only where the same-content ratio reaches it over the repeats'
 confidence interval. Other ratios are reported as they come out. Caveat (in every report):
-the pack runs Minecraft 1.21.1 and Horizon runs 26.3, so the vanilla parts differ by a few
+the pack runs Minecraft 1.21.1 and Horizon runs 26.4.1, so the vanilla parts differ by a few
 versions.
 
 ### Measured: six ported mods against the same mods on NeoForge
@@ -1130,8 +1165,8 @@ benchmark; a quiet rerun with repeats is still to do.
 
 2026-10-22, Mac mini M4 Pro (offscreen, a debug launcher, release-profile `horizon-port-pack` and game), while
 other sessions kept the CPU at 85 to 93 %, so times are upper bounds. The two Modrinth packs were imported with
-`horizon-launcher mods install <slug>` (the browser's Import), ATM10 from its CurseForge zip with `modpack import`
-(CurseForge support is coming soon), then each ported with `--resources` for 26.3 and opened as a survival
+`horizon-launcher mods install <slug>` (the browser's Import), ATM10 from its CurseForge zip with `modpack import`,
+then each ported with `--resources` for 26.3 and opened as a survival
 world with every ported mod on (horizon-ctl `launch --dev-mod ...`, from a scratch script).
 
 | Pack | Files | Import | Port | Ported mods | Coverage | Declared | World load (resources) | Crashes |
@@ -1142,7 +1177,7 @@ world with every ported mod on (horizon-ctl `launch --dev-mod ...`, from a scrat
 
 The same world with no mods loads in 5.4 s (resources 1.1 s). Import is the pack download and Modrinth's answers by
 file hash; Vanilla Perfected's 30 s is mostly its 108 lookups and its download. Port is the jars (downloaded for the
-two Modrinth packs; ATM10's 42 copied from a folder, 12 more are on CurseForge only: CurseForge downloads coming soon) and the carry,
+two Modrinth packs; ATM10's 42 copied from a folder, 12 more are on CurseForge only and were unavailable) and the carry,
 which writes tens of thousands of small files. World load grows with the blocks the pack declares: ATM10 adds
 about 155,000 block states, and loading their models and textures is most of its 28.7 s.
 
@@ -1151,10 +1186,9 @@ Adventure lost three of YUNG's mods at start ("both use the namespace yungsapi")
 the mods that need porting (not counting performance mods and libraries), 2 of 81 ported partly, 20 of 66 and 42 of
 375. Every ported mod is Partial: their Java code (block entities, entities, Mixins) doesn't come along.
 
-## Open questions for Ludovic
+## Open questions for the council
 
 - Contacting authors of permissively licensed mods to publish ports (none contacted).
 - Whether players should run code-port agents themselves (their own Claude Code or Codex
   login, as Zenith does) or only download published ports.
-- CurseForge: dropped for now (its API needs a paid key; Ludovic, 2026-10-22), shown as coming
-  soon. CurseForge packs import from their zip or an installed instance.
+- CurseForge search and downloads through the mod browser are unavailable. CurseForge packs import from their zip or an installed instance.

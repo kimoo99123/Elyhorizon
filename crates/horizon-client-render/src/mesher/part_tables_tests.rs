@@ -1,6 +1,6 @@
 //! What `fluid::tesselate` draws from the client `BlockPart` tables (arismoko/horizon#3191): a water source with
 //! one block beside it, east, and air everywhere else.
-use super::fluid::tesselate;
+use super::fluid::{Shading, tesselate};
 use super::part_tables::{FluidTable, PartTables};
 use super::{Info, MeshTables, P, Padded, SectionMesh, Tint, mod_tint::ModTints, pi};
 use horizon_core::geometry::Direction;
@@ -39,6 +39,8 @@ pub(super) fn air() -> Info {
         blocks_flow: false,
         ice: false,
         opaque_ice: false,
+        small_plant: false,
+        roots: false,
         sturdy: 0,
         face: [0; 6],
         cover: [0.0; 6],
@@ -53,7 +55,7 @@ pub(super) fn tables(overlay: bool) -> MeshTables {
         ..air()
     };
     MeshTables {
-        info: vec![air(), water, Info { overlay, ..air() }],
+        info: vec![air(), water, Info { overlay, ..air() }].into(),
         solid: vec![],
         full_faces: vec![],
         ao_info: vec![],
@@ -65,9 +67,12 @@ pub(super) fn tables(overlay: bool) -> MeshTables {
         lava_still: 21,
         lava_flow: 22,
         mod_fluids: vec![],
+        vanilla_water: None,
+        vanilla_lava: None,
         animated_layers: vec![],
         mod_tints: ModTints::default(),
         section_geometry: std::sync::Arc::new([]),
+        face_pickers: Default::default(),
         colormaps: Vec::new(),
         water_colormap: None,
     }
@@ -86,7 +91,10 @@ fn faces(tables: &MeshTables, parts: &PartTables) -> [Vec<u16>; 6] {
     tesselate(
         tables,
         parts,
-        (false, false, true, false, false),
+        Shading {
+            separate_ao: true,
+            ..Default::default()
+        },
         &pad,
         || 0x3F76E4,
         &mut mesh,

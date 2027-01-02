@@ -298,7 +298,7 @@ mod tests {
                 seed: 0,
                 max_players: 10,
                 integrated: true,
-                levels: game.level_shapes,
+                levels: game.level_shapes.clone(),
                 level_seeds: game.levels.runtime.seeds(),
             };
             let mut net = NetConfig::lan(0, "test".into(), 10);
@@ -354,7 +354,7 @@ mod tests {
 
             // Nobody sees it until a player is added.
             let seen =
-                |game: &Game<'_>, uuid: u128| game.bosses.sent_state(uuid, bar_uuid(game, bar));
+                |game: &Game<'_>, uuid: u128| game.boss_sent_state(uuid, bar_uuid(game, bar));
             assert_eq!(seen(game, 123), None);
             assert!(bar.add_player(game, a));
             assert!(bar.add_player(game, a));

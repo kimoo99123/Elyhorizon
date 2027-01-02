@@ -42,6 +42,21 @@ and be read-only to the job: they are opened as they are, and made only where mi
 The `holder` file is display only: who holds the turn and since when, for the waiters' log lines. Nothing is
 decided from it. Its reader caps it at INFO_MAX bytes and passes it through an allow-list of characters.
 
+Slots (env HORIZON_COMPILE_LOCK_SLOTS, default 1): with more than one slot the turn files are `turn`, `turn1`..
+`turnN-1`, and a job takes whichever slot is free, so N compiles run side by side on one machine. The first slot
+stays plain `turn` at every slot count, so a job from an older checkout (which locks only `turn`) always shares a
+file with a multi-slot job: the compiles running at once never exceed the largest configured slot count.
+`priority` and `waiting` stay shared, so the admission order above is unchanged: a pull request job is admitted
+only while no priority job is here, and gives a slot back when a priority job waits. The bound is per role as
+before, and every wait still fails open. Measured 2026-12-15 on a 16-core Linux box (standing in for the Mac's
+CPUs), 8 concurrent `cargo check -p horizon-core` workers in separate target dirs through this lock: wall
+31.6 s at 1 slot, 22.6 s at 2 and 16.7 s at 3 (every interleaved pair faster, beyond the within-config spread),
+at peak summed cargo+rustc RSS 1.9 / 3.9 / 5.5 GB respectively, roughly 1.9 GB per concurrent compile of that
+crate. The default stays 1: a large crate's single compile already fills the cores (cargo's own -j, and
+-Zthreads=8 in `.cargo/config.toml`), and several such compiles at once multiply peak memory. Setting the env
+to 2 or 3 is for a machine with the RAM and the small compiles to spare; the Mac's setting is the runner's to
+make, deliberately, not this file's to assume.
+
 If a lock file is replaced while held, two compiles can overlap, as before this change.
 
 Active only where RUNNER_ENVIRONMENT is self-hosted on macOS (the runner sets it for every job), or where
@@ -49,7 +64,14 @@ HORIZON_COMPILE_LOCK_DIR names a folder (tests). The role `off` leaves a job out
 
 Usage as a wrapper (game-build.yml and tools/ci/vanilla-data.sh, through tools/ci/compile-lock.sh): this process
 holds the turn and runs the command as a child in its own process group, which never inherits the lock's
-descriptors. Signalled (a cancelled job: SIGINT, then SIGTERM), it ends that whole group before it lets the turn go:
+descriptors. Signalled (a cancelled job: SIGINT, then SIGTERM), it ends that whole group before it lets the turn go.
+A command that ends badly (non-zero, or killed by a signal) has its group ended the same way, so an orphaned rustc
+or build script never compiles beside the next holder; a command that ends well may deliberately leave background
+children behind, and they are left alone. Where the leader's end can't be seen without reaping it (no waitid:
+macOS before Python 3.13), a supervisor leads the group instead and reports the command's status over a pipe,
+staying unreaped until any cleanup is done, so the group's id can't name another group meanwhile. The wrapper's
+status is the command's, with a signal-killed command reported as 128 + the signal, as a shell reports it. An
+unknown role is a usage error (exit 2, nothing run), never a silent compile without a turn:
   python3 tools/compile_lock.py build -- cargo build --release ...
 """
 
@@ -172,6 +194,13 @@ class Turn:
                         f"run {environ.get('GITHUB_RUN_ID') or '?'} runner {environ.get('RUNNER_NAME') or '?'} pid "
                         f"{os.getpid()}", 200)
         self.fcntl = self.folder = self.turn = self.priority = self.waiting = None
+        self.turns = []  # one descriptor per slot; `turn` is the first, kept for readers of the old shape
+        self.slot = None  # which slot this job took, while it holds one
+        try:
+            slot_count = int(environ.get("HORIZON_COMPILE_LOCK_SLOTS") or 1)
+        except ValueError:
+            slot_count = 1
+        self.slots = max(1, min(16, slot_count))
         self.held = self.arrived = self.ahead = self.waiting_held = False
         self.complained = False
         self.taken_at = None
@@ -236,7 +265,10 @@ class Turn:
         import fcntl  # here: Windows has none, and importing tools/parity.py there must keep working
         self.fcntl = fcntl
         self.folder = open_folder(self.path)
-        self.turn = open_entry(self.folder, "turn")
+        names = ["turn", *(f"turn{i}" for i in range(1, self.slots))]
+        for name in names:  # appended as opened, so close() tidies a folder that fails part-way
+            self.turns.append(open_entry(self.folder, name))
+        self.turn = self.turns[0]
         self.priority = open_entry(self.folder, "priority")
         try:
             self.waiting = open_entry(self.folder, "waiting")
@@ -249,19 +281,26 @@ class Turn:
         self.arrived = self.lock(self.priority, self.fcntl.LOCK_SH)
         return self.arrived
 
+    def try_slots(self):
+        """One attempt at any slot's turn file: True, with `slot` set, when one was free."""
+        for slot, descriptor in enumerate(self.turns):
+            if self.lock(descriptor, self.fcntl.LOCK_EX):
+                self.slot = slot
+                self.taken_at = self.clock()
+                return True
+        return False
+
     def try_turn(self):
         """One attempt at `turn`. A pull request's job only while no priority job is here (see the module's text)."""
         self.ahead = False
         if self.role in PRIORITY:
-            self.held = self.lock(self.turn, self.fcntl.LOCK_EX)
-            self.taken_at = self.clock()
+            self.held = self.try_slots()
             return self.held
         if not self.lock(self.priority, self.fcntl.LOCK_EX):
             self.ahead = True
             return False
         try:
-            self.held = self.lock(self.turn, self.fcntl.LOCK_EX)
-            self.taken_at = self.clock()
+            self.held = self.try_slots()
         finally:
             self.fcntl.flock(self.priority, self.fcntl.LOCK_UN)
         return self.held
@@ -309,8 +348,8 @@ class Turn:
                 return False
             held_for = self.clock() - self.taken_at
             self.clear_holder()
-            self.fcntl.flock(self.turn, self.fcntl.LOCK_UN)
-            self.held = False
+            self.fcntl.flock(self.turns[self.slot], self.fcntl.LOCK_UN)
+            self.held, self.slot = False, None
             self.say(f"gave the turn back after {held_for / 60:.1f} min: a job ahead of pull requests is waiting")
             started = self.clock()
             try:
@@ -399,7 +438,15 @@ class Turn:
 
     def close(self):
         self.waiting_held = False
-        for name in ("turn", "priority", "waiting", "folder"):
+        for descriptor in self.turns:
+            try:
+                os.close(descriptor)  # closing also unlocks
+            except OSError:
+                pass
+        self.turns = []
+        self.slot = None
+        self.turn = None
+        for name in ("priority", "waiting", "folder"):
             descriptor = getattr(self, name)
             setattr(self, name, None)
             if descriptor is not None:
@@ -493,26 +540,44 @@ def group_alive(pgid, timeout=PROBE_TIMEOUT, hurry=None):
 
 def wait_exited(process):
     """Block until the process has exited, without reaping it (os.waitid WNOWAIT), so its process group's id can't
-    name another group yet. Without waitid (macOS before Python 3.13) it returns at once."""
-    if os.name == "nt" or not hasattr(os, "waitid") or process.returncode is not None:
-        return
+    name another group yet. Returns its status as Popen.returncode will report it (negative: killed by that signal),
+    or None where that can't be known without reaping it: without waitid (macOS before Python 3.13), on Windows, or
+    when it was already reaped elsewhere. A process already reaped by Popen reports its returncode at once."""
+    if process.returncode is not None:
+        return process.returncode
+    if os.name == "nt" or not getattr(os, "waitid", None):
+        return None
     try:
-        os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
+        info = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT)
     except ChildProcessError:
-        pass
+        return None
+    # CLD_EXITED: si_status is the exit code. CLD_KILLED and CLD_DUMPED: it is the signal that killed it.
+    return info.si_status if info.si_code == getattr(os, "CLD_EXITED", 1) else -info.si_status
+
+
+def exit_status(status):
+    """A Popen status as a process exit status: a signal-killed command (-signal) is 128 + signal, as a shell
+    reports it, never the 256 - signal that sys.exit of a negative number would give."""
+    return 128 - status if status < 0 else status
 
 
 def stop_group(process, grace=None):
     """End the process and everything in its process group, and return only once the group is gone (or SIGKILL
     has been sent and KILL_WAIT has passed): SIGTERM, up to `grace` seconds (GRACE; a further SIGINT, SIGTERM or
     SIGHUP cuts it short), then SIGKILL. The leader is not reaped here, so the group's id can't name another group
-    while this runs; the caller reaps it after."""
+    while this runs; the caller reaps it after. A leader already reaped is no reason to return while its group
+    lives on (an orphaned rustc outliving a crashed cargo): the group is checked first, and only signalled while
+    something is still in it, as an emptied group's id may name another group by then."""
     if os.name == "nt":
-        process.kill()
-        return
-    if process.returncode is not None:
+        if process.returncode is None:
+            process.kill()
         return
     with Hurry() as hurry:
+        # The reaped leader's probe is inside Hurry too: a cancellation signal during a stalled ps only sets
+        # ESCALATE, which ends the probe and cuts the grace, instead of interrupting the cleanup (or, on a second
+        # signal, abandoning it with descendants still running and the turn about to be released).
+        if process.returncode is not None and not group_alive(process.pid, hurry=hurry):
+            return
         try:
             os.killpg(process.pid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError):
@@ -544,6 +609,56 @@ def stop_group(process, grace=None):
             time.sleep(0.1)
 
 
+# Without waitid, a leader reaped before its group is cleaned up frees its pid, and the group's id could name an
+# unrelated group by the time it is probed or signalled. So there the command runs under this supervisor, which
+# leads the group, reports the command's status (as Popen.returncode reports it) on the pipe descriptor it is
+# given, and exits: unreaped, it keeps the group's id its own until the caller has cleaned the group up and reaps
+# it. The command does not inherit the pipe (close_fds), so the report's end is the supervisor's exit alone. A
+# command that can't be started raises here as it would in the wrapper: a traceback, exit 1, and no report.
+SUPERVISOR = ("import os, signal, subprocess, sys\n"
+              "for name in ('SIGINT', 'SIGTERM', 'SIGHUP'):\n"
+              "    if hasattr(signal, name):\n"
+              "        signal.signal(getattr(signal, name), signal.SIG_DFL)\n"
+              "status = subprocess.Popen(sys.argv[2:]).wait()\n"
+              "os.write(int(sys.argv[1]), str(status).encode())\n")
+
+
+def start_command(command):
+    """Start the wrapper's command in its own process group: the process, and a pipe to read its status from
+    where a supervisor leads the group (see SUPERVISOR), else None. Windows has neither waitid nor process
+    groups here, and keeps the plain start."""
+    if os.name == "nt" or getattr(os, "waitid", None):
+        return subprocess.Popen(command, start_new_session=os.name != "nt"), None
+    reader, writer = os.pipe()
+    try:
+        process = subprocess.Popen([sys.executable, "-c", SUPERVISOR, str(writer), *command],
+                                   start_new_session=True, pass_fds=(writer,))
+    except BaseException:
+        os.close(reader)
+        os.close(writer)
+        raise
+    os.close(writer)
+    return process, reader
+
+
+def supervised_status(reader):
+    """The supervisor's report: the command's status, once the supervisor has reported it and exited (the pipe's
+    end), or None where it reported nothing (killed with its group, or the command couldn't be started). The
+    supervisor is not reaped here, so its group's id still names only its group. Closes the pipe, a signal
+    interrupting the read included."""
+    chunks = []
+    try:
+        while True:
+            chunk = os.read(reader, 64)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(reader)
+    text = b"".join(chunks).decode("ascii", errors="replace").strip()
+    return int(text) if text.lstrip("-").isdigit() else None
+
+
 def main(argv):
     """compile_lock.py <role> -- <command>: run the command in a turn; its exit status is this one's.
     compile_lock.py --probe: exit 0, so tools/ci/compile-lock.sh knows this Python can run the module."""
@@ -553,6 +668,11 @@ def main(argv):
         print("usage: compile_lock.py <main|pr|build|off> -- <command>...", file=sys.stderr)
         return 2
     role, command = argv[0], argv[2:]
+    if role not in WAIT and role != "off":
+        # A mistyped role must never compile unlocked on the lock host and report success.
+        print(f"usage: compile_lock.py <main|pr|build|off> -- <command>... (unknown role {clean(role)})",
+              file=sys.stderr)
+        return 2
     # A cancelled job's SIGTERM (or SIGINT, SIGHUP) ends this process through the finally blocks below, which stop
     # the command's whole process group and then release the turn.
     for name in ("SIGTERM", "SIGINT", "SIGHUP"):
@@ -562,9 +682,27 @@ def main(argv):
     if not turn.on and role != "off":
         print(f"{PREFIX}not the self-hosted Mac: no turn taken", flush=True)
     with turn:
-        process = subprocess.Popen(command, start_new_session=os.name != "nt")
+        process, reader = start_command(command)
         try:
-            return process.wait()
+            # The leader's status without reaping it, so its group's id still names only its group below: read
+            # with waitid where there is one, reported by the supervisor where there isn't. Only on Windows,
+            # with neither, is the leader reaped first.
+            if reader is not None:
+                status = supervised_status(reader)
+            else:
+                status = wait_exited(process)
+                if status is None:
+                    status = process.wait()
+            if status is None or status:
+                # The command ended badly (or its supervisor reported nothing): whatever it left in its group is
+                # an orphan of a failed compile, and the turn is not let go until that group is gone (bounded:
+                # SIGTERM, GRACE, then SIGKILL). A command that ended well may have left background children on
+                # purpose; they are left alone.
+                stop_group(process)
+            waited = process.wait()  # the leader (or supervisor) is reaped only once any cleanup is done
+            # A supervisor that reported nothing ends as the command's status stands: killed with its group, it
+            # reports 128 + that signal; a command that couldn't be started, its traceback's 1.
+            return exit_status(waited if status is None else status)
         except BaseException:
             stop_group(process)  # its whole group first, then the leader is reaped, then the turn released
             process.wait()

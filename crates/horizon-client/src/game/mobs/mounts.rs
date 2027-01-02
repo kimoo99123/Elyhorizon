@@ -2,7 +2,7 @@
 //! armour and chests, mounting, the rider's control and jump bar
 //! (`LocalPlayer.aiStep`'s riding jump), positioning, dismounting, and the
 //! mount's health and jump bar on the HUD.
-use super::Game;
+use super::{Game, minecarts::FallRiders};
 use horizon_client::actions::Action;
 use horizon_client::{
     blocks::Fluid,
@@ -17,6 +17,7 @@ use horizon_core::{
     geometry::{Aabb, Vec3, VoxelShape, trig},
     random::RandomSource,
 };
+use horizon_world::block_landing::LandingDamage;
 
 pub(super) fn steering_item(species: Species, main: Option<&str>, offhand: Option<&str>) -> bool {
     let item = match species {
@@ -134,7 +135,7 @@ impl Game<'_> {
     /// mob, else its saddle, comes off before its mobInteract can ride it,
     /// with the item's shearing sound.
     /// An occupied mount is not sheared: its mobInteract runs instead.
-    pub(super) fn shear_saddle(&mut self, index: usize, item: &str) -> Option<bool> {
+    pub(super) fn shear_saddle(&mut self, index: usize) -> Option<bool> {
         let m = &self.mobs[index];
         // EntityTypeTags.CAN_EQUIP_SADDLE.
         let saddleable = matches!(
@@ -151,7 +152,11 @@ impl Game<'_> {
                 | Species::Nautilus
                 | Species::ZombieNautilus
         );
-        if item != "minecraft:shears" || !saddleable || m.is_baby() || !m.alive() {
+        if !saddleable
+            || m.is_baby()
+            || !m.alive()
+            || !self.held_shears(super::item_abilities::ability::SHEARS_REMOVE_ARMOR)
+        {
             return None;
         }
         let id = m.id;
@@ -247,9 +252,9 @@ impl Game<'_> {
     }
     /// `Pig` / `Strider.mobInteract`: saddle an adult, or ride a saddled one.
     fn interact_steerable(&mut self, index: usize, item: &str) -> bool {
-        let held = self.inventory[self.selected].clone();
+        let held = self.held().cloned();
         let m = &mut self.mobs[index];
-        if m.is_baby() || !m.alive() || Some(m.id) == self.riding {
+        if m.is_baby() || !m.alive() {
             return false;
         }
         let at = m.center();
@@ -265,7 +270,7 @@ impl Game<'_> {
                 "minecraft:entity.pig.saddle"
             };
             self.audio.play(sound, Some(at), 1.0, 1.0);
-            self.consume_held();
+            self.consume_held_for_transfer();
             let id = self.mobs[index].id;
             let pos = self.mobs[index].position;
             self.mob_equip_event(id, [pos.x, pos.y, pos.z], true);
@@ -275,21 +280,18 @@ impl Game<'_> {
             return true;
         }
         // Pig.mobInteract: held food goes to Animal.mobInteract, not a ride.
-        let food = m.kind.food.iter().any(|f| f.as_str() == item);
-        if !m.extra.saddled() || food || self.keys.held(Action::Sneak) {
+        let (id, species, eye_in_lava) = (m.id, m.species(), m.fluids.eye_in_lava);
+        if !m.extra.saddled()
+            || m.kind.food.iter().any(|f| f.as_str() == item)
+            || self.keys.held(Action::Sneak)
+            || Some(id) == self.riding
+            || self.mount_passenger_count(id) >= Self::mount_capacity(species)
+        {
             return false;
         }
         // `Strider.canAddPassenger`: a strider whose eyes are in lava has no
         // seat, though the click still counts as used.
-        if m.species() == Species::Strider && m.fluids.eye_in_lava {
-            return true;
-        }
-        let id = m.id;
-        let species = m.species();
-        if self.mount_passenger_count(id) >= Self::mount_capacity(species) {
-            return false;
-        }
-        if !self.native_may_board(id) {
+        if (species == Species::Strider && eye_in_lava) || !self.native_may_board(id) {
             return true;
         }
         self.start_riding(id);
@@ -308,20 +310,25 @@ impl Game<'_> {
         if self.mobs[i].species() != species || !equine::boost(&mut self.mobs[i]) {
             return false;
         }
-        if let Some(stack) = self.inventory[self.selected].clone() {
+        if let Some(stack) = self.held().cloned() {
             let (updated, broken) = self.damage_stack(&stack, wear, true);
-            if self.inventory[self.selected].as_ref() == Some(&stack) {
-                self.inventory[self.selected] = updated;
+            if self.held() == Some(&stack) {
+                *self.held_mut() = updated;
                 if let Some(broken) = broken {
-                    self.player_equipment_broke(
-                        horizon_core::equipment_slot::EquipmentSlot::MainHand,
-                        &broken,
-                    );
+                    let slot = match self.hand {
+                        crate::game::Hand::Main => {
+                            horizon_core::equipment_slot::EquipmentSlot::MainHand
+                        }
+                        crate::game::Hand::Off => {
+                            horizon_core::equipment_slot::EquipmentSlot::OffHand
+                        }
+                    };
+                    self.player_equipment_broke(slot, &broken);
                     self.award_stat("broken", &broken.item, 1);
                     // hurtAndConvertOnBreak keeps the broken stick's components.
                     let mut rod = stack.transmute("minecraft:fishing_rod", 1);
                     rod.damage = 0;
-                    self.inventory[self.selected] = Some(rod);
+                    *self.held_mut() = Some(rod);
                 }
             }
         }
@@ -362,9 +369,48 @@ impl Game<'_> {
         };
         mob_passengers + guest_passengers + host_passenger
     }
-    /// `AbstractHorse.mobInteract`. Returns whether the click was used.
+    /// What `Horse`, `AbstractChestedHorse` and `ZombieHorse.mobInteract` read
+    /// from the player before the hand is looked at: whether the player
+    /// sneaks (`Player.isSecondaryUseActive`) and whether the hand in use or
+    /// the off hand holds a golden dandelion.
+    fn mount_hand(&self) -> (bool, bool) {
+        let sneaking =
+            self.keys.held(Action::Sneak) || self.keys.raw(&winit::keyboard::KeyCode::ShiftRight);
+        let dandelion = [self.held(), self.offhand.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|s| &*s.item == "minecraft:golden_dandelion");
+        (sneaking, dandelion)
+    }
+    /// Whether a click with `item` ends at the mount's own feeding without the
+    /// mount eating. `Horse`, `AbstractChestedHorse`, `ZombieHorse` and
+    /// `Camel.mobInteract` return `fedFood`'s result, which is `PASS` then: no
+    /// swing, the food stays. A mount with a passenger (`isVehicle`) never
+    /// reaches `fedFood`: `AbstractHorse.mobInteract` hands the click to
+    /// `Animal.mobInteract`, which feeds it like any other animal. A camel
+    /// does: `Camel.mobInteract` has no `isVehicle` check.
+    pub(super) fn food_offered_to_mount(&self, index: usize, item: &str) -> bool {
+        let m = &self.mobs[index];
+        if !matches!(m.species(), Species::Camel | Species::CamelHusk)
+            && (m.rider.is_some() || self.mount_passenger_count(m.id) > 0)
+        {
+            return false;
+        }
+        let (sneaking, dandelion) = self.mount_hand();
+        equine::offers_food(m, item, sneaking, dandelion)
+    }
+    /// The mount's `mobInteract`. Returns whether the click was used, which counts for
+    /// advancements then.
     pub(super) fn interact_mount(&mut self, index: usize, item: &str) -> bool {
-        let held = self.held().cloned();
+        let (id, used) = (self.mobs[index].id, self.held().cloned());
+        let taken = self.click_mount(index, item);
+        if taken {
+            self.mob_took_click(id, used.as_ref());
+        }
+        taken
+    }
+    /// `AbstractHorse.mobInteract`. Returns whether the click was used.
+    fn click_mount(&mut self, index: usize, item: &str) -> bool {
         let m = &self.mobs[index];
         let species = m.species();
         let id = m.id;
@@ -398,14 +444,9 @@ impl Game<'_> {
         if species == Species::SkeletonHorse && !m.extra.tame {
             return false;
         }
-        let sneaking =
-            self.keys.held(Action::Sneak) || self.keys.raw(&winit::keyboard::KeyCode::ShiftRight);
-        // Horse / ZombieHorse.mobInteract: food is fed, and anything else in
-        // hand makes an untamed one mad instead of seating the player.
-        let dandelion = [self.held(), self.offhand.as_ref()]
-            .into_iter()
-            .flatten()
-            .any(|s| &*s.item == "minecraft:golden_dandelion");
+        let (sneaking, dandelion) = self.mount_hand();
+        // Horse / ZombieHorse / Camel.mobInteract: food is fed, and anything
+        // else in hand makes an untamed horse mad instead of seating the player.
         let mut events = Vec::new();
         match equine::held_item(
             &mut self.mobs[index],
@@ -432,7 +473,8 @@ impl Game<'_> {
         if species != Species::SkeletonHorse && self.feed_mount(index, item) {
             return true;
         }
-        let m = &mut self.mobs[index];
+        let m = &self.mobs[index];
+        let held = self.held();
         // `AbstractHorse.mobInteract` seats, saddles and arms no baby, but
         // `AbstractChestedHorse.mobInteract` chests one: its branch has no baby
         // test, so the flag is only read below the chest arm.
@@ -440,7 +482,9 @@ impl Game<'_> {
         let at = m.center();
         let tamed = m.extra.tame;
         let sound = if item == "minecraft:saddle" && tamed && !m.extra.saddled() && !baby {
-            m.set_saddle(held.map(|s| ItemStack { count: 1, ..s }));
+            let saddle = held.cloned().map(|s| ItemStack { count: 1, ..s });
+            let m = &mut self.mobs[index];
+            m.set_saddle(saddle);
             horizon_client::mobs::finalize::guarantee_equipped_drop(
                 m,
                 horizon_items::equipment::SADDLE,
@@ -451,26 +495,13 @@ impl Game<'_> {
                 Species::CamelHusk => "minecraft:entity.camel_husk.saddle",
                 _ => "minecraft:entity.horse.saddle",
             })
-        } else if item.ends_with("_horse_armor")
-            && super::mount_menu::can_wear_horse_armor(species)
-            && tamed
-            && m.extra.body_id().is_none()
-            && !baby
-        {
-            m.extra
-                .set_body_stack(held.map(|s| ItemStack { count: 1, ..s }));
-            horizon_client::mobs::finalize::guarantee_equipped_drop(
-                m,
-                horizon_items::equipment::BODY,
-            );
-            Some("minecraft:entity.horse.armor")
         } else if item == "minecraft:chest"
             && matches!(species, Species::Donkey | Species::Mule)
             && tamed
             && !m.extra.chested
             && (!baby || !dandelion)
         {
-            m.extra.chested = true;
+            self.mobs[index].extra.chested = true;
             // AbstractChestedHorse.playChestEquipsSound, which Mule overrides
             // with its own chest sound.
             Some(match species {
@@ -494,11 +525,7 @@ impl Game<'_> {
             } else {
                 1.0
             };
-            let seed = if chest || silent {
-                None
-            } else {
-                Some(m.random.next_long())
-            };
+            let seed = (!chest && !silent).then(|| m.random.next_long());
             let feet = [m.position.x, m.position.y, m.position.z];
             if !silent {
                 match seed {
@@ -508,7 +535,7 @@ impl Game<'_> {
                     None => self.audio.play(sound, Some(feet), 1.0, pitch),
                 }
             }
-            self.consume_held();
+            self.consume_held_for_transfer();
             if !chest {
                 let id = self.mobs[index].id;
                 let pos = self.mobs[index].position;
@@ -521,6 +548,15 @@ impl Game<'_> {
         }
         if baby {
             return false;
+        }
+        let m = &self.mobs[index];
+        if tamed
+            && m.extra.body_id().is_none()
+            && let Some(stack) = self.held()
+            && self.body_armor_fits(species, &m.kind.id, stack)
+        {
+            self.equip_mount_body(index, stack.clone());
+            return true;
         }
         // doPlayerRide: `AbstractHorse.doPlayerRide` turns the rider to the
         // horse's yaw before it seats them.
@@ -540,6 +576,38 @@ impl Game<'_> {
         self.start_riding(id);
         true
     }
+    /// `AgeableMob.ageUp(seconds)` for a baby mount that ate: one that grows up takes its
+    /// `forcedAge` afterwards. Returns where the mount is in the list now, as `set_fed_age`.
+    pub(in crate::game) fn age_up_fed_mount(
+        &mut self,
+        index: usize,
+        seconds: i32,
+    ) -> Option<usize> {
+        let age = (self.mobs[index].extra.age + seconds * 20).min(0);
+        let index = self.set_fed_age(index, age)?;
+        if self.mobs[index].extra.age != 0 {
+            return Some(index);
+        }
+        let forced_age = self.mobs[index].extra.forced_age;
+        self.set_fed_age(index, forced_age)
+    }
+    /// `AgeableMob.setAge` in a level: a mount that stops or starts being a baby gets the
+    /// `refreshDimensions` of its new size, which moves a grown one clear of the blocks around
+    /// it. A mod told of that move may reorder the list, so the mount's index comes back; one
+    /// the mod killed or removed is still there and, as in vanilla, still finishes eating.
+    fn set_fed_age(&mut self, index: usize, age: i32) -> Option<usize> {
+        let m = &mut self.mobs[index];
+        let id = m.id;
+        let was_baby = m.is_baby();
+        let (old_w, old_h, _) = m.dims();
+        horizon_client::mobs::finalize::set_age(m, age, None);
+        if m.is_baby() == was_baby {
+            return Some(index);
+        }
+        self.mob_size_changed(index, old_w, old_h);
+        self.leave_outgrown_boat(id);
+        self.mobs.iter().position(|m| m.id == id)
+    }
     /// `AbstractHorse.handleEating`.
     fn feed_mount(&mut self, index: usize, item: &str) -> bool {
         let Some((heal, age_up, temper, love)) = eating(self.mobs[index].species(), item) else {
@@ -547,21 +615,26 @@ impl Game<'_> {
         };
         let m = &self.mobs[index];
         let eligible = love && m.extra.tame && m.extra.age == 0 && m.extra.in_love <= 0;
-        let Some((index, loved)) = self.animal_love_decision(index, eligible) else {
+        let Some((mut index, loved)) = self.animal_love_decision(index, eligible) else {
             return true;
         };
+        let cause = self.acting_player_uuid();
         let m = &mut self.mobs[index];
         let loved = loved && m.extra.tame;
         let mut used = eligible;
         if loved {
             m.extra.in_love = 600;
             m.extra.love_player = true;
+            // Animal.setInLove: the feeder, saved as LoveCause.
+            m.extra.love_cause = Some(cause);
         }
         if m.health < m.attrs.max_health && heal > 0.0 {
             m.heal(&self.loop_context, heal);
             used = true;
         }
-        if m.is_baby() && age_up > 0 && !m.extra.age_locked {
+        if age_up > 0 && horizon_client::mobs::ai::can_age_up(m) {
+            // `canAgeUp` (false for skeleton and zombie horses) gates the
+            // age write, as Camel.handleEating's own check does.
             // AbstractHorse.handleEating (Camel's too): the HAPPY_VILLAGER's
             // `getRandomX(1.0)`, `getRandomY() + 0.5` and `getRandomZ(1.0)`
             // each draw a double from the mount's own random before it ages
@@ -580,9 +653,14 @@ impl Game<'_> {
                 horizon_client::particles::Burst::HORSE_EATING,
                 |_, _| {},
             );
-            m.extra.age = (m.extra.age + age_up * 20).min(0);
+            let Some(grown) = self.age_up_fed_mount(index, age_up) else {
+                self.consume_held();
+                return true;
+            };
+            index = grown;
             used = true;
         }
+        let m = &mut self.mobs[index];
         if temper > 0 && (used || !m.extra.tame) && equine::temper(m) < 100 {
             equine::modify_temper(m, i32::from(temper));
             used = true;
@@ -728,6 +806,7 @@ impl Game<'_> {
             // A server's player (a LAN guest, single player's window) drives
             // a horse from its own client (`handleMoveVehicle`).
             client: self.lan_acting.is_some(),
+            entity: self.player.as_ref().map_or(0, |p| p.entity_id as u32),
         });
         true
     }
@@ -747,6 +826,23 @@ impl Game<'_> {
             .collect();
         for rider in swimmers {
             self.dismount_mob(rider);
+        }
+    }
+    /// `AgeableMob.ageBoundaryReached` for the mob `id`, which was a baby until now: grown up, it
+    /// gets out of a boat it no longer fits (`AbstractBoat.hasEnoughSpaceFor`). `Goat` and
+    /// `Hoglin` override it without the super call, and a zoglin is no `AgeableMob`, so they stay.
+    pub(in crate::game) fn leave_outgrown_boat(&mut self, id: u32) {
+        let outgrown = self.mob_object(id).is_some_and(|m| {
+            !m.is_baby()
+                && horizon_client::mobs::finalize::ageable(m.species())
+                && !matches!(m.species(), Species::Goat | Species::Hoglin)
+                && m.extra
+                    .mount
+                    .and_then(|v| self.boat_object(v))
+                    .is_some_and(|boat| m.width() >= boat.width())
+        });
+        if outgrown {
+            self.dismount_mob(id);
         }
     }
     /// `positionRider`: the player sits on the mount after it moves.
@@ -779,7 +875,7 @@ impl Game<'_> {
             let seat = self.remote.as_ref().map_or(0, |r| r.passenger_index);
             at = seat_of(
                 m,
-                horizon_client::mobs::riders::happy_ghast_attachment(seat),
+                horizon_client::mobs::riders::passenger_attachment_at(m, seat),
             );
         }
         // AbstractHorse.getPassengerAttachmentPoint: the rider slides back and
@@ -795,7 +891,9 @@ impl Game<'_> {
         if let Some(p) = self.player.as_mut() {
             self.previous_position = if first { at } else { p.position };
             p.position = at;
-            p.velocity = Vec3::ZERO;
+            if self.remote.is_none() {
+                p.velocity = Vec3::ZERO;
+            }
             p.fall_distance = 0.0;
         }
     }
@@ -876,27 +974,96 @@ impl Game<'_> {
     /// `AbstractBoat.getDismountLocationForPassenger` for a mob rider: standing only
     /// (`LivingEntity.getDismountPoses`), in its own box.
     pub(super) fn boat_mob_dismount(&self, boat: &super::boats::Boat, m: &Mob) -> Vec3 {
-        let (width, height) = (m.width(), m.height());
-        let rider = Rider {
-            yaw: m.yaw,
-            width,
-            poses: vec![(
-                Pose::Standing,
-                Dimensions {
-                    width,
-                    height,
-                    eye_height: height * 0.85,
-                },
-            )],
-            main_arm_left: false,
-        };
+        self.boat_mob_dismount_full(boat, m).0
+    }
+
+    /// The same, with the pose (`setPose`) a mob rider takes there.
+    pub(super) fn boat_mob_dismount_full(
+        &self,
+        boat: &super::boats::Boat,
+        m: &Mob,
+    ) -> (Vec3, Option<Pose>) {
+        let rider = mob_rider(m);
         boat_dismount_location(
             boat.position,
             boat.bounds(),
             &rider,
             &GameDismountWorld(self),
         )
-        .0
+    }
+
+    /// `getDismountLocationForPassenger` for a mob rider off a mob vehicle:
+    /// the vehicle's own search (a strider's lava-avoiding one, a horse's
+    /// sides, an animal's ring of blocks), standing only
+    /// (`LivingEntity.getDismountPoses`), and the pose it sets there. A
+    /// happy ghast lets the rider out on top of its box.
+    pub(super) fn mount_mob_dismount(&self, mount: &Mob, rider: &Mob) -> (Vec3, Option<Pose>) {
+        if mount.species() == Species::HappyGhast {
+            return (on_top(mount), None);
+        }
+        dismount_location(
+            &Mount::of(mount),
+            &mob_rider(rider),
+            &GameDismountWorld(self),
+        )
+    }
+
+    /// `getDismountLocationForPassenger` of a live `vehicle` for an armor stand:
+    /// a boat's, a minecart's or a mob's own search, standing only
+    /// (`LivingEntity.getDismountPoses`), else on top of the vehicle's box.
+    /// `cart` is the vehicle when a minecart tick has lent it out.
+    pub(super) fn stand_dismount_location(
+        &self,
+        stand: &horizon_client::entities::ArmorStand,
+        vehicle: u32,
+        cart: Option<&super::minecarts::Minecart>,
+    ) -> Option<Vec3> {
+        let [width, height, eye_height] = stand.dims();
+        if let Some(cart) = cart.or_else(|| self.cart_object(vehicle)) {
+            let (at, _) = horizon_gameplay::vehicle_teleport::cart_dismount(
+                cart,
+                self.minecart_improvements(),
+                f64::from(width),
+                f64::from(height),
+                |pos| self.block_collision_shape(pos),
+                |bounds| self.can_dismount_to(bounds),
+            );
+            return Some(at);
+        }
+        let rider = Rider {
+            yaw: stand.yaw,
+            width,
+            poses: vec![(
+                Pose::Standing,
+                Dimensions {
+                    width,
+                    height,
+                    eye_height,
+                },
+            )],
+            main_arm_left: false,
+        };
+        let world = GameDismountWorld(self);
+        if let Some(boat) = self.boat_object(vehicle) {
+            return Some(boat_dismount_location(boat.position, boat.bounds(), &rider, &world).0);
+        }
+        if let Some(mount) = self.mob_object(vehicle) {
+            if mount.species() == Species::HappyGhast {
+                return Some(on_top(mount));
+            }
+            return Some(dismount_location(&Mount::of(mount), &rider, &world).0);
+        }
+        // An interaction's box has its own height, not its type's.
+        if let Some(other) = self.others.iter().find(|other| other.id == vehicle)
+            && let Some(interaction) = &other.interaction
+        {
+            let up = Vec3::new(0.0, f64::from(interaction.height), 0.0);
+            return Some(other.position.add_vector(up));
+        }
+        let bounds = self.local_passenger_vehicle_bounds(vehicle)?;
+        let target = self.level_entity(vehicle as i32)?;
+        let [x, _, z] = self.target_position(target)?;
+        Some(Vec3::new(x, bounds.max_position().y, z))
     }
 
     /// The same player search when the mount is lent out during a mob tick.
@@ -1012,6 +1179,17 @@ impl Game<'_> {
                         self.as_guest(conn, |g| g.dismount_mount());
                     }
                 }
+                // `ejectPassengers`: a mob passenger gets off too, including
+                // one retained off level (its mount link survives in
+                // `persist.off_level` and `dismount_mob` resolves it there).
+                let riders: Vec<u32> = self
+                    .mob_objects()
+                    .filter(|m| m.extra.mount == Some(mob) && !m.removed)
+                    .map(|m| m.id)
+                    .collect();
+                for rider in riders {
+                    self.dismount_mob(rider);
+                }
                 // RunAroundLikeCrazyGoal.tick: entity event 6, smoke.
                 self.mob_event_particles(mob, 6);
             }
@@ -1057,6 +1235,7 @@ impl Game<'_> {
                 Who::Player => self.stop_riding(),
                 Who::Mob(id) => self.dismount_mob(id),
             },
+            MobEvent::GrewUpAboard { mob } => self.leave_outgrown_boat(mob),
             _ => {}
         }
     }
@@ -1064,28 +1243,60 @@ impl Game<'_> {
     /// `causeFallDamage` of its fall, as the mount's own damage does. The local
     /// player, the server players and the mob on its back each get it, with
     /// their own safe distance and armour.
-    pub(super) fn fall_to_passengers(&mut self, mob: u32, distance: f64, modifier: f32) {
-        if self.riding == Some(mob) {
-            self.rider_fall_damage(distance, modifier);
+    pub(super) fn fall_to_passengers(
+        &mut self,
+        mob: u32,
+        distance: f64,
+        modifier: f32,
+        source: LandingDamage,
+    ) {
+        let riders = self.fall_riders(mob);
+        self.fall_to(&riders, distance, modifier, source);
+    }
+    /// `Entity.getPassengers` of `vehicle` now, for a fall that reaches them later in the tick.
+    pub(super) fn fall_riders(&self, vehicle: u32) -> FallRiders {
+        let seated = self.riding == Some(vehicle);
+        // In a guest's turn that guest stands in the host player's place.
+        let mut guests: Vec<u32> = self.lan_acting.filter(|_| seated).into_iter().collect();
+        if let Some(h) = self.lan.as_ref() {
+            guests.extend(
+                h.hub
+                    .guests
+                    .iter()
+                    .filter(|g| g.vehicle == Some(vehicle) && Some(g.conn) != self.lan_acting)
+                    .map(|g| g.conn),
+            );
         }
-        let guests: Vec<u32> = self.lan.as_ref().map_or_else(Vec::new, |h| {
-            h.hub
-                .guests
+        FallRiders {
+            player: seated && self.lan_acting.is_none(),
+            guests,
+            mobs: self
+                .mobs
                 .iter()
-                .filter(|g| g.vehicle == Some(mob) && Some(g.conn) != self.lan_acting)
-                .map(|g| g.conn)
-                .collect()
-        });
-        for conn in guests {
-            self.guest_hit_by(conn, |g| g.rider_fall_damage(distance, modifier));
+                .filter(|m| m.extra.mount == Some(vehicle))
+                .map(|m| m.id)
+                .collect(),
         }
-        let riders: Vec<u32> = self
-            .mobs
-            .iter()
-            .filter(|m| m.extra.mount == Some(mob))
-            .map(|m| m.id)
-            .collect();
-        for rider in riders {
+    }
+    /// `causeFallDamage` on each of `riders`.
+    pub(super) fn fall_to(
+        &mut self,
+        riders: &FallRiders,
+        distance: f64,
+        modifier: f32,
+        source: LandingDamage,
+    ) {
+        if riders.player {
+            self.rider_fall_damage(distance, modifier, source);
+        }
+        for &conn in &riders.guests {
+            if self.lan_acting == Some(conn) {
+                self.rider_fall_damage(distance, modifier, source);
+            } else {
+                self.guest_hit_by(conn, |g| g.rider_fall_damage(distance, modifier, source));
+            }
+        }
+        for &rider in &riders.mobs {
             if let Some(r) = self.mobs.iter_mut().find(|m| m.id == rider) {
                 let mut events = Vec::new();
                 r.cause_fall_damage_from(
@@ -1093,6 +1304,7 @@ impl Game<'_> {
                     crate::game::entity::damage_level_of!(self),
                     distance,
                     modifier,
+                    source,
                     &mut events,
                 );
                 let _ = self.handle_mob_events(events);
@@ -1104,7 +1316,12 @@ impl Game<'_> {
     /// landing code's own fall damage for the player: creative flight is
     /// exempt, and the statistic, the sounds and the damage records wait in the
     /// player's events for its next tick, as a landing of its own leaves them.
-    pub(super) fn rider_fall_damage(&mut self, distance: f64, modifier: f32) {
+    pub(super) fn rider_fall_damage(
+        &mut self,
+        distance: f64,
+        modifier: f32,
+        source: LandingDamage,
+    ) {
         let Some(player) = self.player.as_mut() else {
             return;
         };
@@ -1121,39 +1338,74 @@ impl Game<'_> {
             tag_items: Some(world_items!(self)),
             block_registries: Some(&self.pack.block_registries),
         }
-        .cause_mount_fall(distance, modifier);
+        .cause_mount_fall(distance, modifier, source);
     }
     /// `PlayerRideableJumping`: horses, camels and nautili (the dash).
     fn jumps(species: Species) -> bool {
         equine::is_equine(species) || horizon_client::mobs::nautilus::is_nautilus(species)
     }
-    /// `Player.jumpableVehicle`: a saddled mount that jumps (not a pig or a
-    /// strider, which a saddle only steers), and a camel only while it moves
-    /// (`Camel.canJump` adds `!refuseToMove`).
+    /// `Player.jumpableVehicle`'s entity id: a saddled mount that jumps (not a
+    /// pig or a strider, which a saddle only steers), and a camel only while it
+    /// moves (`Camel.canJump` adds `!refuseToMove`), when the player controls
+    /// it (`getControlledVehicle`).
+    pub(super) fn jumpable_mount_id(&self) -> Option<u32> {
+        if !self.remote.as_ref().is_none_or(|r| r.first_passenger) {
+            return None;
+        }
+        let i = self.mount_index()?;
+        let m = &self.mobs[i];
+        (m.extra.saddled()
+            && Self::jumps(m.species())
+            && !(crate::mobs::camel::is_camel(m.species())
+                && crate::mobs::camel::refuse_to_move(m)))
+        .then_some(m.id)
+    }
+    /// `Player.jumpableVehicle`: whether the player controls a jumpable mount now.
     pub(super) fn jumpable_mount(&self) -> bool {
-        self.remote.as_ref().is_none_or(|r| r.first_passenger)
-            && self.mount_index().is_some_and(|i| {
-                let m = &self.mobs[i];
-                m.extra.saddled()
-                    && Self::jumps(m.species())
-                    && !(crate::mobs::camel::is_camel(m.species())
-                        && crate::mobs::camel::refuse_to_move(m))
-            })
+        self.jumpable_mount_id().is_some()
+    }
+    /// `LocalPlayer.jumpableVehicle`: the jumpable vehicle the local player controls, if any.
+    pub(in crate::game) fn jumpable_vehicle(&self) -> Option<mod_api::EntityRef> {
+        let id = self.jumpable_mount_id()?;
+        self.entity(id)
     }
     /// `willPrioritizeJumpInfo`: charging a jump or recharging.
     pub(super) fn mount_jumping(&self) -> bool {
         self.mount.jump_scale > 0.0 || self.mount.jump_ticks < 0
     }
+    /// `Player.getJumpRidingScale() > 0`: the mount is actively charging a jump.
+    pub(super) fn mount_jump_charging(&self) -> bool {
+        self.mount.jump_scale > 0.0
+    }
+    /// `Hud.getVehicleMaxHearts` for the ridden living vehicle, or zero when
+    /// the current vehicle has no health row.
+    pub(super) fn vehicle_health_hearts(&self) -> i32 {
+        self.mount_index().map_or(0, |i| {
+            horizon_client::hud_layout::vehicle_max_hearts(self.mobs[i].attrs.max_health)
+        })
+    }
     /// `Hud.extractVehicleHealth` (a native mod's `minecraft:vehicle_health`
     /// layer, only while riding a mount). Returns the mount's heart count
     /// (`getVehicleMaxHearts`).
-    pub(super) fn draw_mount_hud(&mut self, batch: &mut HudBatch, w: i32, h: i32) -> i32 {
+    pub(super) fn draw_mount_hud(
+        &mut self,
+        batch: &mut HudBatch,
+        w: i32,
+        h: i32,
+        hearts: i32,
+        layout: &horizon_client::hud_layout::HudStatusLayout,
+    ) -> i32 {
         let Some(i) = self.mount_index() else {
             return 0;
         };
         let m = &self.mobs[i];
-        let hearts = horizon_client::hud_layout::vehicle_max_hearts(m.attrs.max_health);
-        let draws = horizon_client::hud_layout::vehicle_health(w, h, hearts, m.health);
+        let draws = horizon_client::hud_layout::vehicle_health_with_offset(
+            w,
+            h,
+            hearts,
+            m.health,
+            layout.vehicle_health_offset,
+        );
         self.keep_status_rows(&draws, w, h);
         self.gui_layer("minecraft:vehicle_health", batch, |g, batch| {
             horizon_client::hud_layout::paint(batch, &g.gui.atlas, &draws);
@@ -1216,6 +1468,25 @@ struct Rider {
 }
 /// `Player.getDismountPoses`: standing, crouching, then crawling.
 const DISMOUNT_POSES: [Pose; 3] = [Pose::Standing, Pose::Crouching, Pose::Swimming];
+/// A mob rider getting off: its yaw and width, and its one dismount pose,
+/// standing (`LivingEntity.getDismountPoses`), in its own box
+/// (`getLocalBoundsForPose`).
+fn mob_rider(m: &Mob) -> Rider {
+    let (width, height, eye_height) = m.dims_in_pose(mod_api::Pose::Standing);
+    Rider {
+        yaw: m.yaw,
+        width: m.width(),
+        poses: vec![(
+            Pose::Standing,
+            Dimensions {
+                width: width as f32,
+                height: height as f32,
+                eye_height: eye_height as f32,
+            },
+        )],
+        main_arm_left: m.main_arm_left(),
+    }
+}
 /// The rider's box in each dismount pose, at their `minecraft:scale`.
 pub(super) fn rider_poses(p: &PlayerMotion) -> Vec<(Pose, Dimensions)> {
     // EntityDimensions.scale: every player pose scales alike, so the
@@ -1599,9 +1870,6 @@ mod tests {
     #[test]
     #[ignore = "daily"]
     fn steering_stick_break_converts_to_fishing_rod() {
-        use horizon_client::mobs::Mob;
-        use horizon_client::motion::PlayerMotion;
-        use horizon_core::geometry::Vec3;
         super::super::native_entity_refs::tests::with_game(|game| {
             game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
             let kind = game.res.mob_types().get("minecraft:pig").unwrap().clone();
@@ -1811,6 +2079,7 @@ mod tests {
             &mut m,
             &crate::game::test_server_load()
                 .loop_context(horizon_world::native_load_context::LoopSide::Server, []),
+            None,
         );
         assert_eq!(m.rider.expect("the rider stays on").jump, 0.0);
         assert_eq!(m.extra.anim_ticks, 40, "the dash clock");
@@ -2144,6 +2413,38 @@ mod tests {
         assert_eq!(game.mobs[0].extra.age, -23800, "camel cactus ages 10 s");
     }
 
+    /// `SkeletonHorse.canAgeUp` and `ZombieHorse.canAgeUp` are `false`, so
+    /// `handleEating`'s age write never ages a baby undead horse: a hurt
+    /// baby skeleton horse fed wheat and a hurt baby zombie horse fed a red
+    /// mushroom still heal, but stay babies at their starting age. A baby
+    /// horse fed the same way grows.
+    #[test]
+    #[ignore = "daily"]
+    fn feeding_a_baby_undead_horse_never_ages_it_up() {
+        let mut resources = None;
+        let Some(mut game) = server_game(&mut resources) else {
+            return;
+        };
+        for (kind, item, heal) in [
+            ("minecraft:skeleton_horse", "minecraft:wheat", 2.0),
+            ("minecraft:zombie_horse", "minecraft:red_mushroom", 3.0),
+        ] {
+            mount(&mut game, kind, 1, [1.5, 64.0, -2.5], 7);
+            game.mobs[0].extra.age = -24000;
+            game.mobs[0].health = game.mobs[0].attrs.max_health - 5.0;
+            let hurt = game.mobs[0].health;
+            assert!(game.feed_mount(0, item), "{kind} eats {item}");
+            assert_eq!(game.mobs[0].health, hurt + heal, "{kind} still heals");
+            assert_eq!(game.mobs[0].extra.age, -24000, "{kind} does not age");
+            assert!(game.mobs[0].is_baby(), "{kind} stays a baby");
+        }
+
+        mount(&mut game, "minecraft:horse", 2, [0.5, 64.0, 0.5], 11);
+        game.mobs[0].extra.age = -24000;
+        assert!(game.feed_mount(0, "minecraft:wheat"), "wheat is horse food");
+        assert_eq!(game.mobs[0].extra.age, -23600, "a baby horse ages by 20 s");
+    }
+
     /// Clicks `item` on mob 0 and collects its sounds and game events.
     fn equip(game: &mut Game<'_>, item: &str) -> (bool, Shown) {
         game.inventory[game.selected] = Some(ItemStack::new(item, 2));
@@ -2242,6 +2543,99 @@ mod tests {
             game.mobs[0].random.clone().next_float(),
             horizon_core::random::LegacyRandom::new(13).next_float(),
             "the mount's own random drew nothing"
+        );
+    }
+
+    /// `AbstractChestedHorse.mobInteract`: a baby llama while either hand
+    /// holds a golden dandelion skips `fedFood` (and anger/chest) and goes
+    /// to `Animal.mobInteract`: wheat in the acting hand is used up and the
+    /// baby ages by a tenth of the time left (120 s at -24000, forced),
+    /// with no temper, heal or sound -- the same wheat without the
+    /// dandelion goes through `handleEating` (+10 s). An age-locked baby
+    /// cannot age up, so the guarded wheat passes; a guarded chest is
+    /// never equipped; and a golden dandelion in the main hand during the
+    /// 40-tick age-lock cooldown does not make an untamed baby mad.
+    #[test]
+    #[ignore = "daily"]
+    fn a_guarded_baby_llama_ages_through_animal_and_is_not_made_mad() {
+        let mut resources = None;
+        let Some(mut game) = server_game(&mut resources) else {
+            return;
+        };
+        mount(&mut game, "minecraft:llama", 1, [0.5, 64.0, 0.5], 9);
+        game.mobs[0].extra.age = -24000;
+        game.offhand = Some(ItemStack::new("minecraft:golden_dandelion", 1));
+        let (used, shown) = equip(&mut game, "minecraft:wheat");
+        assert!(
+            used,
+            "offhand dandelion: Animal still feeds the guarded baby: {shown:?}"
+        );
+        assert_eq!(
+            game.mobs[0].extra.age, -21600,
+            "a tenth of the 1200 s left: ageUp(120, forced)"
+        );
+        assert_eq!(game.mobs[0].extra.forced_age, 2400, "the forced delta");
+        assert_eq!(game.mobs[0].extra.forced_age_timer, 40);
+        assert_eq!(equine::temper(&game.mobs[0]), 0, "no fedFood temper");
+        assert!(!game.mobs[0].extra.chested, "no chest");
+        assert_eq!(game.riding, None, "nobody is seated");
+        assert!(shown.sounds.is_empty(), "no eating sound: {shown:?}");
+        assert_eq!(
+            game.inventory[game.selected].as_ref().map(|s| s.count),
+            Some(1),
+            "one wheat is used up"
+        );
+        game.mobs[0].extra.age = -24000;
+        game.mobs[0].extra.forced_age = 0;
+        game.mobs[0].extra.forced_age_timer = 0;
+        game.offhand = None;
+        let (used, _) = equip(&mut game, "minecraft:wheat");
+        assert!(used, "without the dandelion the baby eats the wheat");
+        assert_eq!(game.mobs[0].extra.age, -23800, "wheat ages a llama by 10 s");
+        assert_eq!(
+            game.inventory[game.selected].as_ref().map(|s| s.count),
+            Some(1),
+            "one wheat is consumed"
+        );
+
+        // An age-locked baby cannot age up: the guarded wheat passes.
+        mount(&mut game, "minecraft:llama", 2, [2.5, 64.0, 2.5], 13);
+        game.mobs[0].extra.age = -24000;
+        game.mobs[0].extra.age_locked = true;
+        game.offhand = Some(ItemStack::new("minecraft:golden_dandelion", 1));
+        let (used, shown) = equip(&mut game, "minecraft:wheat");
+        assert!(!used, "a locked baby ages not at all: {shown:?}");
+        assert_eq!(game.mobs[0].extra.age, -24000);
+        assert_eq!(game.mobs[0].extra.forced_age, 0);
+        assert_eq!(
+            game.inventory[game.selected].as_ref().map(|s| s.count),
+            Some(2),
+            "the wheat is kept"
+        );
+
+        // A guarded baby clicked with a chest is never chested.
+        mount(&mut game, "minecraft:llama", 3, [4.5, 64.0, 4.5], 17);
+        game.mobs[0].extra.age = -24000;
+        let (used, _) = equip(&mut game, "minecraft:chest");
+        assert!(!used, "the chest branch is skipped too");
+        assert!(!game.mobs[0].extra.chested, "no chest is equipped");
+
+        mount(&mut game, "minecraft:llama", 4, [6.5, 64.0, 6.5], 13);
+        game.offhand = None;
+        game.mobs[0].extra.tame = false;
+        game.mobs[0].extra.age = -24000;
+        game.mobs[0].extra.age_lock_particle_timer = 40;
+        let (used, shown) = equip(&mut game, "minecraft:golden_dandelion");
+        assert!(
+            !used,
+            "a cooldown dandelion takes the super path, not the mad branch: {shown:?}"
+        );
+        assert!(shown.sounds.is_empty(), "no angry sound: {shown:?}");
+        assert_eq!(game.riding, None, "nobody is seated");
+        assert_eq!(
+            game.inventory[game.selected].as_ref().map(|s| s.count),
+            Some(2),
+            "the dandelion is kept"
         );
     }
 
@@ -2429,6 +2823,133 @@ mod tests {
         assert!(game.interact_mob(target).unwrap(), "the saddle is used");
         assert!(game.mobs[0].extra.saddled(), "the saddle went on");
         assert!(game.mobs[0].persistent, "a clicked camel husk stays");
+    }
+
+    /// `Horse.mobInteract` returns `fedFood`'s result, which is `PASS` unless
+    /// the mount ate: a whole tamed adult horse offered wheat is not put in
+    /// love, is not mounted, keeps the wheat in the hand, and the arm does not
+    /// swing.
+    #[test]
+    #[ignore = "daily"]
+    fn a_whole_tamed_horse_offered_wheat_neither_loves_nor_mounts() {
+        let mut resources = None;
+        let Some(mut game) = server_game(&mut resources) else {
+            return;
+        };
+        mount(&mut game, "minecraft:horse", 7, [1.5, 64.0, -2.5], 7);
+        game.inventory[game.selected] = Some(ItemStack::new("minecraft:wheat", 2));
+        let swings = game.swings_started;
+        let click = || {
+            Some(crate::game::InteractTarget {
+                id: 7,
+                location: [0.0; 3],
+            })
+        };
+        assert!(
+            game.interact_mob(click()).unwrap(),
+            "the click ends at the horse's own food branch"
+        );
+        assert_eq!(
+            game.mobs[0].extra.in_love, 0,
+            "wheat does not put a whole horse in love"
+        );
+        assert_eq!(
+            game.inventory[game.selected].as_ref().map(|s| s.count),
+            Some(2),
+            "and stays in the hand"
+        );
+        assert_eq!(game.riding, None, "nobody is seated");
+        assert_eq!(game.swings_started, swings, "PASS: the arm does not swing");
+    }
+
+    /// A horse with a passenger is `isVehicle()`: `Horse.mobInteract` hands the
+    /// click to `Animal.mobInteract`, which breeds an adult with its food.
+    #[test]
+    #[ignore = "daily"]
+    fn wheat_offered_to_a_ridden_horse_still_puts_it_in_love() {
+        let mut resources = None;
+        let Some(mut game) = server_game(&mut resources) else {
+            return;
+        };
+        mount(&mut game, "minecraft:horse", 7, [1.5, 64.0, -2.5], 7);
+        let kind = game.res.mob_types().get("minecraft:horse").unwrap().clone();
+        let mut passenger =
+            horizon_client::mobs::Mob::new(8, kind, Vec3::new(1.5, 64.0, -2.5), 0.0);
+        passenger.extra.mount = Some(7);
+        game.mobs.push(passenger);
+        game.inventory[game.selected] = Some(ItemStack::new("minecraft:wheat", 2));
+        assert!(
+            game.interact_mob(Some(crate::game::InteractTarget {
+                id: 7,
+                location: [0.0; 3],
+            }))
+            .unwrap()
+        );
+        assert_eq!(
+            game.mobs[0].extra.in_love, 600,
+            "Animal.mobInteract breeds it"
+        );
+        assert_eq!(
+            game.inventory[game.selected].as_ref().map(|s| s.count),
+            Some(1),
+            "and takes one"
+        );
+    }
+
+    /// `Camel.mobInteract` returns `fedFood`'s result for the camel's food, and
+    /// that is `PASS` when it eats nothing: a whole camel that has just bred
+    /// leaves the cactus, and a whole camel husk, which never falls in love,
+    /// leaves the rabbit's foot. Nobody is seated, with or without a passenger
+    /// aboard, and the arm does not swing. A hurt one still eats.
+    #[test]
+    #[ignore = "daily"]
+    fn a_camel_offered_food_it_does_not_eat_seats_nobody() {
+        let mut resources = None;
+        let Some(mut game) = server_game(&mut resources) else {
+            return;
+        };
+        let click = || {
+            Some(crate::game::InteractTarget {
+                id: 7,
+                location: [0.0; 3],
+            })
+        };
+        for (kind, food, age) in [
+            ("minecraft:camel", "minecraft:cactus", 6000),
+            ("minecraft:camel_husk", "minecraft:rabbit_foot", 0),
+        ] {
+            for passenger in [false, true] {
+                let case = format!("{kind}, passenger: {passenger}");
+                mount(&mut game, kind, 7, [1.5, 64.0, -2.5], 7);
+                game.mobs[0].extra.age = age;
+                if passenger {
+                    let husk = game.res.mob_types().get("minecraft:husk").unwrap().clone();
+                    let mut rider =
+                        horizon_client::mobs::Mob::new(8, husk, Vec3::new(1.5, 64.0, -2.5), 0.0);
+                    rider.extra.mount = Some(7);
+                    game.mobs.push(rider);
+                }
+                let held = |game: &Game<'_>| {
+                    game.inventory[game.selected]
+                        .as_ref()
+                        .map(|s| (s.item.to_string(), s.count))
+                };
+                game.inventory[game.selected] = Some(ItemStack::new(food, 5));
+                let swings = game.swings_started;
+                assert!(game.interact_mob(click()).unwrap(), "{case}: click ends");
+                assert_eq!(game.riding, None, "{case}: nobody is seated");
+                assert_eq!(held(&game), Some((food.to_string(), 5)), "{case}");
+                assert_eq!(game.mobs[0].extra.in_love, 0, "{case}");
+                assert_eq!(game.swings_started, swings, "{case}: no swing");
+
+                let max = game.mobs[0].attrs.max_health;
+                game.mobs[0].health = max - 4.0;
+                assert!(game.interact_mob(click()).unwrap(), "{case}: it eats");
+                assert_eq!(game.mobs[0].health, max - 2.0, "{case}: heals 2");
+                assert_eq!(held(&game), Some((food.to_string(), 4)), "{case}");
+                assert_eq!(game.riding, None, "{case}: eating seats nobody");
+            }
+        }
     }
 }
 

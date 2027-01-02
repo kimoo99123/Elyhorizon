@@ -6,7 +6,7 @@
 use super::*;
 use crate::glass_instance::section;
 use crate::glass_ui::{self as ui, white};
-use horizon_launcher::instances::{Channel, Icon, Instance, Kind as InstanceKind, Plays};
+use horizon_launcher::instances::{Icon, Instance, Kind as InstanceKind, Plays};
 use horizon_theme::glass::{ink, radius};
 use new_instance::NewKind;
 use servers_page::Field;
@@ -32,7 +32,7 @@ impl SheetTab {
     ];
 
     /// The sections `instance` has something to set in: the Launch section is for a Java instance
-    /// (Horizon's own edition runs without Java).
+    /// (KNG Client's own edition runs without Java).
     fn shown(instance: &Instance) -> impl Iterator<Item = SheetTab> + '_ {
         SheetTab::ALL
             .into_iter()
@@ -101,9 +101,7 @@ fn group(title: Option<SharedString>, rows: Div) -> Div {
                 .flex_col()
                 .p(px(2.))
                 .rounded(px(14.))
-                .bg(white(0.03))
-                .border_1()
-                .border_color(white(0.1)),
+                .bg(white(0.03)),
         )
 }
 
@@ -114,7 +112,7 @@ struct Draft {
     icon: Option<Icon>,
     /// A picture chosen, or the saved one removed.
     picture: bool,
-    /// Horizon's version and builds, for an instance that plays Horizon.
+    /// KNG Client's version and builds, for an instance that plays Horizon.
     horizon: Option<(Option<String>, Channel)>,
     plays: Plays,
     /// A Java instance's arguments and window size.
@@ -141,10 +139,7 @@ impl Draft {
             || self.icon != saved.icon
             || self.picture;
         let installation = self.plays != Plays::of(saved)
-            || self
-                .horizon
-                .as_ref()
-                .is_some_and(|(pin, channel)| *pin != saved.version || *channel != saved.channel);
+            || (self.plays == Plays::Horizon && self.pin != saved.version);
         let launch = saved.java.as_ref().is_some_and(|j| {
             self.java
                 != (
@@ -205,7 +200,7 @@ impl Launcher {
                 Some(None) => saved.home.join(instances::PICTURE).is_file(),
                 None => false,
             },
-            horizon: (d.java.kind == NewKind::Horizon).then(|| (d.pin.clone(), d.channel)),
+            pin: d.pin.clone(),
             plays: self.draft_plays(saved).unwrap_or_else(|| Plays::of(saved)),
             java: (
                 self.servers.value(Field::JavaArgs).trim().to_string(),
@@ -262,7 +257,7 @@ impl Launcher {
             cx.notify();
         });
         let what = match kind {
-            NewKind::Horizon => tr("Horizon"),
+            NewKind::Horizon => tr("KNG Client"),
             NewKind::Vanilla => tr("Vanilla"),
             NewKind::Modded => tr("Modded"),
         };
@@ -275,8 +270,6 @@ impl Launcher {
             .pr(px(14.))
             .pt(px(14.))
             .pb(px(12.))
-            .border_b_1()
-            .border_color(white(0.1))
             .child(self.glass_instance_icon(&editing, 36.))
             .child(
                 div()
@@ -311,8 +304,6 @@ impl Launcher {
                                     .py(px(1.))
                                     .rounded_full()
                                     .bg(white(0.07))
-                                    .border_1()
-                                    .border_color(white(0.12))
                                     .child(format!("{what} · {version}")),
                             ),
                     ),
@@ -320,6 +311,7 @@ impl Launcher {
             .child(
                 ui::icon_button(
                     "sheet-close",
+                    tr("Close"),
                     "cancel-01",
                     36.,
                     18.,
@@ -492,7 +484,7 @@ impl Launcher {
                 .flex()
                 .gap(px(8.))
                 .child(cancel.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.instances.dialog = None;
+                    this.instances.close_dialog();
                     cx.notify();
                 })))
                 .child(if changed {
@@ -559,9 +551,11 @@ impl Launcher {
                     .gap(px(12.))
                     .p(px(12.))
                     .child(cats)
-                    .child(pane),
+                    // Its own bar: a long tab (Installation's two pickers open) shows that it scrolls.
+                    .child(self.sheet_scroll.wrap(pane, &self.theme).flex_1().min_w_0()),
             )
-            .child(foot.border_t_1().border_color(white(0.1)))
+            .child(foot);
+        let sheet = crate::a11y::dialog("instance-sheet", sheet, tr("Edit instance"))
             .with_animation(
                 ElementId::named_usize("sheet-in", 0),
                 motion::eased(motion::POP),
@@ -617,7 +611,7 @@ impl Launcher {
         let t = self.theme;
         let answer = |this: &mut Self, discard: bool, cx: &mut Context<Self>| {
             if discard {
-                this.instances.dialog = None;
+                this.instances.close_dialog();
             } else if let Some(d) = &mut this.instances.dialog {
                 d.discarding = false;
             }
@@ -633,7 +627,8 @@ impl Launcher {
             .justify_center()
             .bg(ui::scrim().opacity(0.4))
             .occlude()
-            .child(
+            .child(crate::a11y::dialog(
+                "discard-prompt",
                 ui::dialog_plate(radius::MODAL)
                     .id("discard-prompt")
                     .occlude()
@@ -679,7 +674,8 @@ impl Launcher {
                                     })),
                             ),
                     ),
-            )
+                tr("Discard your changes?"),
+            ))
     }
 
     /// General's rows: a copy, a desktop shortcut and the folder.
@@ -866,7 +862,7 @@ impl Launcher {
         )
     }
 
-    /// General's danger zone: delete the instance (to the Trash), asked once more. Horizon's own
+    /// General's danger zone: delete the instance (to the Trash), asked once more. KNG Client's own
     /// instance, the game's home, has none.
     fn sheet_danger(&mut self, editing: &Instance, cx: &mut Context<Self>) -> Option<Div> {
         let delete = self.delete_button(editing, cx)?;
@@ -878,8 +874,6 @@ impl Launcher {
                 .mt(px(4.))
                 .p(px(14.))
                 .rounded(px(12.))
-                .border_1()
-                .border_color(danger.opacity(0.3))
                 .bg(danger.opacity(0.05))
                 .child(
                     div()
@@ -893,13 +887,22 @@ impl Launcher {
                                 .flex_1()
                                 .min_w_0()
                                 .child(
-                                    ui::text(14.5, FontWeight::SEMIBOLD, ink::FULL)
-                                        .child(tr("Delete this instance")),
+                                    ui::text(14.5, FontWeight::SEMIBOLD, ink::FULL).child(
+                                        if editing.kind == InstanceKind::Default {
+                                            tr("Remove this instance")
+                                        } else {
+                                            tr("Delete this instance")
+                                        },
+                                    ),
                                 )
                                 .child(
-                                    ui::text(13., FontWeight::NORMAL, ink::NOTE).mt(px(2.)).child(
-                                        tr("Its mods, settings and worlds go to the Trash. Back up worlds you want to keep first."),
-                                    ),
+                                    ui::text(13., FontWeight::NORMAL, ink::NOTE)
+                                        .mt(px(2.))
+                                        .child(if editing.kind == InstanceKind::Default {
+                                            tr("Takes it off the launcher's list. Its worlds, mods and settings stay on disk.")
+                                        } else {
+                                            tr("Its mods, settings and worlds go to the Trash. Back up worlds you want to keep first.")
+                                        }),
                                 ),
                         )
                         .child(delete),
@@ -916,8 +919,8 @@ impl Launcher {
         }
         let source = from.clone();
         let task = cx.background_spawn(async move {
-            let made = instances::create(&name, Some(&from))?;
-            instances::edit(&made.id, |m| m.name = Some(name))
+            let made = instances::create(&name, Some(&instances::find_id(&from)?))?;
+            instances::edit_id(&made.id, |m| m.name = Some(name))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -945,7 +948,7 @@ impl Launcher {
                                 }
                             }
                             _ => {
-                                this.instances.dialog = None;
+                                this.instances.close_dialog();
                                 this.select_instance(&instance);
                             }
                         }
@@ -984,7 +987,7 @@ mod tests {
             icon: None,
             group: None,
             version: None,
-            channel: Channel::Stable,
+            held: Default::default(),
             native_profile: Default::default(),
             played: Default::default(),
             last_played: None,
@@ -999,7 +1002,7 @@ mod tests {
             group: String::new(),
             icon: None,
             picture: false,
-            horizon: Some((None, Channel::Stable)),
+            pin: saved.version.clone(),
             plays: Plays::Horizon,
             java: (String::new(), (String::new(), String::new())),
             hooks: None,
@@ -1047,16 +1050,15 @@ mod tests {
         let general = SheetTab::General;
         let installation = SheetTab::Installation;
         type Edit = (fn(&mut Draft), SheetTab);
-        let edits: [Edit; 8] = [
+        let edits: [Edit; 7] = [
             (|d| d.name = "Renamed".into(), general),
             (|d| d.group = "Friends".into(), general),
             (|d| d.icon = Some(Icon::Colour("#6b4bff".into())), general),
             (|d| d.picture = true, general),
             (
-                |d| d.horizon = Some((Some("nightly-2026-11-13-aaaaaaa".into()), Channel::Stable)),
+                |d| d.pin = Some("nightly-2026-11-13-aaaaaaa".into()),
                 installation,
             ),
-            (|d| d.horizon = Some((None, Channel::Nightly)), installation),
             // The Hooks section was opened and a command typed.
             (
                 |d| {

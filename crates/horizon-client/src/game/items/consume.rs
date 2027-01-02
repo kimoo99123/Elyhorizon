@@ -73,8 +73,10 @@ impl Game<'_> {
         // FoodProperties.onConsume, the player's one ConsumableListener.
         if let Some((nutrition, saturation)) = horizon_client::item_sync::food(stack, info.food) {
             let at = self.feet();
-            let pitch = self.world.random.triangle_float(1.0, 0.4);
-            self.audio.play(&consumable.sound, at, 1.0, pitch);
+            if let Some(sound) = &consumable.sound {
+                let pitch = self.world.random.triangle_float(1.0, 0.4);
+                self.audio.play(sound, at, 1.0, pitch);
+            }
             if let Some(p) = self.player.as_mut() {
                 // FoodData.eat(nutrition, saturation)
                 let food = &mut p.health.food;
@@ -115,29 +117,40 @@ impl Game<'_> {
         // (ServerPlayer.handleExtraItemsCreatedOnUse) or a drop.
         self.consume_held();
         let remainder = horizon_client::item_sync::use_remainder(stack, info.use_remainder.clone());
-        self.apply_use_remainder(remainder.as_deref(), stack.count);
+        self.apply_use_remainder(remainder, stack.count);
     }
     /// `ItemStack.applyAfterUseComponentSideEffects` uses the stack captured
     /// before the item handler, even when that handler changes the hand.
     pub(super) fn apply_after_use_components(&mut self, stack: &ItemStack) {
+        self.give_use_remainder(stack);
+        self.apply_use_cooldown(stack);
+    }
+    /// `Mob.usePlayerItem`: the held item is used up on a mob and its container comes back.
+    pub(super) fn use_player_item(&mut self) {
+        if let Some(stack) = self.held().cloned() {
+            self.consume_held();
+            self.give_use_remainder(&stack);
+        }
+    }
+    /// The `use_remainder` of `stack`, the held one as it was before its use.
+    pub(super) fn give_use_remainder(&mut self, stack: &ItemStack) {
         let remainder = self
             .items()
             .get(&stack.item)
             .and_then(|info| info.use_remainder.clone());
         let remainder = horizon_client::item_sync::use_remainder(stack, remainder);
-        self.apply_use_remainder(remainder.as_deref(), stack.count);
-        self.apply_use_cooldown(stack);
+        self.apply_use_remainder(remainder, stack.count);
     }
-    fn apply_use_remainder(&mut self, remainder: Option<&str>, count_before: u32) {
+    fn apply_use_remainder(&mut self, remainder: Option<ItemStack>, count_before: u32) {
         if self.creative || self.held().map_or(0, |stack| stack.count) >= count_before {
             return;
         }
         if let Some(remainder) = remainder {
-            let remainder = ItemStack::new(remainder, 1);
             if self.held().is_none() {
                 *self.held_mut() = Some(remainder);
-            } else if let Some(rest) = self.add_stack_to_inventory(remainder) {
-                self.player_drop(rest);
+            } else {
+                // ServerPlayer.handleExtraItemsCreatedOnUse: not a drop of the player's own.
+                self.add_or_drop(remainder);
             }
         }
     }
@@ -178,13 +191,8 @@ impl Game<'_> {
         let remainder = self
             .items()
             .get(&decision.stack.item)
-            .and_then(|info| info.use_remainder.as_deref())
-            .map(std::sync::Arc::<str>::from);
-        let remainder = horizon_client::item_sync::use_remainder(
-            &decision.stack,
-            remainder.map(|value| value.to_string()),
-        )
-        .map(std::sync::Arc::<str>::from);
+            .and_then(|info| info.use_remainder.clone());
+        let remainder = horizon_client::item_sync::use_remainder(&decision.stack, remainder);
         let dim = self.dim;
         let consumed = std::cell::OnceCell::new();
         let result: Result<bool, ()> = mod_api::run_transaction(self, |game, _| {
@@ -491,11 +499,8 @@ impl EmissionWorld for Emitter<'_, '_> {
         self.0.eat_particles(&stack, count.max(0) as u32);
         Ok(())
     }
-    fn overrides_consume_sound(&self) -> bool {
-        false
-    }
-    fn consume_sound(&mut self, _: ItemStack) -> Result<String, Infallible> {
-        unreachable!("players play the consumable's own sound")
+    fn consume_sound_override(&mut self, _: ItemStack) -> Result<Option<String>, Infallible> {
+        Ok(None)
     }
     /// `Player.playSound`: at the player's position, for everyone but the
     /// player, whose own client plays it (`level.playSound(player, ...)`):
@@ -1098,11 +1103,11 @@ mod fox_consumption_hook_tests {
                     let mut expected_random = actor.random.clone();
                     // Independent Java Random state-advance budget before the
                     // teleport: emitParticlesAndSounds spends 1 boolean plus
-                    // 3 floats for sound, 16 crumbs spend 4 floats each, and
-                    // FoodProperties' sound triangle spends 2 floats: 70
+                    // 2 floats for sound, 16 crumbs spend 4 floats each, and
+                    // FoodProperties' sound triangle spends 2 floats: 69
                     // advances total. Discarded nextFloat advances the same
                     // 48-bit LCG state once, without copying emission logic.
-                    for _ in 0..70 {
+                    for _ in 0..69 {
                         expected_random.next_float();
                     }
                     // The first teleport attempt consumes three doubles

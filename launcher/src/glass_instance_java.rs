@@ -155,7 +155,11 @@ impl Launcher {
         section(
             tr("Minecraft version").into(),
             Some(filters),
-            div().flex().flex_col().child(field).child(list),
+            div()
+                .flex()
+                .flex_col()
+                .child(field)
+                .child(crate::pad_nav::viewport_scope(list)),
         )
     }
 
@@ -209,7 +213,7 @@ impl Launcher {
         )
     }
 
-    /// What the dialog has `editing` play: Horizon, or a Java game with its loader. The loader
+    /// What the dialog has `editing` play: KNG Client, or a Java game with its loader. The loader
     /// keeps its version while its kind and Minecraft stay; a new one's (empty here) is the
     /// newest stable, asked of its service on Save.
     pub(super) fn draft_plays(&self, editing: &Instance) -> Option<Plays> {

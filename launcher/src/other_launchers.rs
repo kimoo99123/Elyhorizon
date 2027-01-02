@@ -61,7 +61,7 @@ pub struct Found {
     pub launcher: &'static str,
     pub name: String,
     /// The Minecraft version: an id (`1.21.1`), `latest` or `latest-snapshot`; none when the
-    /// launcher keeps it where Horizon doesn't read.
+    /// launcher keeps it where KNG Client doesn't read.
     pub minecraft: Option<String>,
     pub loader: Option<Loader>,
     /// Its game folder: saves, mods, packs, options.
@@ -392,7 +392,7 @@ fn child_holds(dir: &Path, file: &str) -> bool {
 
 /// `found` with the Minecraft version and loader its CurseForge instance records
 /// (`minecraftinstance.json`, else `manifest.json`). An instance that records neither, or a
-/// loader Horizon doesn't name, keeps none.
+/// loader KNG Client doesn't name, keeps none.
 fn with_curseforge_target(mut found: Found) -> Found {
     let Some((minecraft, loader, version)) =
         horizon_port_pack::import::curseforge_instance_target(&found.game)
@@ -603,43 +603,92 @@ pub fn copy_game(found: &Found, to: &Path) -> std::io::Result<()> {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             crate::i18n::trf(
-                "{path} has an unfinished mod install: open that instance in Horizon once so it recovers, then import it again.",
+                "{path} has an unfinished mod install: open that instance in KNG Client once so it recovers, then import it again.",
                 &[("path", &found.game.display().to_string())],
             ),
         ));
     }
     fs::create_dir_all(to)?;
-    let Ok(entries) = fs::read_dir(&found.game) else {
-        return Ok(());
+    let entries = match fs::read_dir(&found.game) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
     };
     let target = fs::canonicalize(to)?;
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
+        let saves = named(&entry, "saves")?;
         let wanted = if found.shared {
-            SHARED.contains(&name.as_ref())
+            let mut wanted = saves || SHARED.contains(&name.as_ref());
+            for shared in SHARED {
+                if wanted {
+                    break;
+                }
+                if shared != "saves" && name.eq_ignore_ascii_case(shared) {
+                    let kind = entry.file_type()?;
+                    wanted = (kind.is_file() || kind.is_dir()) && named(&entry, shared)?;
+                }
+            }
+            wanted
         } else {
             !SKIPPED.contains(&name.as_ref())
         };
         if !wanted {
             continue;
         }
+        let path = entry.path();
         copy_entry(
-            &entry.path(),
+            &path,
             &to.join(name.as_ref()),
             entry.file_type()?,
             &target,
+            saves.then_some(path.as_path()),
         )?;
     }
     Ok(())
+}
+
+/// A case-insensitive volume can list `saves` as `Saves`. On a case-sensitive
+/// volume both may exist, so check that the lookup finds this very entry.
+fn named(entry: &fs::DirEntry, name: &str) -> std::io::Result<bool> {
+    let actual = entry.file_name();
+    if actual == name {
+        return Ok(true);
+    }
+    if !actual.eq_ignore_ascii_case(std::ffi::OsStr::new(name)) || entry.file_type()?.is_symlink() {
+        return Ok(false);
+    }
+    let path = entry.path();
+    // On Unix same-file opens the entries for reading, which is not needed
+    // to compare identities and can fail on unreadable entries or block on a pipe.
+    #[cfg(unix)]
+    let same = fs::metadata(&path).and_then(|actual| {
+        use std::os::unix::fs::MetadataExt;
+        let canonical = fs::metadata(path.with_file_name(name))?;
+        Ok((actual.dev(), actual.ino()) == (canonical.dev(), canonical.ino()))
+    });
+    #[cfg(not(unix))]
+    let same = same_file::is_same_file(&path, path.with_file_name(name));
+
+    match same {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        result => result,
+    }
 }
 
 /// Copies one file or folder of another launcher's instance. A link is left out: the folder may
 /// come from an archive, and a link in it could carry a file of the player's from elsewhere
 /// into the new instance (and from there into an export). A folder holding `target`, the new
 /// instance's folder, is left out too: copying it would copy what it copies, without end.
-fn copy_entry(from: &Path, to: &Path, kind: fs::FileType, target: &Path) -> std::io::Result<()> {
+fn copy_entry(
+    from: &Path,
+    to: &Path,
+    kind: fs::FileType,
+    target: &Path,
+    saves: Option<&Path>,
+) -> std::io::Result<()> {
     if kind.is_symlink() {
         return Ok(());
     }
@@ -647,14 +696,25 @@ fn copy_entry(from: &Path, to: &Path, kind: fs::FileType, target: &Path) -> std:
         if fs::canonicalize(from).is_ok_and(|from| target.starts_with(from)) {
             return Ok(());
         }
+        let world = saves.is_some_and(|dir| from.parent() == Some(dir));
+        let _lock = if world {
+            crate::worlds::lock_existing_world(from)
+                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", from.display())))?
+        } else {
+            None
+        };
         fs::create_dir_all(to)?;
         for entry in fs::read_dir(from)? {
             let entry = entry?;
+            if world && named(&entry, crate::worlds::LOCK)? {
+                continue;
+            }
             copy_entry(
                 &entry.path(),
                 &to.join(entry.file_name()),
                 entry.file_type()?,
                 target,
+                saves,
             )?;
         }
     } else {
@@ -663,7 +723,7 @@ fn copy_entry(from: &Path, to: &Path, kind: fs::FileType, target: &Path) -> std:
     Ok(())
 }
 
-/// The loader `found` runs, at the same version, when Horizon installs it ([`loaders::Kind`]).
+/// The loader `found` runs, at the same version, when KNG Client installs it ([`loaders::Kind`]).
 pub fn loader(found: &Found) -> Option<loaders::Loader> {
     let l = found.loader.as_ref()?;
     Some(loaders::Loader {
@@ -673,7 +733,7 @@ pub fn loader(found: &Found) -> Option<loaders::Loader> {
 }
 
 /// A new Java instance named `name` playing what `found` plays (or `minecraft`, the version the
-/// player names), with its loader when Horizon installs it ([`loader`]) and a copy of its game
+/// player names), with its loader when KNG Client installs it ([`loader`]) and a copy of its game
 /// folder.
 pub fn import(found: &Found, name: &str, minecraft: Option<&str>) -> Result<Instance, String> {
     let Some(minecraft) = minecraft.or(found.minecraft.as_deref()) else {
@@ -686,11 +746,11 @@ pub fn import(found: &Found, name: &str, minecraft: Option<&str>) -> Result<Inst
     let version = versions.find(minecraft)?.id.clone();
     let instance = instances::create_java(name, &version)?;
     if let Err(e) = copy_game(found, &instance.home) {
-        let _ = instances::delete(&instance.id);
+        let _ = instances::delete_id_with_selection(&instance.id);
         return Err(format!("Could not copy {}: {e}", found.game.display()));
     }
     match loader(found) {
-        Some(l) => instances::edit(&instance.id, |m| {
+        Some(l) => instances::edit_id(&instance.id, |m| {
             m.java.get_or_insert_with(Default::default).loader = Some(l)
         }),
         None => Ok(instance),

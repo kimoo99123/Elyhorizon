@@ -23,15 +23,14 @@ pub(super) fn prepare_renderer_textures(
 }
 
 /// Upload pack textures and create the renderer on the window's device.
-pub(super) fn build_renderer(
-    window: Arc<Window>,
+pub(super) fn build_renderer<'a>(
+    window: impl Into<horizon_client::gfx::RendererWindow<'a>>,
     offscreen: bool,
     pack: &PackResources,
     gui: &UiResources,
     previous: Option<&Renderer>,
     prepared: Option<horizon_client::gfx::PreparedTextures>,
     api: horizon_client::graphics::GraphicsApi,
-    translucent_batching: bool,
     vsync: bool,
     // HDR picks the frame, with what the window's display reported to the
     // renderer before (`display`, `Renderer::new`).
@@ -51,96 +50,98 @@ pub(super) fn build_renderer(
     // over to the game.
     atlas.font.reset_cache();
     // Made here when the worker did not: the renderer's own fallback has no LabPBR maps.
-    let prepared = Some(prepared.unwrap_or_else(|| prepare_renderer_textures(pack)));
-    let atlas_pixels = atlas.pixels();
-    let mut renderer = pollster::block_on(Renderer::new(
-        window,
-        offscreen,
-        &assets.pixels.get(),
-        assets.sprite_size,
-        assets.sprite_minimum_size,
-        assets.texture_layers,
-        &assets.sprite_mips,
-        &assets.animations,
-        (&atlas_pixels, atlas.width, atlas.height),
-        (&atlas.glint.0, atlas.glint.1, atlas.glint.2),
-        (
-            &atlas.glint_armor.0,
-            atlas.glint_armor.1,
-            atlas.glint_armor.2,
-        ),
-        (&pack.forcefield.2, pack.forcefield.0),
-        gui.panorama.clone(),
-        prepared,
-        previous,
-        api,
-        translucent_batching,
-        (shader_pack.draws_flat, shader_pack.starts_wide),
-        settings,
-        shader_pack.frame(),
-        display,
-    ))?;
-    let (prepared_vertices, prepared_ranges) =
-        native_block_entity_draw::StandaloneGeometry::new(pack, gui).prepared_upload();
-    renderer.install_prepared_models(
-        pack.render.generation,
-        &prepared_vertices,
-        prepared_ranges,
-    )?;
-    // The loading renderer may have been built before the saved graphics settings were
-    // adopted. Configure the world swapchain before its first gameplay frame instead of
-    // waiting for `Game::apply_settings` after the handoff.
-    renderer.set_present_mode(vsync, settings.present_mode);
-    renderer.hud.sprite_animations = atlas
-        .sprite_animations
-        .iter()
-        .map(|(rect, animation)| (*rect, animation.clone(), (usize::MAX, 0, 0)))
-        .collect();
-    renderer
-        .hud
-        .set_text_shaders(&renderer.device, &atlas.text_shaders);
-    renderer
-        .hud
-        .set_gui_shader(&renderer.device, atlas.gui_shader.as_deref());
-    renderer
-        .hud
-        .set_blit_shader(&renderer.device, atlas.blit_shader.as_deref());
-    pack.item_renderer
-        .prepare_glint_atlas(renderer.device.limits().max_texture_dimension_2d, filtering)?;
-    renderer.set_lines_shader(atlas.lines_shader.as_deref());
-    renderer.set_world_text_shaders(&atlas.text_shaders);
-    renderer.set_sky_shaders(
-        atlas.sky_shader.as_deref(),
-        atlas.stars_shader.as_deref(),
-        atlas.sunrise_shader.as_deref(),
-    );
-    renderer.set_lightmap_shader(atlas.lightmap_shader.as_deref());
-    renderer.set_custom_sky(&*pack.custom_sky);
-    renderer.set_shared_material_maps(&atlas.material_maps);
-    let cit_glints = pack.item_renderer.cit.as_ref().map(|c| &c.glint_textures);
-    renderer
-        .hud
-        .set_cit_glints(&renderer.device, &renderer.queue, cit_glints);
-    // Last, so a renderer that fails before this marks none of the pack's pipelines invalid.
-    // Textured pipelines' sprites are looked up in the atlas the renderer was built with.
-    renderer.build_mod_pipelines(&pack.render.mod_pipelines, &|name| {
-        let r = atlas.sprites.get(name)?;
-        Some([r.u0, r.v0, r.u1, r.v1])
-    })?;
-    // After the last fallible step: the item renderer is shared with the renderer this one
-    // replaces, so a failed build must leave its GUI item state alone.
-    let model_lights = horizon_client::item_render::gui::items_flat_lights();
-    let block_lights = horizon_client::item_render::gui::items_3d_lights();
-    pack.item_renderer.install_core_gui(|sheet| {
-        renderer.set_core_model_shaders(
-            atlas,
-            sheet,
-            [
-                [model_lights.0, model_lights.1],
-                [block_lights.0, block_lights.1],
-            ],
-        )
-    });
+    let prepared = prepared.unwrap_or_else(|| prepare_renderer_textures(pack));
+    let atlas_pixels = if prepared.has_atlas() {
+        std::borrow::Cow::Borrowed(&[][..])
+    } else {
+        atlas.pixels()
+    };
+    let make = || -> Result<_> {
+        let mut renderer = pollster::block_on(Renderer::new(
+            window,
+            offscreen,
+            &assets.pixels.get(),
+            assets.sprite_size,
+            assets.sprite_minimum_size,
+            assets.texture_layers,
+            &assets.sprite_mips,
+            &assets.animations,
+            (&atlas_pixels, atlas.width, atlas.height),
+            (&atlas.glint.0, atlas.glint.1, atlas.glint.2),
+            (
+                &atlas.glint_armor.0,
+                atlas.glint_armor.1,
+                atlas.glint_armor.2,
+            ),
+            (&pack.forcefield.2, pack.forcefield.0),
+            gui.panorama.clone(),
+            Some(prepared),
+            previous,
+            api,
+            (shader_pack.draws_flat, shader_pack.starts_wide),
+            settings,
+            shader_pack.frame(),
+            display,
+        ))?;
+        let (prepared_vertices, prepared_ranges) =
+            native_block_entity_draw::StandaloneGeometry::new(pack, gui).prepared_upload();
+        renderer.install_prepared_models(
+            pack.render.generation,
+            &prepared_vertices,
+            prepared_ranges,
+        )?;
+        // The loading renderer may have been built before the saved graphics settings were
+        // adopted. Configure the world swapchain before its first gameplay frame instead of
+        // waiting for `Game::apply_settings` after the handoff.
+        renderer.set_present_mode(vsync, settings.present_mode);
+        renderer.hud.install_atlas(&renderer.device, atlas);
+        pack.item_renderer
+            .prepare_glint_atlas(renderer.device.limits().max_texture_dimension_2d, filtering)?;
+        renderer.set_lines_shader(atlas.lines_shader.as_deref());
+        renderer.set_world_text_shaders(&atlas.text_shaders);
+        renderer.set_sky_shaders(
+            atlas.sky_shader.as_deref(),
+            atlas.stars_shader.as_deref(),
+            atlas.sunrise_shader.as_deref(),
+        );
+        renderer.set_water_shader(atlas.water_shader.as_deref(), atlas);
+        renderer.set_weather_streaks(atlas);
+        renderer.set_lightmap_shader(atlas.lightmap_shader.as_deref());
+        renderer.set_light_palettes(assets.lightmaps.clone());
+        renderer.set_custom_sky(&*pack.custom_sky);
+        renderer.set_shared_material_maps(&atlas.material_maps);
+        let cit_glints = pack.item_renderer.cit.as_ref().map(|c| &c.glint_textures);
+        renderer
+            .hud
+            .set_cit_glints(&renderer.device, &renderer.queue, cit_glints);
+        // Textured pipelines' sprites are looked up in the atlas the renderer was built with.
+        let pipelines = renderer.build_mod_pipelines(&pack.render.mod_pipelines, &|name| {
+            let r = atlas.sprites.get(name)?;
+            Some([r.u0, r.v0, r.u1, r.v1])
+        })?;
+        let model_lights = horizon_client::item_render::gui::items_flat_lights();
+        let block_lights = horizon_client::item_render::gui::items_3d_lights();
+        let sprites = pack.item_renderer.prepare_core_gui(atlas, |sheets| {
+            renderer.set_core_model_shaders(
+                atlas,
+                sheets,
+                [
+                    [model_lights.0, model_lights.1],
+                    [block_lights.0, block_lights.1],
+                ],
+            )
+        });
+        #[cfg(test)]
+        super::shader_pack_looks_tests::last_upload(&renderer.device);
+        Ok((renderer, pipelines, sprites))
+    };
+    let (renderer, pipelines, sprites) = match previous {
+        Some(drawing) => drawing.replacement(make)?,
+        None => make()?,
+    };
+    // The old renderer shares both with us and keeps drawing if the device refused any upload.
+    pipelines.publish();
+    pack.item_renderer.install_core_gui(sprites);
     Ok(renderer)
 }
 
@@ -148,7 +149,7 @@ pub(super) fn build_renderer(
 /// pack's GUI atlas is ready) over one opaque white block-sprite layer, an
 /// empty border texture and the title panorama once the menu bundle is ready.
 pub(super) fn loading_renderer(
-    window: Arc<Window>,
+    window: horizon_client::gfx::RendererWindow<'_>,
     offscreen: bool,
     atlas: Option<&horizon_client::hud::HudAtlas>,
     panorama: Option<&Arc<horizon_client::gfx::panorama::Faces>>,
@@ -194,26 +195,17 @@ pub(super) fn loading_renderer(
         None,
         previous,
         api,
-        // It draws no terrain.
-        false,
         (false, false),
         // An 8-bit frame, which HDR output takes as well: HDR off until the settings apply.
         &horizon_client::graphics::Graphics {
             ray_tracing,
             ..Default::default()
         },
-        horizon_client::gfx::FrameRequest {
-            ray_tracing: rays,
-            ..Default::default()
-        },
+        horizon_client::gfx::FrameRequest::new().with_ray_tracing(rays),
         previous.map(|r| r.display_reading()).unwrap_or_default(),
     ))?;
     if let Some(atlas) = atlas {
-        renderer.hud.sprite_animations = atlas
-            .sprite_animations
-            .iter()
-            .map(|(rect, animation)| (*rect, animation.clone(), (usize::MAX, 0, 0)))
-            .collect();
+        renderer.hud.install_atlas(&renderer.device, atlas);
     }
     Ok(renderer)
 }
@@ -232,10 +224,12 @@ pub(super) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
         bob: glam::Mat4::IDENTITY,
         spin: glam::Mat4::IDENTITY,
         sky: horizon_client::environment::Sky::default(),
+        celestial_visibility: Default::default(),
         shadow_scene_revision: (0, 0),
         shadow_cache: false,
         distance: 12.0,
         detail_distance: 12.0,
+        world_warp: None,
         depth_far: 1000.0,
         underwater: false,
         water_plane: None,
@@ -254,7 +248,7 @@ pub(super) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
         outline: Vec::new(),
         outline_after_terrain: false,
         outline_high_contrast: false,
-        pvp: Default::default(),
+        look: Default::default(),
         debug_lines: &[],
         debug_lines_on_top: &[],
         debug_crosshair: &[],
@@ -266,6 +260,7 @@ pub(super) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
         static_block_entities: &[],
         visible_static_block_entity_sections: &[],
         static_block_entity_stats: Default::default(),
+        still_skulls: None,
         entity_motion: &[],
         entity_motion_posed: &[],
         entity_spans: &[],
@@ -307,7 +302,6 @@ pub(super) fn loading_frame(hud: &HudBatch) -> Frame<'_> {
 /// options, packs, mods, control socket, benchmark and world selection the
 /// old `run` did after loading. `None` means a harness or dedicated run
 /// finished here instead.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn start_game<'a>(
     res: &'a Arc<Resources>,
     pack: PackResources,
@@ -328,6 +322,7 @@ pub(super) fn start_game<'a>(
         Some(settings) => settings,
         None => Settings::load(&Game::options_path()),
     };
+    settings.leaf_culling_support = Some(pack.leaf_culling.clone());
     if let Some(d) = options.distance_override {
         settings.render_distance = d;
     }
@@ -335,13 +330,14 @@ pub(super) fn start_game<'a>(
     // here, from the same entity-model document the rest worker read.
     let prepared = match prepared {
         Some(prepared) => Some(prepared),
-        None => Some(GameCpuResources::load(
+        None => Some(GameCpuResources::load_for_side(
             &horizon_assets::resource_source::ResourceRoot::new(
                 options.resources.clone(),
                 packs::cache_dir(),
                 pack.source.clone(),
             ),
             entity_models.as_deref(),
+            options.execution_role.is_logical_server(),
         )?),
     };
     let mut game = Game::new(res, pack, gui, options, settings, audio, prepared)?;
@@ -352,7 +348,7 @@ pub(super) fn start_game<'a>(
     if pack_error.is_some() {
         // Minecraft.clearResourcePacksOnError: the selection is cleared and
         // saved, so the next launch starts without the packs.
-        game.settings.resource_packs.clear();
+        game.settings.set_resource_packs(Vec::new());
         game.settings.save(&Game::options_path());
     }
     if game.options.benchmark.is_some() {
@@ -409,8 +405,16 @@ pub(super) fn start_game<'a>(
         game.run_boat_rider_fixture(std::path::Path::new(&directory))?;
         return Ok(None);
     }
+    if let Some(directory) = std::env::var_os("HORIZON_DISPLAY_MOTION_FIXTURE") {
+        game.run_display_motion_fixture(std::path::Path::new(&directory))?;
+        return Ok(None);
+    }
     if let Some(directory) = std::env::var_os("HORIZON_BOAT_AUTHORITY_FIXTURE") {
         game.run_boat_authority_fixture(std::path::Path::new(&directory))?;
+        return Ok(None);
+    }
+    if let Some(directory) = std::env::var_os("HORIZON_ENTITY_GLOWING_TAG_FIXTURE") {
+        game.run_glowing_tag_fixture(std::path::Path::new(&directory))?;
         return Ok(None);
     }
     if let Ok(spec) = std::env::var("HORIZON_SCREEN_BUILD_FIXTURE") {
@@ -432,6 +436,14 @@ pub(super) fn start_game<'a>(
     if game.options.execution_role == execution_role::ExecutionRole::DedicatedServer {
         let result = game.run_dedicated();
         game.native_game_shutting_down();
+        horizon_client::spans::startup::mark("stop.server_done");
+        // Everything is saved and only the exit is left: dropping the game still runs
+        // every destructor, but freeing its gigabytes first is wasted time. A failed
+        // stop keeps the ordinary teardown.
+        #[cfg(target_os = "linux")]
+        if result.is_ok() {
+            horizon_threads::heap_sample::stop_freeing();
+        }
         result?;
         return Ok(None);
     }
@@ -442,6 +454,7 @@ pub(super) fn start_game<'a>(
     game.publish_initial_client_models()?;
     // Finish Setup -> Config -> World before any screen, connection, input or tick hooks.
     game.native_configs_client_start();
+    game.refresh_creative_catalog();
     // After the World phase: the Host bridge refuses add_particle during Setup, as for a mod.
     if let Some(directory) = std::env::var_os("HORIZON_NATIVE_CLIENT_PARTICLES_FIXTURE") {
         game.run_native_client_particles_fixture(std::path::Path::new(&directory))?;
@@ -450,6 +463,15 @@ pub(super) fn start_game<'a>(
     if let Some(error) = pack_error {
         game.open_options_at(true, horizon_client::options_ui::Page::Packs);
         game.ui.options.resource_error = Some(error);
+    } else if !game.mods.content_refused.lock().unwrap().is_empty()
+        && horizon_client::options_ui::HORIZON_EXTRAS.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        // A content mod was refused at load: the Mods page says which and why, as a pack's
+        // failure opens the Packs page.
+        game.open_options_at(true, horizon_client::options_ui::Page::Mods);
+    }
+    if game.options.agent_session.is_some() {
+        game.check_session_packages()?;
     }
     match game.options.world.clone() {
         _ if game.options.server.is_some() => {
@@ -477,7 +499,7 @@ pub(super) fn start_game<'a>(
                     game.command_harness_scheduled_tick_range = true;
                 }
                 // Headless, but with the same server and memory connection as play.
-                game.open_integrated(&folder, None, Some(seed), creative, None)?;
+                game.open_integrated(&folder, None, seed, creative, None)?;
             } else {
                 // Start after the window is handed over, so --world uses the
                 // same responsive initialization path as the title screen.
@@ -488,7 +510,7 @@ pub(super) fn start_game<'a>(
                 game.pending_entry = Some(PendingWorldEntry::Local {
                     folder,
                     name: None,
-                    seed: Some(seed),
+                    seed,
                     creative,
                     create: None,
                     existing_only: false,

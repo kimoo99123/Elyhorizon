@@ -1,0 +1,542 @@
+// KING CLIENT — v0.5.0 launcher UI
+// Design direction: restrained desktop software, not an esports landing page.
+// The home screen intentionally contains no player model, skin preview, or avatar render.
+
+export global Theme { in-out property <color> accent: #f9c12b; }
+
+component PrimaryButton inherits Rectangle {
+    in property <string> label: "Continue";
+    in property <bool> compact: false;
+    in property <length> text-size: compact ? 13px : 15px;
+    callback clicked();
+    height: compact ? 34px : 42px;
+    background: #1b1206;
+    Rectangle {
+        x: 2px; y: 2px; width: parent.width - 4px; height: parent.height - 4px;
+        background: hit.has-hover ? Theme.accent : Theme.accent;
+        Rectangle { y: 0px; height: 3px; background: Theme.accent.brighter(40%); }
+        Rectangle { y: parent.height - self.height; height: hit.pressed ? 1px : 5px; background: Theme.accent.darker(50%); }
+    }
+    Text { text: root.label; color: #251803; font-size: root.text-size; font-weight: 900; horizontal-alignment: center; vertical-alignment: center; }
+    hit := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+}
+
+component SecondaryButton inherits Rectangle {
+    in property <string> label: "Open";
+    in property <bool> compact: false;
+    callback clicked();
+    height: compact ? 32px : 40px;
+    background: hit.pressed ? #30353d : hit.has-hover ? #292e36 : #20252c;
+    border-width: 1px;
+    border-color: #353b44;
+    border-radius: 0px;
+    animate background { duration: 100ms; }
+    Text {
+        text: root.label;
+        color: #e5e7eb;
+        font-size: root.compact ? 13px : 14px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        clicked => { root.clicked(); }
+    }
+}
+
+component EditionButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected: false;
+    callback clicked();
+    height: 34px;
+    background: root.selected ? Theme.accent.with-alpha(22%) : hit.has-hover ? #272c33 : #1b2026;
+    border-width: 1px;
+    border-color: root.selected ? Theme.accent : #333941;
+    border-radius: 0px;
+    animate background { duration: 110ms; }
+    Text {
+        text: root.label;
+        color: root.selected ? Theme.accent : #b7bdc6;
+        font-size: 13px;
+        font-weight: 650;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    hit := TouchArea {
+        mouse-cursor: pointer;
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        clicked => { root.clicked(); }
+    }
+}
+
+component Choice inherits HorizontalLayout {
+    in property <string> label;
+    in property <[string]> options;
+    in-out property <int> index;
+    callback changed();
+    height: 36px; spacing: 6px;
+    Text { width: 170px; text: root.label; color: #e6e9ed; font-size: 14px; vertical-alignment: center; }
+    for o[i] in root.options: EditionButton { horizontal-stretch: 1; label: o; selected: root.index == i; clicked => { root.index = i; root.changed(); } }
+}
+
+component TabButton inherits Rectangle {
+    in property <string> page;
+    in property <string> label;
+    in property <string> active-page;
+    callback clicked(string);
+    property <bool> on: root.active-page == root.page;
+    width: 116px;
+    background: hit.has-hover ? #ffffff14 : transparent;
+    Text { text: root.label; color: root.on ? Theme.accent : #e1e5ea; font-size: 15px; font-weight: root.on ? 900 : 600; horizontal-alignment: center; vertical-alignment: center; }
+    Rectangle { y: parent.height - self.height; height: 5px; background: root.on ? Theme.accent : transparent; }
+    hit := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(root.page); } }
+}
+
+component PanelHeading inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> trailing: "";
+    spacing: 4px;
+    Text { text: root.title; color: #e8e9eb; font-size: 15px; font-weight: 700; vertical-alignment: center; }
+    Rectangle { horizontal-stretch: 1; }
+    Text { text: root.trailing; color: #8d949e; font-size: 12px; vertical-alignment: center; }
+}
+
+component SettingField inherits Rectangle {
+    in property <string> label;
+    in-out property <string> value;
+    in property <string> note: "";
+    height: 84px;
+    background: #171b21;
+    border-width: 1px;
+    border-color: #303741;
+    border-radius: 0px;
+    VerticalLayout {
+        padding: 9px;
+        spacing: 3px;
+        Text { text: root.label; color: #aeb5bf; font-size: 12px; font-weight: 650; }
+        TextInput {
+            text <=> root.value;
+            color: #edf0f3;
+            font-size: 14px;
+            font-weight: 550;
+            vertical-alignment: center;
+            height: 21px;
+            selection-background-color: Theme.accent.darker(60%);
+        }
+        if root.note != "": Text { text: root.note; color: #78818d; font-size: 11px; }
+    }
+}
+
+component ToggleRow inherits Rectangle {
+    in property <string> label;
+    in property <string> detail;
+    in-out property <bool> enabled;
+    callback toggled();
+    height: 68px;
+    background: #10141ae0;
+    border-width: 1px;
+    border-color: #303741;
+    border-radius: 0px;
+    HorizontalLayout {
+        padding-left: 13px;
+        padding-right: 13px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            spacing: 3px;
+            Text { text: root.label; color: #e7e9ec; font-size: 14px; font-weight: 650; }
+            Text { text: root.detail; color: #8f98a4; font-size: 12px; }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        VerticalLayout { alignment: center; Rectangle {
+            width: 34px; height: 19px; border-radius: 0px;
+            background: root.enabled ? Theme.accent : #3a424c;
+            Rectangle {
+                x: root.enabled ? 17px : 3px; y: 3px; width: 13px; height: 13px;
+                border-radius: 0px;
+                background: root.enabled ? #f2e5cc : #b5bcc5;
+                animate x { duration: 130ms; }
+            }
+        } }
+    }
+    TouchArea {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        clicked => { root.enabled = !root.enabled; root.toggled(); }
+    }
+}
+
+component CosmeticCard inherits Rectangle {
+    in property <string> title;
+    in property <string> kind;
+    in property <string> rarity;
+    in property <string> equipped;
+    in property <image> artwork;
+    callback equip(string);
+    height: 250px;
+    background: #10141ae0;
+    border-width: 1px;
+    border-color: root.equipped == root.title ? Theme.accent : #303741;
+    border-radius: 0px;
+    clip: true;
+    VerticalLayout {
+        spacing: 0px;
+        Image { height: 116px; source: root.artwork; image-fit: cover; }
+        VerticalLayout {
+            padding: 11px;
+            spacing: 5px;
+            HorizontalLayout {
+                Text { text: root.title; color: #edf0f2; font-size: 14px; font-weight: 700; }
+                Rectangle { horizontal-stretch: 1; }
+                Text { text: root.rarity; color: Theme.accent; font-size: 11px; font-weight: 650; }
+            }
+            Text { text: root.kind; color: #929ba6; font-size: 12px; }
+            PrimaryButton { height: 30px; compact: true; label: root.equipped == root.title ? "Equipped" : "Equip"; clicked => { root.equip(root.title); } }
+        }
+    }
+}
+
+export component MainWindow inherits Window {
+    title: "KING CLIENT";
+    preferred-width: 1440px;
+    preferred-height: 900px;
+    min-width: 1080px;
+    min-height: 700px;
+    background: #11151a;
+    default-font-family: "Inter";
+    default-font-size: 15px;
+
+    in-out property <string> active-page: "home";
+    in-out property <string> player-name: "Player";
+    in-out property <int> ram-gb: 4;
+    in-out property <string> game-directory: "./king-client-game";
+    in-out property <string> minecraft-source-directory: "";
+    in-out property <string> prepared-resources-directory: "";
+    in-out property <bool> prepare-busy: false;
+    in-out property <string> prepare-status: "Select your installed Minecraft Java game folder.";
+    in-out property <bool> install-busy: false;
+    in-out property <bool> install-can-cancel: false;
+    in-out property <float> install-progress: 0.0;
+    in-out property <string> install-status: "";
+    in-out property <string> server-address: "";
+    in-out property <[string]> saved-servers: [];
+    in-out property <string> status-message: "Install the native client from Updates to play";
+    in-out property <string> client-version: "";
+    in-out property <string> update-status: "Check for the latest client release.";
+    in-out property <string> update-button-label: "CHECK UPDATES";
+    in-out property <bool> update-available: false;
+    in-out property <bool> update-busy: false;
+    in-out property <string> equipped-cosmetic: "Royal Cape";
+    in-out property <string> selected-edition: "Native Client";
+    in-out property <string> search-query: "";
+    in-out property <bool> mod-keystrokes: true;
+    in-out property <bool> mod-cps: true;
+    in-out property <bool> mod-armor: true;
+    in-out property <bool> mod-potions: false;
+    in-out property <bool> mod-crosshair: false;
+    in-out property <bool> mod-fps: true;
+    in-out property <bool> mod-ping: false;
+    in-out property <bool> mod-coords: false;
+    in-out property <bool> mod-combo: false;
+    in-out property <bool> mod-reach: false;
+    in-out property <bool> mod-speed: false;
+    in-out property <bool> mod-clock: false;
+
+    in-out property <int> theme-index: 0;
+    in-out property <int> background-index: 0;
+    in-out property <int> dim-index: 1;
+    in-out property <int> start-index: 0;
+    in-out property <int> resolution-index: 0;
+    in-out property <bool> fullscreen;
+    in-out property <bool> close-on-launch;
+    in-out property <bool> check-updates-on-start: true;
+    in-out property <string> jvm-args;
+    property <image> backdrop: background-index == 1 ? @image-url("../assets/feature-mountains.png") : background-index == 2 ? @image-url("../assets/feature-river.png") : background-index == 3 ? @image-url("../assets/feature-cabin.png") : @image-url("../assets/home-world.png");
+    callback theme-changed();
+    callback reset-settings();
+    icon: @image-url("../assets/logo.png");
+    callback save-settings();
+    callback create-offline-profile();
+    callback add-server();
+    callback remove-server(string);
+    callback launch-requested();
+    callback check-updates();
+    callback install-update();
+    callback equip-cosmetic(string);
+    callback browse-minecraft-directory();
+    callback browse-resources-directory();
+    callback prepare-resources();
+    callback cancel-install();
+
+    Image { width: 100%; height: 100%; source: root.backdrop; image-fit: cover; }
+    Rectangle { background: #070a0e.with-alpha(root.active-page == "home" ? root.dim-index * 0.18 : 0.82); }
+
+    VerticalLayout {
+        spacing: 0px;
+
+        Rectangle {
+            height: 64px;
+            background: #0b0e12e6;
+            HorizontalLayout {
+                padding-left: 20px; spacing: 4px; alignment: start;
+                Image { width: 34px; source: @image-url("../assets/logo.png"); image-fit: contain; }
+                Text { text: "KING CLIENT"; color: #ffffff; font-size: 19px; font-weight: 900; vertical-alignment: center; }
+                Rectangle { width: 28px; }
+                TabButton { page: "home"; label: "PLAY"; active-page: root.active-page; clicked(page) => { root.active-page = page; } }
+                TabButton { page: "mods"; label: "MODS"; active-page: root.active-page; clicked(page) => { root.active-page = page; } }
+                TabButton { page: "cosmetics"; label: "COSMETICS"; active-page: root.active-page; clicked(page) => { root.active-page = page; } }
+                TabButton { page: "servers"; label: "SERVERS"; active-page: root.active-page; clicked(page) => { root.active-page = page; } }
+                TabButton { page: "accounts"; label: "ACCOUNTS"; active-page: root.active-page; clicked(page) => { root.active-page = page; } }
+                TabButton { page: "settings"; label: "SETTINGS"; active-page: root.active-page; clicked(page) => { root.active-page = page; } }
+            }
+        }
+
+        HorizontalLayout {
+            // Workspace
+            Rectangle {
+                horizontal-stretch: 1;
+                background: transparent;
+
+                if root.active-page == "home": Rectangle {
+                    Text { x: 36px; y: parent.height - 116px; text: "Ready, " + root.player-name + "?"; color: #ffffff; font-size: 46px; font-weight: 900; stroke: #000000aa; stroke-width: 2px; }
+                    Text { x: 38px; y: parent.height - 46px; text: root.client-version == "" ? "King Client native runtime" : "King Client native runtime • " + root.client-version; color: #ffffff; font-size: 15px; stroke: #000000aa; stroke-width: 1px; }
+                    if root.install-busy: Rectangle {
+                        x: 36px; y: 36px; width: parent.width - 72px; height: 108px;
+                        background: #0b0e12ee; border-radius: 10px;
+                        VerticalLayout {
+                            padding: 16px; spacing: 10px;
+                            HorizontalLayout {
+                                spacing: 12px;
+                                Text { horizontal-stretch: 1; text: root.install-status; color: #ffffff; font-size: 14px; font-weight: 650; overflow: elide; vertical-alignment: center; }
+                                if root.install-can-cancel: SecondaryButton { width: 110px; compact: true; label: "CANCEL"; clicked => { root.cancel-install(); } }
+                            }
+                            Rectangle {
+                                height: 10px; border-radius: 5px; background: #1d232b;
+                                if root.install-progress > 0: Rectangle { width: parent.width * root.install-progress; height: parent.height; border-radius: 5px; background: Theme.accent; }
+                            }
+                            Text { text: root.install-progress > 0 ? "Downloading from Mojang… " + round(root.install-progress * 100) + "%" : "Working…"; color: #c2c9d2; font-size: 12px; }
+                        }
+                    }
+                }
+
+                if root.active-page == "mods": VerticalLayout {
+                    padding: 26px; spacing: 13px;
+                    Text { text: "PvP & HUD"; color: #eef0f2; font-size: 24px; font-weight: 750; }
+                    Text { text: "Configure the native client's built-in overlays. Your choices are saved to this profile and applied when you launch."; color: #929ca8; font-size: 13px; }
+                    GridLayout {
+                        spacing: 9px;
+                        Row {
+                            ToggleRow { horizontal-stretch: 1; label: "Keystrokes"; detail: "Movement keys and mouse buttons"; enabled <=> root.mod-keystrokes; toggled => { root.save-settings(); } }
+                            ToggleRow { horizontal-stretch: 1; label: "CPS counter"; detail: "Clicks per second indicator"; enabled <=> root.mod-cps; toggled => { root.save-settings(); } }
+                        }
+                        Row {
+                            ToggleRow { horizontal-stretch: 1; label: "Armor HUD"; detail: "Equipment durability display"; enabled <=> root.mod-armor; toggled => { root.save-settings(); } }
+                            ToggleRow { horizontal-stretch: 1; label: "Potion HUD"; detail: "Active status effects"; enabled <=> root.mod-potions; toggled => { root.save-settings(); } }
+                        }
+                        Row {
+                            ToggleRow { horizontal-stretch: 1; label: "Custom crosshair"; detail: "Store a preferred crosshair style"; enabled <=> root.mod-crosshair; toggled => { root.save-settings(); } }
+                            ToggleRow { horizontal-stretch: 1; label: "FPS display"; detail: "Current frame-rate indicator"; enabled <=> root.mod-fps; toggled => { root.save-settings(); } }
+                        }
+                        Row {
+                            ToggleRow { horizontal-stretch: 1; label: "Ping"; detail: "Your server-reported latency"; enabled <=> root.mod-ping; toggled => { root.save-settings(); } }
+                            ToggleRow { horizontal-stretch: 1; label: "Coordinates"; detail: "Position and facing direction"; enabled <=> root.mod-coords; toggled => { root.save-settings(); } }
+                        }
+                        Row {
+                            ToggleRow { horizontal-stretch: 1; label: "Combo counter"; detail: "Consecutive server-confirmed hits"; enabled <=> root.mod-combo; toggled => { root.save-settings(); } }
+                            ToggleRow { horizontal-stretch: 1; label: "Reach display"; detail: "Distance of your last registered hit"; enabled <=> root.mod-reach; toggled => { root.save-settings(); } }
+                        }
+                        Row {
+                            ToggleRow { horizontal-stretch: 1; label: "Speed"; detail: "Your ground movement speed"; enabled <=> root.mod-speed; toggled => { root.save-settings(); } }
+                            ToggleRow { horizontal-stretch: 1; label: "Clock"; detail: "Local time in your HUD"; enabled <=> root.mod-clock; toggled => { root.save-settings(); } }
+                        }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                    Rectangle {
+                        height: 42px; background: #1a2026; border-width: 1px; border-color: #303741; border-radius: 0px;
+                        Text { text: "Informational HUD only. Server rules still apply; settings can also be edited in-game."; color: #98a1ac; font-size: 12px; vertical-alignment: center; }
+                    }
+                }
+
+                if root.active-page == "cosmetics": VerticalLayout {
+                    padding: 26px; spacing: 13px;
+                    Text { text: "Cosmetics"; color: #eef0f2; font-size: 24px; font-weight: 750; }
+                    Text { text: "Choose a cosmetic for your profile. In-game rendering is a separate integration step."; color: #929ca8; font-size: 13px; }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        CosmeticCard { horizontal-stretch: 1; title: "Royal Cape"; kind: "CAPE"; rarity: "LEGENDARY"; equipped: root.equipped-cosmetic; artwork: @image-url("../assets/feature-mountains.png"); equip(name) => { root.equip-cosmetic(name); } }
+                        CosmeticCard { horizontal-stretch: 1; title: "Crown Aura"; kind: "AURA"; rarity: "EPIC"; equipped: root.equipped-cosmetic; artwork: @image-url("../assets/feature-river.png"); equip(name) => { root.equip-cosmetic(name); } }
+                        CosmeticCard { horizontal-stretch: 1; title: "Gold Trail"; kind: "TRAIL"; rarity: "RARE"; equipped: root.equipped-cosmetic; artwork: @image-url("../assets/feature-cabin.png"); equip(name) => { root.equip-cosmetic(name); } }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                    Text { text: "Equipped: " + root.equipped-cosmetic; color: Theme.accent; font-size: 13px; font-weight: 650; }
+                }
+
+                if root.active-page == "accounts": HorizontalLayout {
+                    alignment: center; padding: 24px;
+                    VerticalLayout {
+                        width: 520px; alignment: center; spacing: 12px;
+                        Image { height: 96px; source: @image-url("../assets/logo.png"); image-fit: contain; }
+                        Text { text: root.player-name; color: #ffffff; font-size: 34px; font-weight: 900; horizontal-alignment: center; overflow: elide; }
+                        Text { text: "Offline profile. Works only on offline-mode servers."; color: #c2c9d2; font-size: 14px; horizontal-alignment: center; }
+                        SettingField { label: "Player name"; value <=> root.player-name; }
+                        PrimaryButton { height: 52px; label: "SAVE PROFILE"; clicked => { root.create-offline-profile(); } }
+                        Text { text: "Microsoft sign-in is not available yet."; color: #aab2bd; font-size: 13px; horizontal-alignment: center; }
+                    }
+                }
+
+                if root.active-page == "servers": VerticalLayout {
+                    padding: 26px; spacing: 12px;
+                    Text { text: "Multiplayer servers"; color: #eef0f2; font-size: 24px; font-weight: 750; }
+                    Text { text: "Save a server address, then press Join. Offline profiles can only join offline-mode servers."; color: #929ca8; font-size: 13px; }
+                    HorizontalLayout {
+                        height: 54px; spacing: 8px;
+                        SettingField { horizontal-stretch: 1; height: 54px; label: "Server address (host[:port])"; value <=> root.server-address; }
+                        PrimaryButton { width: 140px; label: "ADD SERVER"; clicked => { root.add-server(); } }
+                    }
+                    for server in root.saved-servers: HorizontalLayout {
+                        height: 48px; spacing: 8px;
+                        Rectangle {
+                            horizontal-stretch: 1; background: #10141ae0; border-width: 1px; border-color: #303741;
+                            Text { x: 12px; text: server; color: #e7e9ec; font-size: 14px; vertical-alignment: center; }
+                        }
+                        SecondaryButton {
+                            width: 120px; label: "JOIN";
+                            clicked => { root.server-address = server; root.launch-requested(); }
+                        }
+                        SecondaryButton { width: 120px; label: "REMOVE"; clicked => { root.remove-server(server); } }
+                    }
+                    if root.saved-servers.length == 0: Rectangle {
+                        vertical-stretch: 1; background: transparent;
+                        Text { text: "No saved servers yet"; color: #c2c9d2; font-size: 18px; horizontal-alignment: center; vertical-alignment: center; }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                }
+
+                if root.active-page == "settings": VerticalLayout {
+                    padding: 26px; spacing: 10px; alignment: start;
+                    Text { text: "Appearance"; color: #ffffff; font-size: 22px; font-weight: 800; }
+                    Choice { label: "Theme"; options: ["Gold", "Emerald", "Diamond", "Redstone", "Amethyst"]; index <=> root.theme-index; changed => { root.theme-changed(); root.save-settings(); } }
+                    Choice { label: "Background"; options: ["World", "Mountains", "River", "Cabin"]; index <=> root.background-index; changed => { root.save-settings(); } }
+                    Choice { label: "Home dimming"; options: ["Off", "Low", "Medium"]; index <=> root.dim-index; changed => { root.save-settings(); } }
+                    Choice { label: "Open launcher on"; options: ["Play", "Mods", "Settings"]; index <=> root.start-index; changed => { root.save-settings(); } }
+                    Text { text: "Native client launch"; color: #ffffff; font-size: 18px; font-weight: 800; }
+                    Choice { label: "Resolution"; options: ["1280 × 720", "1600 × 900", "1920 × 1080", "2560 × 1440"]; index <=> root.resolution-index; changed => { root.save-settings(); } }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        ToggleRow { horizontal-stretch: 1; height: 54px; label: "Fullscreen"; detail: "Start the game fullscreen"; enabled <=> root.fullscreen; toggled => { root.save-settings(); } }
+                        ToggleRow { horizontal-stretch: 1; height: 54px; label: "Close on launch"; detail: "Close the launcher after Play"; enabled <=> root.close-on-launch; toggled => { root.save-settings(); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text { width: 170px; text: "Memory: " + root.ram-gb + " GB"; color: #e6e9ed; font-size: 14px; vertical-alignment: center; }
+                        SecondaryButton { width: 44px; label: "−"; clicked => { if (root.ram-gb > 2) { root.ram-gb -= 1; root.save-settings(); } } }
+                        SecondaryButton { width: 44px; label: "+"; clicked => { if (root.ram-gb < 32) { root.ram-gb += 1; root.save-settings(); } } }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        SettingField { horizontal-stretch: 1; label: "Player name"; value <=> root.player-name; }
+                        SettingField { horizontal-stretch: 1; label: "Horizon saves/settings folder"; value <=> root.game-directory; }
+                        SettingField { horizontal-stretch: 1; label: "Java arguments"; value <=> root.jvm-args; }
+                    }
+                    Text {
+                        text: "King downloads Minecraft 26.3 from Mojang into this folder when you select PLAY, then prepares Horizon resources locally.";
+                        color: #929ca8; font-size: 12px;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        SettingField { horizontal-stretch: 1; label: "Minecraft Java game folder (source)"; value <=> root.minecraft-source-directory; }
+                        SecondaryButton { width: 120px; label: "BROWSE…"; clicked => { root.browse-minecraft-directory(); } }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        SettingField { horizontal-stretch: 1; label: "Prepared Horizon resources folder (output)"; value <=> root.prepared-resources-directory; }
+                        SecondaryButton { width: 120px; label: "BROWSE…"; clicked => { root.browse-resources-directory(); } }
+                    }
+                    HorizontalLayout {
+                        alignment: start; spacing: 8px;
+                        PrimaryButton {
+                            width: 220px;
+                            label: root.prepare-busy ? "PREPARING…" : "PREPARE HORIZON RESOURCES";
+                            clicked => { if (!root.prepare-busy) { root.prepare-resources(); } }
+                        }
+                        Text { text: root.prepare-status; color: Theme.accent; font-size: 12px; vertical-alignment: center; }
+                    }
+                    Text {
+                        text: "For this client version (26.3), the selected Java folder must already contain its game files. Preparation stays on this computer.";
+                        color: #929ca8; font-size: 12px;
+                    }
+                    HorizontalLayout {
+                        alignment: start; spacing: 8px;
+                        PrimaryButton { width: 160px; label: "Save"; clicked => { root.save-settings(); } }
+                        SecondaryButton { width: 160px; label: "Reset to defaults"; clicked => { root.reset-settings(); } }
+                    }
+                    Text { text: "Client updates"; color: #ffffff; font-size: 18px; font-weight: 800; }
+                    Text {
+                        text: root.client-version == "" ? "Installed version: not installed" : "Installed version: " + root.client-version;
+                        color: #c2c9d2; font-size: 13px;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        ToggleRow {
+                            horizontal-stretch: 1;
+                            height: 54px;
+                            label: "Check at startup";
+                            detail: "Look for a client release when the launcher opens";
+                            enabled <=> root.check-updates-on-start;
+                            toggled => { root.save-settings(); }
+                        }
+                        SecondaryButton {
+                            width: 190px;
+                            label: root.update-busy ? "PLEASE WAIT…" : root.update-button-label;
+                            clicked => {
+                                if (!root.update-busy) {
+                                    if (root.update-available) { root.install-update(); }
+                                    else { root.check-updates(); }
+                                }
+                            }
+                        }
+                    }
+                    Text { text: root.update-status; color: Theme.accent; font-size: 12px; }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 104px;
+            background: #0b0e12f2;
+            Rectangle { y: 0px; height: 3px; background: #000000; }
+            HorizontalLayout {
+                padding: 20px; spacing: 24px;
+                VerticalLayout {
+                    width: 300px; alignment: center; spacing: 4px;
+                    Text { text: root.player-name; color: #ffffff; font-size: 18px; font-weight: 800; overflow: elide; }
+                    Text { text: root.status-message; color: #aab2bd; font-size: 12px; overflow: elide; }
+                    Text { text: root.update-status; color: Theme.accent; font-size: 11px; overflow: elide; }
+                }
+                SecondaryButton {
+                    width: 170px;
+                    label: root.update-busy ? "PLEASE WAIT…" : root.update-button-label;
+                    clicked => {
+                        if (!root.update-busy) {
+                            if (root.update-available) { root.install-update(); }
+                            else { root.check-updates(); }
+                        }
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                PrimaryButton { width: 300px; height: 64px; text-size: 30px; label: "PLAY"; clicked => { root.launch-requested(); } }
+                Rectangle { horizontal-stretch: 1; }
+                VerticalLayout {
+                    width: 270px; alignment: center; spacing: 6px;
+                    HorizontalLayout {
+                        spacing: 4px;
+                        EditionButton { horizontal-stretch: 1; label: "Java"; selected: root.selected-edition == "Java Edition"; clicked => { root.selected-edition = "Java Edition"; root.save-settings(); } }
+                        EditionButton { horizontal-stretch: 1; label: "Native"; selected: root.selected-edition == "Native Client"; clicked => { root.selected-edition = "Native Client"; root.save-settings(); } }
+                    }
+                    Text { text: "Memory: " + root.ram-gb + " GB"; color: #aab2bd; font-size: 12px; horizontal-alignment: right; }
+                }
+            }
+        }
+    }
+}

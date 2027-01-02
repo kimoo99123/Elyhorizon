@@ -52,6 +52,10 @@ the rest:
   drop, the inventory and the hand swap act as they do for the key.
 - Sneak, sprint, attack and use toggle when their toggle option is on: `true` flips them and `false`
   does nothing, as `ToggleKeyMapping.setDown`.
+  `ClientHost::toggle_attack()` and `toggle_use()` read the Toggle Attack and Toggle Use options, and
+  `input_options()` has the sneak and sprint ones, so a mod knows whether its `false` will let go.
+  One case they do not show: while a controller's toggle-sneak holds sneak, `key.sneak` toggles even
+  with Toggle Crouch off, so `false` leaves it down.
 
 With a screen or overlay open, a click is dropped and a press holds nothing. Opening one lets go of every
 mapping a mod holds, as `KeyMapping.releaseAll` does; hold it again once the screen is closed.
@@ -60,8 +64,33 @@ mapping a mod holds, as `KeyMapping.releaseAll` does; hold it again once the scr
 its cancel and swing work the same. `key_mapping_pre` is not asked: it is about physical key and mouse
 button events. `ClientHost::mapping(name)` reads a held mapping as down, whoever holds it.
 
+To check whether the player is physically holding the key or mouse button behind a vanilla mapping—for
+example, to restore held keys when handing control back after `set_mapping_down(k, false)`—use
+`ClientHost::mapping_physical_down(name)`. It follows the player's current binding and ignores toggles,
+conflict context, modifiers, and `set_mapping_down` writes, returning `Ok(None)` for mappings `mapping`
+does not answer for and `Ok(Some(false))` when unbound. `ClientHost::is_key_down(key)` accepts both
+physical key names (`key.keyboard.left.shift`) and mouse button names (`key.mouse.left`, `key.mouse.4`).
+
 The game has no bare swing to add: in 26.3 a swing sends nothing of its own, and the attack mapping
 produces the swing and its packet.
+
+## Reading or changing movement keys without taking over sprint
+
+A `movement_input` listener takes over sprint: a final `sprint == false` holds it off, so even a
+listener that only reads the keys stops double-tap sprint. Listen to `movement_input_v2` instead
+when you don't mean to decide sprinting. Its `sprint` is the sprint key, which the game reads as
+vanilla does, and `hold_sprint_off` (false to start with) stops sprinting for the tick.
+
+```rust,ignore
+// Jump whenever the player walks forward on the ground; sprint is left alone.
+fn movement_input_v2(&self, host: &dyn ClientHost, event: &mut MovementInputV2Event) {
+    if event.forward_key && self.auto_jump(host) {
+        event.jump = true;
+    }
+}
+```
+
+`auto_jump` stands for the mod's own test.
 
 ## Shaping gameplay controller sticks (native)
 
@@ -92,3 +121,11 @@ mod can return `None` on external servers to keep stock movement, or remap which
 flags the stick selects there. External movement still uses full-speed digital directions and the
 ordinary input packets; a stick override cannot enable analog movement or skip square shaping on
 an external server.
+
+## Scrolling and peeking the chat
+
+`ClientSession::client_chat_scroll()` reads how far the chat is scrolled and whether a message came
+since while the chat was focused (its screen open, or peeked); `ClientHost::set_chat_scroll(lines)`
+sets it. `ClientHost::set_chat_peek(true)` lays the chat
+out as the open chat screen does while the player keeps playing, for a hold-to-peek key: turn it
+off again when the key is released.

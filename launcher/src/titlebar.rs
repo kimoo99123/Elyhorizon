@@ -23,7 +23,7 @@ pub fn draws_brand(window: &Window) -> bool {
 
 pub fn options() -> TitlebarOptions {
     TitlebarOptions {
-        title: Some(horizon_launcher::i18n::tr("ELYHorizon").into()),
+        title: Some(horizon_launcher::i18n::tr("KNG Client").into()),
         // macOS and Windows place the GPUI content under the native title bar. Linux uses
         // client-side decorations below, so its title bar is transparent by construction.
         appears_transparent: cfg!(any(target_os = "macos", target_os = "windows")),
@@ -84,7 +84,7 @@ pub fn render(theme: &Theme, window: &Window) -> Option<Div> {
         .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
         .child(mark(16., theme))
         .child(
-            blocks::pixel(13., FontWeight::MEDIUM).child(horizon_launcher::i18n::tr("ELYHorizon")),
+            blocks::pixel(13., FontWeight::MEDIUM).child(horizon_launcher::i18n::tr("KNG Client")),
         );
 
     let mut bar = div()
@@ -98,8 +98,6 @@ pub fn render(theme: &Theme, window: &Window) -> Option<Div> {
         })
         .when(!theme.glass, |bar| bar.bg(theme.side))
         .text_color(theme.muted)
-        .border_b_1()
-        .border_color(theme.outline)
         .child(drag);
 
     if controls.minimize {
@@ -433,14 +431,10 @@ mod windows {
                         .bottom_0()
                         .rounded(px(RADIUS))
                 },
-                |d, t| {
-                    d.bg(color(0xe5484d).opacity(0.85 * t))
-                        .border_1()
-                        .border_color(color(0xe5484d).opacity(t))
-                },
+                |d, t| d.bg(color(0xe5484d).opacity(0.85 * t)),
             )
         } else {
-            hover_edge(&id, RADIUS, 0.10, false)
+            hover_edge(&id, RADIUS, 0.10)
         };
         let el = div()
             .id(id.clone())
@@ -476,7 +470,7 @@ mod windows {
             .child(mark(16., theme))
             .child(
                 blocks::pixel(13., FontWeight::MEDIUM)
-                    .child(horizon_launcher::i18n::tr("ELYHorizon")),
+                    .child(horizon_launcher::i18n::tr("KNG Client")),
             );
         Some(
             div()
@@ -494,8 +488,6 @@ mod windows {
                 })
                 .when(!theme.glass, |bar| bar.bg(theme.side))
                 .text_color(theme.muted)
-                .border_b_1()
-                .border_color(theme.outline)
                 .child(drag)
                 .child(
                     div()

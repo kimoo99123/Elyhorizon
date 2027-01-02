@@ -134,7 +134,8 @@ pub fn from_manifest(
         .iter()
         .filter_map(|(id, value)| {
             let details = value.details();
-            if running != Side::Both && details.side != Side::Both && details.side != running {
+            let both_sides = |side: Side| matches!(side, Side::Both | Side::BothOptional);
+            if !both_sides(running) && !both_sides(details.side) && details.side != running {
                 return None;
             }
             Some(Dependency {
@@ -296,15 +297,16 @@ pub fn rules(manifest: &crate::Manifest, running: Side) -> Vec<Rule> {
     ) -> impl Iterator<Item = Rule> + 'a {
         table.iter().filter_map(move |(id, rule)| {
             let rule = rule.details();
-            (running == Side::Both || rule.side == Side::Both || rule.side == running).then(|| {
-                Rule {
+            (matches!(running, Side::Both | Side::BothOptional)
+                || matches!(rule.side, Side::Both | Side::BothOptional)
+                || rule.side == running)
+                .then(|| Rule {
                     kind,
                     id: id.clone(),
                     requirement: rule.version,
                     reason: rule.reason,
                     url: rule.url,
-                }
-            })
+                })
         })
     }
     declared(RuleKind::Incompatible, &manifest.incompatible, running)
@@ -760,16 +762,15 @@ mod tests {
             assert!(
                 manifest(&format!(
                     "target={{version='^1',reason='{}',url='https://example.test'}}",
-                    "a".repeat(512)
+                    "a".repeat(1024)
                 ))
                 .is_ok()
             );
-            let error = manifest(&format!(
-                "target={{version='^1',reason='{}'}}",
-                "a".repeat(513)
-            ))
-            .unwrap_err();
-            assert!(error.contains("target") && error.contains("reason over 512 bytes"));
+            assert!(
+                manifest("target=['^1', 'positional']")
+                    .unwrap_err()
+                    .contains("version requirement string or a table")
+            );
             assert!(
                 manifest("target={version='^1',url='http://example.test'}")
                     .unwrap_err()

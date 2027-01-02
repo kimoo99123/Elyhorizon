@@ -55,6 +55,9 @@ impl Launcher {
 
     pub(super) fn play_as(&mut self, uuid: &str) {
         let mut accounts = Accounts::load();
+        // The previous player is this window's selection, whose wish the shared switch
+        // holds; accounts.json may already name another player (another window, the CLI).
+        let was = self.accounts.selected().map(|a| a.uuid.clone());
         let done = accounts.play_as(uuid).and_then(|()| accounts.save());
         match done {
             Ok(()) => {
@@ -85,8 +88,6 @@ impl Launcher {
             .right_0()
             .w(px(280.))
             .p(px(6.))
-            .border_2()
-            .border_color(t.outline)
             .bg(t.surface)
             .flex()
             .flex_col()
@@ -114,7 +115,7 @@ impl Launcher {
                     .hover(move |s| s.bg(t.plate_soft))
                     .child(
                         self.profile_heads
-                            .draw(Some(who.as_str()), 24., self.scale, &t),
+                            .draw(Some(who.as_str()), 24., 0., self.scale, &t),
                     )
                     .child(
                         div()

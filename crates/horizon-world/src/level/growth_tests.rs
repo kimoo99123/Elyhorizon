@@ -51,8 +51,14 @@ struct Level {
     random: LegacyRandom,
     events: Vec<LevelEvent>,
     biome: &'static str,
+    dimension: Dimension,
+    world_seed: i64,
     day: i64,
     block_entities: Vec<(BlockPos, horizon_core::nbt::Compound)>,
+    watch: Option<BlockPos>,
+    on_place: Vec<(BlockPos, BlockStateId, bool)>,
+    neighbor_states: Vec<BlockStateId>,
+    refuse_write: Option<BlockPos>,
     /// What a mod's `BlockGrowFeatureEvent` grows when vanilla has no feature.
     supplied: Option<&'static str>,
     /// A mod's `CropGrowEvent.Pre` answer (`None`: `DEFAULT`).
@@ -61,6 +67,8 @@ struct Level {
     /// position and original state.
     crop_asked: Vec<(BlockPos, bool)>,
     crop_grown: Vec<(BlockPos, BlockStateId)>,
+    /// A data pack's environment stack, sampled for `EYEBLOSSOM_OPEN` where set.
+    eyeblossom_system: Option<crate::environment_system::System>,
 }
 impl crate::level::BlockEntityNeighbors for Level {}
 impl LevelAccess for Level {
@@ -71,6 +79,9 @@ impl LevelAccess for Level {
         self.blocks.get(&pos).copied().unwrap_or(self.air)
     }
     fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId> {
+        if self.refuse_write == Some(pos) {
+            return None;
+        }
         Some(self.blocks.insert(pos, state).unwrap_or(self.air))
     }
     fn is_loaded(&self, _pos: BlockPos) -> bool {
@@ -88,8 +99,41 @@ impl LevelAccess for Level {
     fn biome_name(&self, _pos: BlockPos) -> Option<&str> {
         Some(self.biome)
     }
+    fn dimension(&self) -> Dimension {
+        self.dimension
+    }
+    fn world_seed(&self) -> i64 {
+        self.world_seed
+    }
     fn load_block_entity(&mut self, pos: BlockPos, nbt: horizon_core::nbt::Compound) {
         self.block_entities.push((pos, nbt));
+    }
+    fn before_on_place(
+        &mut self,
+        _: &mut Ticks,
+        pos: BlockPos,
+        _: &mut BlockStateId,
+        _: BlockStateId,
+        _: bool,
+        _: &mut bool,
+    ) {
+        if let Some(watch) = self.watch {
+            let loaded = self.block_entities.iter().any(|(at, _)| *at == watch);
+            self.on_place.push((pos, self.block_state(watch), loaded));
+        }
+    }
+    fn observe_neighbor_changed(
+        &mut self,
+        _: &mut Ticks,
+        pos: BlockPos,
+        state: BlockStateId,
+        _: BlockId,
+        _: bool,
+    ) -> bool {
+        if self.watch == Some(pos) {
+            self.neighbor_states.push(state);
+        }
+        false
     }
     fn block_grow_feature<'a>(
         &mut self,
@@ -104,6 +148,26 @@ impl LevelAccess for Level {
     }
     fn crop_grow_post(&mut self, pos: BlockPos, original: BlockStateId) {
         self.crop_grown.push((pos, original));
+    }
+    fn eyeblossom_open(&self, _pos: BlockPos) -> Option<bool> {
+        let Some(system) = self.eyeblossom_system.as_ref() else {
+            return super::eyeblossom_open_window(self.dimension_type(), self.day);
+        };
+        let attribute = crate::environment_attributes::attribute("gameplay/eyeblossom_open")?;
+        let day = self.day;
+        let conditions = crate::environment_system::Conditions {
+            rain: 0.0,
+            thunder: 0.0,
+            blend: None,
+            biome: &|_| None,
+            clock: &|_| day,
+            post_blend: None,
+            post_biome: None,
+        };
+        match system.value(attribute, &conditions) {
+            Some(crate::environment_attributes::Value::TriState(state)) => state.as_bool(),
+            _ => None,
+        }
     }
 }
 
@@ -127,12 +191,19 @@ impl World {
                 random: LegacyRandom::new(seed),
                 events: Vec::new(),
                 biome: "minecraft:plains",
+                dimension: Dimension::Overworld,
+                world_seed: 0,
                 day: 6000,
                 block_entities: Vec::new(),
+                watch: None,
+                on_place: Vec::new(),
+                neighbor_states: Vec::new(),
+                refuse_write: None,
                 supplied: None,
                 crop: None,
                 crop_asked: Vec::new(),
                 crop_grown: Vec::new(),
+                eyeblossom_system: None,
             },
             f,
             ticks,
@@ -564,6 +635,38 @@ fn grass_bone_meal_places_grass_and_flowers() {
     );
 }
 #[test]
+fn a_mod_can_place_the_biome_flower_of_grass_bone_meal() {
+    let Some(f) = fixture() else { return };
+    let mut w = World::new(f, 11);
+    w.floor("grass_block", 8);
+    let mut placed = 0;
+    for _ in 0..20 {
+        if f.behaviours.place_grass_bone_meal_flower(
+            &mut w.level,
+            &mut w.ticks,
+            BlockPos::new(0, 64, 0),
+        ) {
+            placed += 1;
+        }
+    }
+    assert!(placed > 0, "the biome has bone meal features");
+    let flowers = w.count("dandelion")
+        + w.count("poppy")
+        + w.count("cornflower")
+        + w.count("oxeye_daisy")
+        + w.count("azure_bluet")
+        + w.count("_tulip");
+    assert!(flowers > 0, "flowers placed: {flowers}");
+    // not on a solid block
+    let stone = w.id("stone", &[]);
+    w.put(BlockPos::new(2, 64, 2), stone);
+    assert!(!f.behaviours.place_grass_bone_meal_flower(
+        &mut w.level,
+        &mut w.ticks,
+        BlockPos::new(2, 64, 2)
+    ));
+}
+#[test]
 fn huge_mushroom_and_fungus_grow() {
     let Some(f) = fixture() else { return };
     let mut grew = (false, false);
@@ -721,6 +824,47 @@ fn snowy_biomes_freeze_and_snow() {
         .unwrap();
     assert!(!rain.snows_at_top && !rain.freezes_below);
     assert_eq!(rain.kind, PrecipitationKind::Rain);
+}
+
+/// `getHeightmapPos(MOTION_BLOCKING, pos)` goes through `Level.getHeight`:
+/// inside -30000000 <= x, z < 30000000 the column is scanned; outside it
+/// the top is the sea level + 1, whatever the column holds.
+#[test]
+fn motion_blocking_top_outside_the_world_edge_is_sea_level_plus_one() {
+    let Some(f) = fixture() else { return };
+    let mut w = World::new(f, 1);
+    let stone = w.id("stone", &[]);
+    let inside = [(-30_000_000, -30_000_000), (29_999_999, 29_999_999)];
+    let outside = [
+        (30_000_000, 0),
+        (0, 30_000_000),
+        (-30_000_001, 0),
+        (0, -30_000_001),
+    ];
+    for &(x, z) in inside.iter().chain(&outside) {
+        w.put(BlockPos::new(x, 100, z), stone);
+    }
+    let b = &f.behaviours;
+    for &(x, z) in &inside {
+        assert_eq!(
+            b.motion_blocking_top(&w.level, BlockPos::new(x, 0, z)),
+            BlockPos::new(x, 101, z),
+            "inside ({x}, {z}) scans the column"
+        );
+    }
+    let sea_plus_one = w.level.sea_level() + 1;
+    for &(x, z) in &outside {
+        assert_eq!(
+            b.motion_blocking_top(&w.level, BlockPos::new(x, 0, z)),
+            BlockPos::new(x, sea_plus_one, z),
+            "outside ({x}, {z}) is the sea level + 1"
+        );
+    }
+    // An empty outside column also answers sea level + 1, not the minimum Y.
+    assert_eq!(
+        b.motion_blocking_top(&w.level, BlockPos::new(30_000_000, 0, 5)),
+        BlockPos::new(30_000_000, sea_plus_one, 5)
+    );
 }
 
 /// `/place feature` on a live level reaches the hooks `ServerLevel` gives a
@@ -951,6 +1095,50 @@ fn eyeblossoms_open_at_night_and_wake_neighbours() {
         "neighbour scheduled"
     );
     assert!(w.level.events.iter().any(|e| matches!(e, LevelEvent::Sound { sound, .. } if &**sound == "minecraft:block.eyeblossom.open_long")));
+}
+/// A data pack's `gameplay/eyeblossom_open` timeline layer replaces the
+/// built-in day window: vanilla samples the attribute
+/// (`level.environmentAttributes().getValue(EYEBLOSSOM_OPEN, pos)`), so a pack
+/// whose track opens only from tick 1000 to 2000 blooms then — not at night.
+#[test]
+fn a_datapack_eyeblossom_timeline_shifts_the_bloom_window() {
+    let Some(f) = fixture() else { return };
+    let mut w = World::new(f, 4);
+    w.floor("grass_block", 4);
+    let pos = BlockPos::new(0, 64, 0);
+    w.put(pos, w.id("closed_eyeblossom", &[]));
+    let pack = serde_json::json!({
+        "clock": "minecraft:overworld",
+        "period_ticks": 24000,
+        "tracks": {
+            "minecraft:gameplay/eyeblossom_open": {
+                "keyframes": [
+                    {"ticks": 1000, "value": true},
+                    {"ticks": 2000, "value": false},
+                ],
+            },
+        },
+    });
+    let timeline = crate::environment_timeline::Timeline::parse(&pack).expect("timeline");
+    let mut builder = crate::environment_system::Builder::default();
+    builder.timeline_layer(&timeline);
+    w.level.eyeblossom_system = Some(builder.build());
+    // Tick 13000 is inside the built-in window but outside the pack's: stays closed.
+    w.level.day = 13_000;
+    f.behaviours.random_tick(&mut w.level, &mut w.ticks, pos);
+    assert_eq!(
+        w.name(pos),
+        "minecraft:closed_eyeblossom",
+        "the pack's window has not opened at 13000"
+    );
+    // Tick 1500 is inside the pack's window but outside the built-in one: opens.
+    w.level.day = 1500;
+    f.behaviours.random_tick(&mut w.level, &mut w.ticks, pos);
+    assert_eq!(
+        w.name(pos),
+        "minecraft:open_eyeblossom",
+        "the pack's window opens at 1500"
+    );
 }
 /// `EyeblossomBlock.Type.spawnTransformParticle` (and the same call in
 /// `FlowerPotBlock.randomTick`): a state change draws a lifetime and a
@@ -1237,4 +1425,150 @@ fn the_crop_hook_decides_growth_and_keeps_vanillas_rolls() {
     let (w, _) = crop_tick(f, cactus, "sand", Some(false));
     assert_eq!(w.level.crop_asked, [(origin.offset(0, 1, 0), true)]);
     assert_eq!(w.level.block_state(origin), w.id("cactus", &[("age", "0")]));
+}
+
+#[test]
+fn live_mod_feature_hooks_see_the_complete_placement_once_on_success_only() {
+    use crate::worldgen::mod_features::{
+        ModFeature, ModFeatureRandom, ModFeatureType, ModFeatureTypes, ModFeatureWorld,
+        with_test_types,
+    };
+
+    #[derive(Clone, Copy)]
+    struct Pair(BlockStateId, BlockStateId);
+    impl ModFeatureType for Pair {
+        fn decode(&self, _: &str) -> Result<Arc<dyn ModFeature>, String> {
+            Ok(Arc::new(*self))
+        }
+    }
+    impl ModFeature for Pair {
+        fn place(
+            &self,
+            world: &mut dyn ModFeatureWorld,
+            _: &mut dyn ModFeatureRandom,
+            [x, y, z]: [i32; 3],
+        ) -> Result<bool, String> {
+            assert!(world.set_block([x, y, z], self.0, flags::UPDATE_ALL));
+            if x == 3 {
+                // A late storage failure must also undo repeated writes to the first cell.
+                assert!(world.set_block([x, y, z], self.1, flags::UPDATE_ALL));
+            }
+            if x != 1 {
+                let chest = [x + 1, y, z];
+                assert!(world.set_block(chest, self.1, flags::UPDATE_ALL));
+                assert!(world.block_entity(chest, Default::default()));
+            }
+            Ok(x != 0)
+        }
+    }
+    let Some(f) = fixture() else { return };
+    let stone = f.registry.default_state("minecraft:stone").unwrap();
+    let chest = f.registry.default_state("minecraft:chest").unwrap();
+    let mut types = ModFeatureTypes::new();
+    types.insert("test_live:pair".to_owned(), Arc::new(Pair(stone, chest)));
+    with_test_types(&types, || {
+        for x in 0..=3 {
+            let mut w = World::new(f, 5);
+            let first = BlockPos::new(x, 64, 0);
+            let second = BlockPos::new(x + 1, 64, 0);
+            w.level.watch = Some(second);
+            w.level.refuse_write = (x == 3).then_some(second);
+            let (placed, _) = f
+                .behaviours
+                .place_inline_feature(
+                    &mut w.level,
+                    &mut w.ticks,
+                    r#"{"type":"test_live:pair"}"#,
+                    first,
+                )
+                .unwrap();
+            assert_eq!(placed, matches!(x, 1 | 2));
+            match x {
+                0 | 3 => {
+                    assert_eq!(w.level.block_state(first), w.level.air);
+                    assert_eq!(w.level.block_state(second), w.level.air);
+                    assert!(w.level.block_entities.is_empty());
+                    assert!(w.level.on_place.is_empty());
+                    assert!(w.level.neighbor_states.is_empty());
+                }
+                1 => {
+                    assert_eq!(w.level.on_place, [(first, w.level.air, false)]);
+                    assert_eq!(w.level.neighbor_states, [w.level.air]);
+                }
+                _ => {
+                    assert_eq!(
+                        w.level.on_place,
+                        [(first, chest, true), (second, chest, true)]
+                    );
+                    assert_eq!(w.level.neighbor_states, [chest]);
+                }
+            }
+        }
+    });
+}
+
+/// Live `place_inline_feature` forwards the level's dimension id and world seed to mod features.
+#[test]
+fn place_inline_feature_reads_live_level_dimension_and_seed() {
+    use crate::worldgen::mod_features::{
+        ModFeature, ModFeatureRandom, ModFeatureType, ModFeatureTypes, ModFeatureWorld,
+        with_test_types,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    let Some(f) = fixture() else { return };
+
+    struct RecorderType(Arc<Mutex<Vec<(Option<String>, Option<i64>)>>>);
+    struct Recorder(Arc<Mutex<Vec<(Option<String>, Option<i64>)>>>);
+    impl ModFeatureType for RecorderType {
+        fn decode(&self, _json: &str) -> Result<Arc<dyn ModFeature>, String> {
+            Ok(Arc::new(Recorder(self.0.clone())))
+        }
+    }
+    impl ModFeature for Recorder {
+        fn place(
+            &self,
+            world: &mut dyn ModFeatureWorld,
+            _: &mut dyn ModFeatureRandom,
+            _: [i32; 3],
+        ) -> Result<bool, String> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((world.dimension().map(str::to_owned), world.seed()));
+            Ok(true)
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let types: ModFeatureTypes = BTreeMap::from([(
+        "test_live:record".to_owned(),
+        Arc::new(RecorderType(seen.clone())) as Arc<dyn ModFeatureType>,
+    )]);
+    with_test_types(&types, || {
+        for (dim, expected, seed) in [
+            (Dimension::Overworld, "minecraft:overworld", 111),
+            (Dimension::Nether, "minecraft:the_nether", 222),
+        ] {
+            let mut w = World::new(f, 5);
+            w.level.dimension = dim;
+            w.level.world_seed = seed;
+            let (placed, _) = f
+                .behaviours
+                .place_inline_feature(
+                    &mut w.level,
+                    &mut w.ticks,
+                    r#"{"type":"test_live:record"}"#,
+                    BlockPos::new(0, 64, 0),
+                )
+                .expect("inline mod feature decodes");
+            assert!(placed);
+            assert_eq!(
+                seen.lock().unwrap().pop(),
+                Some((Some(expected.to_owned()), Some(seed)))
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty(), "no extra records");
+    });
 }

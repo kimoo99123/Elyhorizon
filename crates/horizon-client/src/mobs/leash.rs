@@ -2,7 +2,7 @@
 //! `Leashable.tickLeash` (a pull once the rope stretches past six blocks,
 //! the lead snapping past twelve, `PathfinderMob`'s walk toward the holder
 //! while the rope is slack).
-use super::{Mob, MobEvent, MobWorld, Species, Who};
+use super::{Mob, MobEvent, MobWorld, PlayerView, Seen, Species, Who};
 use horizon_core::geometry::Vec3;
 use horizon_core::nbt::Tag;
 
@@ -11,22 +11,33 @@ pub const ELASTIC: f64 = 6.0;
 /// `Leashable.LEASH_TOO_FAR_DIST`.
 pub const SNAP: f64 = 12.0;
 
-/// `Leashable.leashSnapDistance`: the `Ghast` family snaps its lead further
-/// out than the default.
-pub fn snap_distance(species: Species) -> f64 {
-    if matches!(species, Species::Ghast | Species::HappyGhast) {
-        16.0
-    } else {
-        SNAP
-    }
+/// `Leashable.leashElasticDistance` and `leashSnapDistance` belong to the entity on
+/// the lead. A mod may replace the pair for its lifetime in the level.
+#[derive(Clone, Copy, Debug)]
+pub struct Distances {
+    pub elastic: f64,
+    pub snap: f64,
 }
 
-/// `Leashable.leashElasticDistance`.
-pub fn elastic_distance(species: Species) -> f64 {
-    if matches!(species, Species::Ghast | Species::HappyGhast) {
-        10.0
-    } else {
-        ELASTIC
+impl Distances {
+    pub const DEFAULT: Self = Self {
+        elastic: ELASTIC,
+        snap: SNAP,
+    };
+
+    /// `Leashable.leashSnapDistance` and `Leashable.leashElasticDistance` with the
+    /// ghast family's longer lead as the default for both ages.
+    pub fn for_mob(m: &Mob) -> Self {
+        if let Some(distances) = &m.extra.leash_distances {
+            **distances
+        } else if matches!(m.species(), Species::Ghast | Species::HappyGhast) {
+            Self {
+                elastic: 10.0,
+                snap: 16.0,
+            }
+        } else {
+            Self::DEFAULT
+        }
     }
 }
 
@@ -127,7 +138,7 @@ pub fn holder_state(w: &MobWorld, holder: Holder) -> Option<HolderState> {
                 width: hi.x - lo.x,
                 height: hi.y - lo.y,
                 yaw: s.yaw,
-                velocity: s.velocity,
+                velocity: holder_movement(w, id, s),
             })
         }
         Holder::Boat(id) => w
@@ -143,6 +154,34 @@ pub fn holder_state(w: &MobWorld, holder: Holder) -> Option<HolderState> {
             fence.then(|| knot_state(pos))
         }
     }
+}
+/// The player riding mob `id` in this tick's views, if any: every player a
+/// selection carries, else the one player view the tick lent.
+fn riding_player<'a>(w: &'a MobWorld<'a>, id: u32) -> Option<&'a PlayerView> {
+    match w.player_selection {
+        Some(selection) => selection.rider(id).map(|p| &p.view),
+        None => w.player.as_ref().filter(|p| p.riding_vehicle == Some(id)),
+    }
+}
+/// `Leashable.getHolderMovement` for a mob holder as `Seen`: a NoAI holder
+/// contributes no movement, and a player-controlled mount contributes its
+/// controlling player's movement (`Entity.getKnownMovement`); either way the
+/// holder's own delta movement is not what the elastic reads. Without the
+/// live mob, the snapshot's `player_controlled` carries the same answer
+/// (saddle/harness/stick gates included), so an unsaddled ridden holder
+/// keeps its own velocity.
+pub fn holder_movement(w: &MobWorld, id: u32, s: &Seen) -> Vec3 {
+    if s.no_ai {
+        return Vec3::ZERO;
+    }
+    let controlled = match w.live_mobs.and_then(|l| l.find(id)) {
+        Some(m) => super::equine::controlled(m),
+        None => s.player_controlled,
+    };
+    if controlled && let Some(player) = riding_player(w, id) {
+        return player.velocity;
+    }
+    s.velocity
 }
 /// A rotation about the Y axis with exact trigonometry (the leash pull uses
 /// `turn_y`, vanilla's `Vec3.yRot`).
@@ -209,16 +248,6 @@ pub fn spring(
 /// holder that `supportQuadLeashAsHolder` and a leashee that supports one)
 /// the four corners pull, a quarter each.
 pub fn elastic_pull(
-    position: Vec3,
-    yaw: f32,
-    size: (f64, f64),
-    holder: &HolderState,
-    motion: Vec3,
-    quad: bool,
-) -> Option<([f64; 3], f64)> {
-    elastic_pull_with_distance(position, yaw, size, holder, motion, quad, ELASTIC)
-}
-fn elastic_pull_with_distance(
     position: Vec3,
     yaw: f32,
     size: (f64, f64),
@@ -362,14 +391,7 @@ pub fn can_have_a_leash_attached(m: &Mob, center: Vec3) -> bool {
     if !can_be_leashed(m) || !m.alive() {
         return false;
     }
-    let b = m.bounds();
-    let (lo, hi) = (b.min_position(), b.max_position());
-    let mine = Vec3::new(
-        (lo.x + hi.x) / 2.0,
-        (lo.y + hi.y) / 2.0,
-        (lo.z + hi.z) / 2.0,
-    );
-    mine.distance(center) <= snap_distance(m.species())
+    m.bounds().center().distance(center) <= Distances::for_mob(m).snap
 }
 /// `Leashable.tickLeash` at the end of `Entity.baseTick`.
 pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
@@ -422,32 +444,24 @@ pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     };
     // PathfinderMob.whenLeashedTo: home is the holder's block, within the
     // elastic distance less one.
-    let (elastic, snap) = (elastic_distance(m.species()), snap_distance(m.species()));
-    m.ai.home = Some((
+    let Distances { elastic, snap } = Distances::for_mob(m);
+    // A slack of less than one block gives Mob.hasHome its "no home" radius (-1).
+    // Mob.isWithinHome squares the radius in an int. Limit just the home, not the spring.
+    m.ai.restore_home(
         [
             state.position.x.floor() as i32,
             state.position.y.floor() as i32,
             state.position.z.floor() as i32,
         ],
-        elastic as i32 - 1,
-    ));
+        (elastic as i32 - 1).min(i32::MAX.isqrt()),
+    );
     // Leashable.whenLeashedTo: `leashHolder.notifyLeashHolder(this)`.
     if let Holder::Mob(id) = holder
         && supports_quad_leash(m.species())
     {
         events.push(MobEvent::NotifyLeashHolder { holder: id });
     }
-    let b = m.bounds();
-    let (lo, hi) = (b.min_position(), b.max_position());
-    let center = Vec3::new(
-        (lo.x + hi.x) / 2.0,
-        (lo.y + hi.y) / 2.0,
-        (lo.z + hi.z) / 2.0,
-    );
-    let distance = ((state.center.x - center.x).powi(2)
-        + (state.center.y - center.y).powi(2)
-        + (state.center.z - center.z).powi(2))
-    .sqrt();
+    let distance = m.bounds().center().distance(state.center);
     if distance > snap {
         events.push(MobEvent::LeashBreak {
             mob: m.id,
@@ -464,22 +478,26 @@ pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     let quad = supports_quad_leash(m.species())
         && matches!(holder, Holder::Mob(id) if w.seen(id).is_some_and(|s|
             matches!(s.species, Species::Ghast | Species::HappyGhast)));
+    // `Entity.getKnownMovement` of the leashee: its controlling player's
+    // movement when a player steers it, else its own delta movement. The
+    // holder's half is `state.velocity` (`getHolderMovement`, above).
+    let own_known = w.controlling_player_movement.unwrap_or(m.velocity);
     let pulled = stretched
-        && elastic_pull_with_distance(
+        && elastic_pull(
             m.position,
             m.yaw,
             (f64::from(m.width()), f64::from(m.height())),
             &state,
-            m.velocity,
+            own_known,
             quad,
             elastic,
         )
         .is_some_and(|(force, torque)| {
             m.extra.leash_spin += 10.0 * torque;
             let rel = Vec3::new(
-                state.velocity.x - m.velocity.x,
-                state.velocity.y - m.velocity.y,
-                state.velocity.z - m.velocity.z,
+                state.velocity.x - own_known.x,
+                state.velocity.y - own_known.y,
+                state.velocity.z - own_known.z,
             );
             // addDeltaMovement(force.multiply(AXIS_SPECIFIC_ELASTICITY)
             // .add(relativeVelocityToLeasher.scale(0.11))): the push is one sum.
@@ -525,8 +543,9 @@ pub fn remove(m: &mut Mob) -> Option<Holder> {
 /// `PathfinderMob.closeRangeLeashBehaviour`: walk to within two blocks of
 /// the holder unless panicking.
 fn close_range(m: &mut Mob, w: &MobWorld, holder: &HolderState) {
-    // HappyGhast.shouldStayCloseToLeashHolder is false at either age.
-    if m.ai.panicking || m.species() == Species::HappyGhast {
+    // `shouldStayCloseToLeashHolder` is false for the happy ghast (at either
+    // age) and for the allay: neither walks to within two blocks of the holder.
+    if m.ai.panicking || matches!(m.species(), Species::HappyGhast | Species::Allay) {
         return;
     }
     let d = Vec3::new(
@@ -719,6 +738,8 @@ pub fn quad_holder_offsets(m: &Mob) -> Option<[[f64; 3]; 4]> {
     }
 }
 #[cfg(test)]
+mod known_movement_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -858,6 +879,7 @@ mod tests {
                     &state,
                     Vec3::ZERO,
                     quad,
+                    ELASTIC,
                 )
                 .unwrap();
                 let mut events = Vec::new();
@@ -913,6 +935,71 @@ mod tests {
                 cow.velocity.x > 0.0,
                 "the actual holder must still pull the cow"
             );
+        });
+    }
+
+    /// `Allay.shouldStayCloseToLeashHolder` is false, like the happy ghast's:
+    /// a leashed allay more than two blocks from its holder is not given a
+    /// navigation move toward it, where a cow at the same distance is.
+    #[test]
+    #[ignore = "daily"]
+    fn an_allay_does_not_close_to_its_leash_holder() {
+        use super::super::path::{Path, PathNode, PathType};
+        use std::sync::Arc;
+        crate::mobs::world::with_test_world(&[], |world, types| {
+            let new = |id, kind: &str, position| {
+                Mob::new(
+                    id,
+                    Arc::new(types.types[&format!("minecraft:{kind}")].clone()),
+                    position,
+                    0.0,
+                )
+            };
+            let holder = new(2, "cow", Vec3::new(0.5, 64.0, 0.5));
+            let others = [holder.seen(None, &crate::items::Items::empty())];
+            let mut w = world.clone();
+            w.others = &others;
+            for kind in ["allay", "cow"] {
+                let mut mob = new(1, kind, Vec3::new(4.5, 64.0, 0.5));
+                mob.extra.leash = Some(Holder::Mob(holder.id));
+                mob.ai.nav.path = Some(Path {
+                    nodes: vec![PathNode {
+                        x: 8,
+                        y: 64,
+                        z: 8,
+                        kind: PathType::Open,
+                    }],
+                    next: 0,
+                    target: [8, 64, 8],
+                    dist_to_target: 0.0,
+                    reached: true,
+                });
+                mob.ai.nav.speed_modifier = 7.0;
+                let mut events = Vec::new();
+                tick(&mut mob, &w, &mut events);
+                assert!(
+                    !events
+                        .iter()
+                        .any(|event| matches!(event, MobEvent::LeashBreak { .. })),
+                    "{kind}: the lead stays on"
+                );
+                if kind == "allay" {
+                    assert_eq!(
+                        mob.ai.nav.path.as_ref().map(|p| p.target),
+                        Some([8, 64, 8]),
+                        "an allay keeps its navigation: no move to within two blocks"
+                    );
+                    assert_eq!(mob.ai.nav.speed_modifier, 7.0);
+                } else {
+                    // The cow's close-range move ran: its path search either
+                    // replaced the preset path or refused it (path cleared).
+                    assert!(
+                        mob.ai.nav.path.as_ref().map(|p| p.target) != Some([8, 64, 8])
+                            || mob.ai.nav.speed_modifier == follow_speed(&mob),
+                        "a cow walks to within two blocks of its holder"
+                    );
+                }
+            }
         });
     }
 
@@ -1130,8 +1217,16 @@ mod tests {
     fn one_spring_matches_the_mob_spring() {
         let at = Vec3::new(1.0, 64.0, 2.0);
         let (a, ta) = spring(at, 30.0, (1.375, 0.5625), &holder(10.0), Vec3::ZERO).unwrap();
-        let (b, tb) =
-            elastic_pull(at, 30.0, (1.375, 0.5625), &holder(10.0), Vec3::ZERO, false).unwrap();
+        let (b, tb) = elastic_pull(
+            at,
+            30.0,
+            (1.375, 0.5625),
+            &holder(10.0),
+            Vec3::ZERO,
+            false,
+            ELASTIC,
+        )
+        .unwrap();
         assert!((0..3).all(|k| (a[k] - b[k]).abs() < 1e-9));
         assert!((ta - tb).abs() < 1e-9);
     }
@@ -1140,11 +1235,30 @@ mod tests {
         // A holder straight ahead pulls every corner alike, so the quad force
         // is the mean of four springs, not their sum.
         let at = Vec3::new(0.0, 64.0, 0.0);
-        let (quad, _) = elastic_pull(at, 0.0, (1.0, 1.0), &holder(10.0), Vec3::ZERO, true).unwrap();
-        let (single, _) =
-            elastic_pull(at, 0.0, (1.0, 1.0), &holder(10.0), Vec3::ZERO, false).unwrap();
+        let (quad, _) = elastic_pull(
+            at,
+            0.0,
+            (1.0, 1.0),
+            &holder(10.0),
+            Vec3::ZERO,
+            true,
+            ELASTIC,
+        )
+        .unwrap();
+        let (single, _) = elastic_pull(
+            at,
+            0.0,
+            (1.0, 1.0),
+            &holder(10.0),
+            Vec3::ZERO,
+            false,
+            ELASTIC,
+        )
+        .unwrap();
         assert!(quad[0] > 0.0 && quad[0] <= single[0] * 1.5);
-        assert!(elastic_pull(at, 0.0, (1.0, 1.0), &holder(3.0), Vec3::ZERO, true).is_none());
+        assert!(
+            elastic_pull(at, 0.0, (1.0, 1.0), &holder(3.0), Vec3::ZERO, true, ELASTIC).is_none()
+        );
     }
     #[test]
     fn moving_with_the_pull_damps_it() {

@@ -12,8 +12,12 @@ client of that server, so a block is read from both sides.
   `dimprobe`, and its `horizon-native-mods/dimprobe` package beside the executable, and no data pack.
   `host.commands().run_command("execute in ... run tp ...")` takes the player into a `register_dimension`
   level from inside a mod's command, then into a `register_chunk_generator` level from a server tick.
-  Both save and come back.
+  Both save and come back. In the latter, move and turn a declared entity across a chunk boundary,
+  reload the world and kill it.
 - replace: a data pack puts the mod's level on other terrain.
+- candidates: a native random-spread selector changes one level's generation and `/locate structure`;
+  skipped cells cannot exclude neighboring starts, and a level without opt-in stays vanilla.
+- orchard: a registered structure assembles a weighted pool and restores a neighbouring piece without its pool.
 - dedicated: a headless client on a dedicated server is sent to a pack's level from the console, and to
   the level with no generator. Then that player's own level loses its generator: they join in the
   Overworld and the server stays up.
@@ -28,6 +32,7 @@ folders, a scratch game directory and no audio; only the logs in --out outlive t
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -38,6 +43,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lab  # noqa: E402
+import world_compare  # noqa: E402
 from integration_env import run_game  # noqa: E402
 from test_dedicated_server_parity import Server  # noqa: E402
 
@@ -59,7 +65,7 @@ api = '0.2'
 side = 'both'
 capabilities = ['registries']
 [native]
-game = '26.3'
+game = '{lab.VERSION}'
 horizon = '{'a' * 40}'
 mixins = '{'b' * 40}'
 """
@@ -76,12 +82,15 @@ class Session:
         self.root = Path(tempfile.mkdtemp(prefix='mod-dims-'))
         self.game_dir = self.root / 'game'
         self.game_dir.mkdir()
+        runtime = self.root / 'runtime'
+        runtime.mkdir(mode=0o700)
         self.bins, self.out, self.name = bins, out, name
         self.binary = lab.binary(bins, 'horizon-client')
         self.socket = self.root / 'ctl.sock'
         self.env = lab.game_env({k: v for k, v in os.environ.items()
                                  if k not in ('HORIZON_HOME', 'HORIZON_LAUNCHER_HOME',
-                                              'XDG_DATA_HOME', 'XDG_CONFIG_HOME')})
+                                              'XDG_DATA_HOME', 'XDG_CONFIG_HOME')},
+                                XDG_RUNTIME_DIR=runtime, XDG_CACHE_HOME=self.root / 'cache')
         self.failures = []
 
     def run(self, *words, timeout=30):
@@ -280,12 +289,29 @@ def mod_scenario(s):
     s.check('the generator stops at y=-32', s.client_block(8, -33, 8) == 'minecraft:air', s.client_block(8, -33, 8))
     s.chat(f'setblock 8 95 8 {GOLD}')
     block_on_both_sides(s, 'the highest block', 8, 95, 8, GOLD)
+    answer = s.chat('dimprobe marker')
+    s.check('the mod spawns its declared marker', 'dimprobe spawned=true' in answer, answer)
+    marker = 'type=dimprobe:marker'
+    moved = f'execute positioned 18.5 7 18.5 if entity @e[{marker},distance=..0.01'
+    s.chat(f'tp @e[{marker}] 18 7 18 75 -35')
+    answer = s.chat(moved + ',y_rotation=75,x_rotation=-35]')
+    s.check('/tp moves the marker to the next chunk and turns it', 'Test passed' in answer, answer)
+    s.chat(f'rotate @e[{marker},limit=1] 33 12')
+    turned = moved + ',y_rotation=33,x_rotation=12]'
+    answer = s.chat(turned)
+    s.check('/rotate turns the marker in place', 'Test passed' in answer, answer)
     s.quit()
     for level in ('pocket', 'slabs'):
         s.check(f'{level} saves its own regions', any((world / f'dimensions/dimprobe/{level}/region').glob('*.mca')))
     s.launch()
     s.check('the player comes back to the generator\'s level', s.arrived(slabs, 8, 8), s.where())
     block_on_both_sides(s, 'reloaded', 8, 95, 8, GOLD)
+    block_on_both_sides(s, 'reloaded marker chunk', 16, MARKER_Y, 16, GOLD)
+    answer = s.chat(turned)
+    s.check('the saved marker keeps its new position and rotation', 'Test passed' in answer, answer)
+    s.chat(f'kill @e[{marker}]')
+    answer = s.chat(f'execute unless entity @e[{marker}]')
+    s.check('/kill removes the marker from selection', 'Test passed' in answer, answer)
     s.chat('dimprobe enter pocket')
     s.check('the first level opens again', s.arrived(pocket, 8, 8), s.where())
     block_on_both_sides(s, 'reloaded below y=0', 8, -100, 8, GOLD)
@@ -304,6 +330,154 @@ def replace_scenario(s):
     s.check('the level opens', s.arrived(level, 8, 8), s.where())
     block_on_both_sides(s, "the pack's generator", 0, MARKER_Y, 0, GOLD)
     block_on_both_sides(s, "the mod's dimension type", 8, -128, 8, STONE)
+
+
+def candidates_scenario(s):
+    primary, neighbor = 'test:primary', 'test:neighbor'
+    s.use_mod_game()
+    s.launch()
+    world = s.world()
+    s.quit()
+    generator = dict(NOISE, type='dimprobe:painted')
+    write_pack(world, 'candidates', {
+        'test/dimension/painted.json': {'type': 'minecraft:overworld', 'generator': {
+            **generator, 'horizon:structure_candidates': {'test:primary_set': 'dimprobe:painted'},
+        }},
+        'test/dimension/stock.json': {'type': 'minecraft:overworld', 'generator': generator},
+        **{f'test/worldgen/structure/{name}.json': {
+            'type': 'minecraft:swamp_hut', 'biomes': 'minecraft:plains',
+            'step': 'surface_structures', 'spawn_overrides': {},
+        } for name in ('primary', 'neighbor')},
+        'test/worldgen/structure_set/primary_set.json': {
+            'structures': [{'structure': primary, 'weight': 1}],
+            'placement': {'type': 'minecraft:random_spread', 'spacing': 12, 'separation': 2,
+                          'spread_type': 'triangular', 'salt': 103},
+        },
+        'test/worldgen/structure_set/neighbor_set.json': {
+            'structures': [{'structure': neighbor, 'weight': 1}],
+            'placement': {'type': 'minecraft:random_spread', 'spacing': 7, 'separation': 2,
+                          'salt': 4, 'exclusion_zone': {'other_set': 'test:primary_set', 'chunk_count': 5}},
+        },
+    })
+    s.launch()
+    # Pinned vanilla draws for seed 42: triangular at (3, 5), (16, 2), (-10, 6),
+    # and (-22, 4). The linear set draws (11, 1): outside the skipped cell, but
+    # within five chunks of its vanilla candidate.
+    selected, stock, skipped, near = (1, 2), (3, 5), (16, 2), (11, 1)
+    negative, margin = (-10, 6), (-22, 4)
+    rules = {
+        'painted': [(primary, selected, True), (primary, stock, False), (primary, skipped, False),
+                    (neighbor, near, True), (primary, negative, True), (primary, margin, True)],
+        'stock': [(primary, selected, False), (primary, stock, True), (primary, skipped, True),
+                  (neighbor, near, False)],
+    }
+    queries = {
+        'painted': [(primary, (0, 0), selected), (neighbor, near, near),
+                    (primary, negative, negative), (primary, margin, margin),
+                    (primary, skipped, (2, -11))],
+        'stock': [(primary, (0, 0), stock), (primary, skipped, skipped)],
+    }
+    for level, checks in rules.items():
+        for _, (x, z), _ in checks:
+            bx, bz = x * 16 + 8, z * 16 + 8
+            s.chat(f'execute in test:{level} run tp @s {bx} 80 {bz}')
+            if not s.arrived(f'test:{level}', bx, bz) or not s.wait(
+                    lambda: s.client_block(bx, 0, bz) is not None):
+                raise Failed(f'test:{level} did not generate chunk {(x, z)}: {s.where()}')
+        for structure, (x, z), expected in queries[level]:
+            line = f'execute positioned {x * 16} 80 {z * 16} run locate structure {structure}'
+            answer = s.chat(line)
+            coords = re.search(r'\[(-?\d+), ~, (-?\d+)\]', answer)
+            s.check(f'{level}: {line} -> {answer}',
+                    coords is not None and tuple(map(int, coords.groups())) == tuple(v * 16 for v in expected))
+    s.quit()
+    for level, checks in rules.items():
+        chunks = world_compare.read_chunks(world / f'dimensions/test/{level}/region')
+        for structure, (x, z), expected in checks:
+            chunk = chunks.get((x, z))
+            starts = world_compare.structure_starts(chunk) if chunk is not None else set()
+            s.check(f'{level}: saved chunk {(x, z)} {"has" if expected else "has no"} {structure} start',
+                    chunk is not None and ((structure, x, z) in starts) == expected, starts)
+
+
+def orchard_scenario(s):
+    """A registered type, a matching vanilla control and a piece in a fresh neighbouring chunk."""
+    s.use_mod_game()
+    s.launch()
+    world = s.world()
+    s.quit()
+    files = {'test/dimension/garden.json': {
+        'type': 'minecraft:overworld', 'generator': dict(NOISE, type='dimprobe:painted'),
+    }}
+    fruit = [('apple', 5), ('pear', 2)]
+    for name, block in [('apple', 'emerald_block'), ('pear', 'diamond_block'), ('marker', 'gold_block')]:
+        files[f'test/worldgen/feature/{name}.json'] = {
+            'type': 'minecraft:replace_single_block',
+            'targets': [{'target': {'predicate_type': 'minecraft:always_true'}, 'state': {'id': f'minecraft:{block}'}}],
+        }
+        files[f'test/worldgen/placed_feature/{name}.json'] = {'feature': f'test:{name}', 'placement': []}
+    for name, settings in [('orchard', {'type': 'dimprobe:orchard'}),
+                           ('lookout', {'type': 'dimprobe:lookout'}),
+                           ('stock', {'type': 'minecraft:jigsaw', 'start_pool': 'test:stock', 'size': 1,
+                                      'start_height': {'absolute': 85}, 'use_expansion_hack': False,
+                                      'max_distance_from_center': 80})]:
+        files[f'test/worldgen/structure/{name}.json'] = {
+            **settings, 'biomes': 'minecraft:plains', 'step': 'surface_structures', 'spawn_overrides': {},
+        }
+        files[f'test/worldgen/structure_set/{name}.json'] = {
+            'structures': [{'structure': f'test:{name}', 'weight': 1}],
+            'placement': {'type': 'minecraft:random_spread', 'spacing': 12, 'separation': 11, 'salt': 41},
+        }
+        if name == 'lookout':
+            continue
+        files[f'test/worldgen/template_pool/{name}.json'] = {
+            'fallback': 'minecraft:empty',
+            'elements': [{'weight': weight, 'element': (
+                {'element_type': 'dimprobe:fruit', 'fruit': f'test:{kind}'} if name == 'orchard' else
+                {'element_type': 'minecraft:feature_pool_element', 'feature': f'test:{kind}', 'projection': 'rigid'}
+            )} for kind, weight in fruit],
+        }
+    write_pack(world, 'orchard', files)
+    s.launch()
+    s.chat('execute in test:garden run tp @s 8 85 8')
+    if not s.arrived('test:garden', 8, 8) or not s.wait(lambda: s.client_block(-8, 0, 0) is not None):
+        raise Failed(f'orchard did not generate: {s.where()}')
+    # Java Random(42) at chunk (0, 0) draws rotation 2, then index 5 of 7 (pear).
+    for x, y, block in [(0, 84, 'diamond_block'), (0, 80, 'diamond_block'),
+                        (-8, 80, 'emerald_block'), (10, 80, 'gold_block')]:
+        s.check(f'orchard at {(x, y, 0)} has {block}', s.server_block(x, y, 0, f'minecraft:{block}'),
+                s.client_block(x, y, 0))
+    s.quit()
+    regions = world / 'dimensions/test/garden/region'
+    chunks = world_compare.read_chunks(regions)
+    starts = chunks.get((0, 0), {}).get('structures', {}).get('starts', {})
+    pieces = starts.get('test:orchard', {}).get('Children', [])
+    s.check('orchard saved both registered elements in order',
+            [p.get('pool_element') for p in pieces] == [
+                {'element_type': 'dimprobe:fruit', 'fruit': f'test:{kind}'} for kind in ('pear', 'apple')], pieces)
+    for name in ('stock', 'orchard'):
+        children = starts.get(f'test:{name}', {}).get('Children', [])
+        s.check(f'{name} drew the expected start rotation',
+                children and children[0].get('rotation') == 'CLOCKWISE_180', children)
+    # VanillaChunkGenerationOracle, seed 42, size 1, pillager_outpost/base_plates.
+    # The feature plates match the terrain, so compare horizontal bounds only
+    # on this mod's flat terrain and the oracle's fixed-plains noise terrain.
+    lookout = starts.get('test:lookout', {}).get('Children', [])
+    layout = [(p['rotation'], *(p['BB'][i] for i in (0, 2, 3, 5))) for p in lookout]
+    s.check('registered lookout matches the vanilla start and four child pieces', layout == [
+        ('CLOCKWISE_180', -15, -15, 0, 0), ('NONE', -31, -15, -16, 16),
+        ('CLOCKWISE_90', -31, -31, 0, -16), ('CLOCKWISE_180', -15, -14, -1, 0),
+        ('CLOCKWISE_180', 1, -31, 16, 0),
+    ], layout)
+    # In this scratch world, keep the owning chunk but regenerate its west
+    # neighbour. Only the saved piece can place the apple without the pool.
+    (world / 'datapacks/orchard/data/test/worldgen/template_pool/orchard.json').unlink()
+    (regions / 'r.-1.0.mca').unlink()
+    s.launch()
+    if not s.arrived('test:garden', 8, 8) or not s.wait(lambda: s.client_block(-8, 0, 0) is not None):
+        raise Failed(f'neighbour did not reload: {s.where()}')
+    s.check('saved orchard placed its west piece without the source pool',
+            s.server_block(-8, 80, 0, 'minecraft:emerald_block'), s.client_block(-8, 80, 0))
 
 
 def dedicated_scenario(s):
@@ -389,23 +563,29 @@ def dedicated_scenario(s):
         shutil.copy2(s.root / f'{name}.log', s.out / f'dedicated-{name}.log')
 
 
-SCENARIOS = {'pack': pack_scenario, 'mod': mod_scenario, 'replace': replace_scenario, 'dedicated': dedicated_scenario}
+SCENARIOS = {
+    'pack': pack_scenario, 'mod': mod_scenario, 'replace': replace_scenario,
+    'candidates': candidates_scenario, 'orchard': orchard_scenario, 'dedicated': dedicated_scenario,
+}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--bin-dir', help='a build with horizon-client, horizon-ctl and '
                                           'horizon-mod-dimension-game (default: build them, fast profile)')
+    parser.add_argument('--resources', type=Path, default=lab.RESOURCES, help='prepared resource directory')
     parser.add_argument('--scenario', choices=list(SCENARIOS), action='append')
     parser.add_argument('--out', default=str(ROOT / '.local/mod-dimensions-e2e'), help='logs go here')
     args = parser.parse_args()
+    lab.RESOURCES = args.resources.resolve()
     shutil.rmtree(args.out, ignore_errors=True)
     (Path(args.out)).mkdir(parents=True)
     if args.bin_dir:
         bins = Path(args.bin_dir).resolve()
     else:
         subprocess.run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-game', '-p', 'horizon-client-lib',
-                        '-p', 'horizon-mod-dimension-game', '--bin', 'horizon-client', '--bin', 'horizon-ctl',
+                        '-p', 'horizon-mod-dimension-game', '--bin', 'horizon-client',
+                        '-p', 'horizon-ctl', '--bin', 'horizon-ctl',
                         '--bin', 'horizon-mod-dimension-game'], cwd=ROOT, check=True)
         bins = Path(lab.cargo_target()).resolve() / 'fast'
     failures = []

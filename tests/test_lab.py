@@ -13,6 +13,7 @@ from unittest import mock
 import zipfile
 
 from tools import agent_control_e2e, check_public_tree, lab
+from tests.environment import patched_environment
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -69,7 +70,7 @@ class ArtifactTests(unittest.TestCase):
                     "downloads": {"client": {"sha1": lock["minecraft"]["client_sha1"]},
                                   "server": {"sha1": lock["minecraft"]["server_sha1"]}}}
         with tempfile.TemporaryDirectory() as temp, mock.patch("urllib.request.urlopen") as request, \
-                mock.patch.dict("os.environ", {}, clear=False) as environment:
+                patched_environment({}, clear=False) as environment:
             environment.pop("HORIZON_SERVER_JAR", None)
             launcher, cache = Path(temp) / "minecraft", Path(temp) / "cache"
             version = launcher / "versions" / "26.3"
@@ -234,6 +235,10 @@ class PublicationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
             real_check_output = subprocess.check_output
+            real_popen = subprocess.Popen
+            def streamed_git(command, **kwargs):
+                kwargs["cwd"] = directory
+                return real_popen(command, **kwargs)
             def git(*args):
                 return real_check_output(["git", *args], cwd=directory, stderr=subprocess.DEVNULL)
             git("init", "-b", "main")
@@ -243,7 +248,8 @@ class PublicationTests(unittest.TestCase):
             git("add", ".gitignore")
             git("add", "-f", ".local/artifact.txt")
             with mock.patch("tools.check_public_tree.subprocess.check_output",
-                            side_effect=lambda command: git(*command[1:])):
+                            side_effect=lambda command: git(*command[1:])), \
+                    mock.patch("tools.check_public_tree.subprocess.Popen", side_effect=streamed_git):
                 self.assertIn(".local/artifact.txt", check_public_tree.paths_in_repository())
                 git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "fixture")
                 self.assertIn(".local/artifact.txt", check_public_tree.paths_in_repository(history=True))
@@ -255,7 +261,7 @@ class PublicationTests(unittest.TestCase):
                 (directory / "README.md").write_text("public\n")
                 git("add", "README.md")
                 git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "public")
-                self.assertEqual(check_public_tree.paths_in_repository(True, ["HEAD~1..HEAD"]), ["README.md", ""])
+                self.assertEqual(check_public_tree.paths_in_repository(True, ["HEAD~1..HEAD"]), {"README.md"})
 
 
 def library(name, os_name=None):
@@ -383,7 +389,7 @@ class LinkDirTests(unittest.TestCase):
 class GameEnvScreenTests(unittest.TestCase):
     def test_macos_and_windows_start_no_virtual_screen(self):
         for platform in ("darwin", "win32"):
-            with self.subTest(platform=platform), mock.patch.object(sys, "platform", platform),                     mock.patch.dict(os.environ, {}, clear=False),                     mock.patch.object(agent_control_e2e.subprocess, "run") as run,                     tempfile.TemporaryDirectory() as home:
+            with self.subTest(platform=platform), mock.patch.object(sys, "platform", platform),                     patched_environment({}, clear=False),                     mock.patch.object(agent_control_e2e.subprocess, "run") as run,                     tempfile.TemporaryDirectory() as home:
                 os.environ.pop("DISPLAY", None)
                 env = agent_control_e2e.game_env("e2e", home=home)
                 run.assert_not_called()
@@ -403,6 +409,47 @@ class ScratchCleanupTests(unittest.TestCase):
             self.assertIn(path, stderr.getvalue())
             self.assertIn("locked", stderr.getvalue())
         shutil.rmtree(path)
+class FreePortTests(unittest.TestCase):
+    def test_a_port_the_system_hands_out_twice_is_given_once(self):
+        class Socket:
+            answers = iter([])
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return None
+
+            def bind(self, _):
+                self.port = next(self.answers)
+
+            def getsockname(self):
+                return "127.0.0.1", self.port
+
+        held = []
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(lab.tempfile, "gettempdir", return_value=directory), \
+                mock.patch.object(lab, "_PORT_LOCKS", held), \
+                mock.patch.object(lab.socket, "socket", Socket):
+            try:
+                Socket.answers = iter([50001, 50001, 50002])
+                self.assertEqual([lab.free_port(), lab.free_port()], [50001, 50002])
+                # Another harness, in a process of its own, is refused the port too.
+                script = ("import sys, tempfile\nfrom unittest import mock\nfrom tools import lab\n"
+                          "class S:\n    ports = iter([50001, 50003])\n    __enter__ = lambda s: s\n"
+                          "    __exit__ = lambda s, *a: None\n    bind = lambda s, a: setattr(s, 'p', next(s.ports))\n"
+                          "    getsockname = lambda s: ('', s.p)\n"
+                          "lab.tempfile.gettempdir = lambda: sys.argv[1]\nlab.socket.socket = S\n"
+                          "print(lab.free_port())\n")
+                other = subprocess.run([sys.executable, "-W", "always::ResourceWarning", "-c", script, directory],
+                                       cwd=lab.ROOT, text=True, capture_output=True, check=True)
+                self.assertEqual(other.stdout.strip(), "50003", other.stderr)
+                self.assertNotIn("ResourceWarning", other.stderr)
+            finally:
+                for handle in held:
+                    handle.close()
+
+
 class VarIntTests(unittest.TestCase):
     def test_overlong_varint_is_rejected(self):
         # Five bytes with the continuation bit still set followed by 0x01: no

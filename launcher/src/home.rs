@@ -2,11 +2,22 @@
 //! sky with what it plays and whether it is ready, Play and the actions beside it, and a card with
 //! what's new and joining a friend.
 use super::*;
+use crate::a11y::A11yName;
 use crate::plate::alpha;
 use crate::shell::{action, c, label, Action};
 use theme::night;
 
 impl Launcher {
+    /// A pinned instance or a Java game keeps its version when a Nightly arrives.
+    pub(super) fn home_update(&self, tag: &str) -> Option<&Release> {
+        self.updates.horizon.as_ref().filter(|_| {
+            !tag.is_empty()
+                && self
+                    .selected_instance()
+                    .is_some_and(|i| i.follows_horizon())
+        })
+    }
+
     /// The focal point: what will start and its state, the instance's name, when it was played,
     /// and an update when one waits. No `tag`: a Java instance's Minecraft (`game` then names its
     /// loader too).
@@ -28,14 +39,14 @@ impl Launcher {
             if tag.is_empty() {
                 "Minecraft"
             } else {
-                "Horizon"
+                "KNG Client"
             },
             |i| i.name.as_str(),
         );
         let mut what = vec![format!("Minecraft: Java Edition {game}")];
         if !tag.is_empty() {
             what.push(format!(
-                "Horizon {}",
+                "KNG Client {}",
                 horizon_launcher::nightly::label(tag)
                     .or_else(|| horizon_launcher::build_import::label(tag))
                     .unwrap_or_else(|| tag.trim_start_matches('v').to_string())
@@ -60,25 +71,30 @@ impl Launcher {
                 None => div().child(label).into_any_element(),
             }
         });
-        // The official server's own count, from its status ping: opens the Servers page, where
-        // it is listed.
-        let official = self.official_players.map(|count| {
-            div()
-                .id("official-players")
-                .cursor_pointer()
-                .hover(move |s| s.text_color(ink))
-                .child(format!(
-                    "· {}",
-                    trf(
-                        "{count} on the official SMP",
-                        &[("count", &thousands(count))]
-                    )
-                ))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.go(Page::Servers);
-                    cx.notify();
-                }))
-        });
+        // The official server's own count, from its status ping: suppressed when the top-bar SMP
+        // button already shows it.
+        let official = self
+            .official_smp_address()
+            .is_none()
+            .then_some(self.official_players)
+            .flatten()
+            .map(|count| {
+                div()
+                    .id("official-players")
+                    .cursor_pointer()
+                    .hover(move |s| s.text_color(ink))
+                    .child(format!(
+                        "· {}",
+                        trf(
+                            "{count} on the official SMP",
+                            &[("count", &thousands(count))]
+                        )
+                    ))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.go(Page::Servers);
+                        cx.notify();
+                    }))
+            });
         let state = div()
             .flex()
             .items_center()
@@ -119,9 +135,14 @@ impl Launcher {
                     ),
             )
             .children(instance.map(|i| {
-                shell::text(night::UI, c(n.ink_soft)).child(instances_page::played_line(i))
+                let mut line = instances_page::played_line(i);
+                if let Some(total) = self.total_played_text() {
+                    line.push(' ');
+                    line.push_str(&total);
+                }
+                shell::text(night::UI, c(n.ink_soft)).child(line)
             }));
-        // A Java instance (no Horizon tag) isn't offered Horizon's updates; a Stable one is offered
+        // A Java instance (no KNG Client tag) isn't offered KNG Client's updates; a Stable one is offered
         // its channel's build, as in the glass look.
         let stable = self
             .selected_instance()
@@ -139,7 +160,7 @@ impl Launcher {
                 .child(div().size(px(6.)).bg(c(n.accent_hi)))
                 .child(trf(
                     "{version} available",
-                    &[("version", update_name(&release))],
+                    &[("version", update_name(release))],
                 ));
             hero = hero.child(match installing {
                 Some((_, p)) => line
@@ -163,10 +184,7 @@ impl Launcher {
                         .hover(|s| s.opacity(0.8))
                         .child(tr("Install"))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            match offer.clone().filter(|_| stable) {
-                                Some(release) => this.install_stable_update(release),
-                                None => this.install_update(),
-                            }
+                            this.install_update();
                             cx.notify();
                         })),
                 ),
@@ -213,11 +231,18 @@ impl Launcher {
         hero
     }
 
-    /// Play, then what else the instance offers: its version (Horizon), its mods, its folder.
+    /// Play, then what else the instance offers: its version (KNG Client), its mods, its folder.
     /// `ready`: prepared, or a Java instance (its game comes with Play).
     pub(super) fn home_actions(&self, ready: bool, java: bool, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let state = self.selected_game_state();
+        if self.picker.builds.busy() && matches!(state, SelectedGameState::Idle) {
+            return div().child(
+                action("picker-wait", Action::Main, &t)
+                    .cursor_default()
+                    .child(label(tr("Getting ready…").to_string())),
+            );
+        }
         let any_game_active = !matches!(state, SelectedGameState::Idle);
         let is_selected_starting = matches!(state, SelectedGameState::SelectedStarting);
         let other_starting_without_home = matches!(
@@ -243,8 +268,7 @@ impl Launcher {
             _ => None,
         };
         if self.preparing {
-            // Play waits for the steps below it; a download can stop (the next one goes on from
-            // there).
+            // Play waits for the steps below it. Cancel also stops the preparer after download.
             let download = download_progress();
             let busy = match download {
                 Some((done, total)) => format!(
@@ -264,12 +288,14 @@ impl Launcher {
                         .cursor_default()
                         .child(crate::glass_ui::tabular(label(busy))),
                 )
-                .children(download.map(|_| {
+                .children(self.prepare_job.as_ref().map(|_| {
                     action("download-cancel", Action::Quiet, &t)
+                        .a11y_name(tr("Cancel"))
                         .child(label(tr("Cancel").to_string()))
-                        .on_click(|_, _, _| {
-                            horizon_launcher::mojang::CANCEL.store(true, Ordering::Relaxed)
-                        })
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.cancel_preparation();
+                            cx.notify();
+                        }))
                 }));
         }
         let mut play = if let Some((phase, status)) = other_game {
@@ -282,8 +308,17 @@ impl Launcher {
                 .max_w(px(360.))
                 .overflow_hidden()
                 .child(div().flex_none().size(px(6.)).bg(dot))
+                .a11y_name(status.clone())
                 .child(label(status).min_w_0().truncate())
         } else {
+            let shown = match state {
+                // The step a start is on, once it said one.
+                SelectedGameState::SelectedStarting => {
+                    self.play_step.now().unwrap_or(tr("Starting")).to_owned()
+                }
+                SelectedGameState::SelectedRunning { .. } => tr("Running").to_string(),
+                _ => tr("Play").to_string(),
+            };
             action("play", Action::Main, &t)
                 .min_w(px(180.))
                 .child(
@@ -291,14 +326,8 @@ impl Launcher {
                         .relative()
                         .child(blocks::icon("play", 20., c(t.night.on_accent))),
                 )
-                .child(label(match state {
-                    // The step a start is on, once it said one.
-                    SelectedGameState::SelectedStarting => {
-                        self.play_step.now().unwrap_or(tr("Starting")).to_owned()
-                    }
-                    SelectedGameState::SelectedRunning { .. } => tr("Running").to_string(),
-                    _ => tr("Play").to_string(),
-                }))
+                .a11y_name(shown.clone())
+                .child(label(shown))
         };
         match play_press(
             ready,
@@ -337,6 +366,7 @@ impl Launcher {
                     && self.pre_launch_stoppable())
                 .then(|| {
                     action("pre-launch-cancel", Action::Quiet, &t)
+                        .a11y_name(tr("Cancel"))
                         .child(label(tr("Cancel").to_string()))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.stop_pre_launch();
@@ -344,10 +374,11 @@ impl Launcher {
                         }))
                 }),
             )
-            // Horizon's versions don't apply to a Java instance.
+            // KNG Client's versions don't apply to a Java instance.
             .children((!java).then(|| self.picker(cx)))
             .child(
                 action("home-mods", Action::Quiet, &t)
+                    .a11y_name(tr("Mods"))
                     .child(label(tr("Mods").to_string()))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.go(Page::Mods);
@@ -356,6 +387,7 @@ impl Launcher {
             )
             .children(folder.map(|home| {
                 action("home-folder", Action::Quiet, &t)
+                    .a11y_name(tr("Folder"))
                     .child(label(tr("Folder").to_string()))
                     .on_click(move |_, _, cx| {
                         let _ = std::fs::create_dir_all(&home);
@@ -364,7 +396,7 @@ impl Launcher {
             }))
     }
 
-    /// The card beside the hero, for a Horizon version: a line from a release's notes, and
+    /// The card beside the hero, for a KNG Client version: a line from a release's notes, and
     /// joining a friend with their invite code.
     pub(super) fn home_card(&self, tag: &str, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
@@ -439,13 +471,11 @@ impl Launcher {
             .px(px(12.))
             .overflow_hidden()
             .rounded(px(night::RADIUS_CONTROL))
-            .border_1()
-            .border_color(if focused {
-                c(n.accent_hi)
+            .bg(if focused {
+                alpha(n.accent_hi, 0.14)
             } else {
-                alpha(n.stroke, 2. * n.stroke_alpha).into()
+                alpha(n.page, 0.6)
             })
-            .bg(alpha(n.page, 0.6))
             .font_family(theme::MONO)
             .text_size(px(12.))
             .cursor_text()
@@ -471,10 +501,17 @@ impl Launcher {
                 cx.stop_propagation();
                 cx.notify();
             }));
+        let field = crate::a11y::text_input(
+            "friend-code",
+            field,
+            tr("Paste an invite code"),
+            self.friend_code.text().to_string(),
+        );
         let field = line_edit::mouse(field, cx, |this| &mut this.friend_code);
         let valid = horizon_friends::invite::parse(self.friend_code.text()).is_some();
-        let mut join =
-            action("join-friend", Action::Raised, &t).child(label(tr("Join").to_string()));
+        let mut join = action("join-friend", Action::Raised, &t)
+            .a11y_name(tr("Join"))
+            .child(label(tr("Join").to_string()));
         if can_play && valid {
             join = join.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.join_friend();
@@ -520,26 +557,9 @@ impl Launcher {
     pub(super) fn steps(&self, version: &str, left: Option<Duration>) -> Div {
         let t = self.theme;
         let n = t.night;
-        let now = backend::prepare_step();
-        let download = download_progress();
-        let doing = match (download, now) {
-            (Some((done, total)), backend::PrepareStep::Files) => trf(
-                "Downloading Minecraft {version} from Mojang · {done} of {total} files",
-                &[
-                    ("version", version),
-                    ("done", &thousands(done as u64)),
-                    ("total", &thousands(total as u64)),
-                ],
-            ),
-            (Some((done, total)), _) => trf(
-                "Downloading from Mojang · {done} of {total} files",
-                &[
-                    ("done", &thousands(done as u64)),
-                    ("total", &thousands(total as u64)),
-                ],
-            ),
-            (None, _) => self.prepare_log.back().cloned().unwrap_or_default(),
-        };
+        let preparation = Preparation::current();
+        let now = preparation.step;
+        let doing = preparation.label(version, self.prepare_log.back());
         let left = left.map(|d| match d.as_secs().div_ceil(60) {
             0 | 1 => tr("about a minute left").to_string(),
             m => trf("about {n} min left", &[("n", &m.to_string())]),
@@ -581,13 +601,11 @@ impl Launcher {
             .flex_col()
             .gap(px(10.))
             .max_w(px(620.))
-            .child(div().flex().child(progress_bar(
-                download.map(|(done, total)| {
-                    let f = done as f32 / total as f32;
-                    (f, f)
-                }),
-                &t,
-            )))
+            .child(
+                div()
+                    .flex()
+                    .child(progress_bar(preparation.fraction().map(|f| (f, f)), &t)),
+            )
             .child(
                 div()
                     .flex()

@@ -74,7 +74,7 @@ fn a_client_copy_takes_no_fall_damage() {
         1.0,
         &mut events,
         None,
-        DamageKind::Fall,
+        horizon_world::block_landing::LandingDamage::Fall,
     );
     assert_eq!(m.health, health);
     assert_eq!(m.hurt_time, 0);
@@ -88,7 +88,7 @@ fn a_client_copy_takes_no_fall_damage() {
         1.0,
         &mut events,
         None,
-        DamageKind::Fall,
+        horizon_world::block_landing::LandingDamage::Fall,
     );
     assert!(server.health < health);
 }
@@ -105,6 +105,8 @@ fn a_hurt_horse_reports_the_body_armour_wear() {
         attacker: None,
         from: None,
         attacker_species: None,
+        direct: false,
+        direct_on_fire: false,
     };
     let mut m = horse();
     m.extra

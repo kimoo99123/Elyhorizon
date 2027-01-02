@@ -107,7 +107,6 @@ fn part_matrix(parent: Mat4, p: &[f32; 9]) -> Mat4 {
         * Mat4::from_scale(Vec3::new(p[6], p[7], p[8]))
 }
 /// `ModelPart.render` of `part` (named `name`) as item quads.
-#[allow(clippy::too_many_arguments)]
 fn draw(
     part: &ModelPart,
     name: &str,
@@ -146,7 +145,9 @@ fn draw(
                 ]
             }),
             foil_uv: poly.map(|v| [v[3], v[4]]),
+            nested: false,
             gui_glint_uv: None,
+            gui_blocks: false,
             normal,
             color,
             foil,
@@ -154,6 +155,7 @@ fn draw(
             cull_back: false,
             translucent: false,
             oit: false,
+            entity_sprite: Some([sprite.u0, sprite.v0]),
         });
     }
     for (child_name, child) in &part.children {
@@ -480,7 +482,6 @@ pub(super) fn submit_book(
 }
 
 /// `SpecialModelRenderer.submit`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn submit(
     renderer: &ItemRenderer,
     model: &SpecialModel,

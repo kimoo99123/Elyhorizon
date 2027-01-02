@@ -2,7 +2,7 @@
 pub use crate::dispatch_scope::ModGuard;
 use crate::dispatch_scope::backend;
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 // Frame identity is part of crash ownership: converted-package scopes must be
 // hidden by nested native calls and must expire when their owning frame exits.
 #[derive(Clone, Copy)]
@@ -10,11 +10,21 @@ struct CrashOwner {
     call: Option<ModCall>,
     frame: u64,
     next_frame: u64,
+    has_retired: bool,
 }
+type Predecessor = (u64, Option<ModCall>);
 thread_local! {
     static CURRENT_CRASH_OWNER: Cell<CrashOwner> = const { Cell::new(CrashOwner {
-        call: None, frame: 0, next_frame: 0,
+        call: None, frame: 0, next_frame: 0, has_retired: false,
     }) };
+    // Only out-of-order drops need storage beyond the guards themselves.
+    static RETIRED: RefCell<Vec<(u64, Predecessor)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) struct NativeFrame {
+    token: u64,
+    outer: Predecessor,
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 // hidden: platform-owned instrumentation plumbing, not a mod authoring surface.
 #[doc(hidden)]
@@ -28,32 +38,62 @@ pub fn native_frame() -> Option<u64> {
         .flatten()
 }
 #[inline]
-pub(crate) fn push(call: ModCall) -> (u64, Option<ModCall>) {
+pub(crate) fn push(call: ModCall) -> Option<NativeFrame> {
     CURRENT_CRASH_OWNER
         .try_with(|owner| {
             let mut current = owner.get();
+            let token = current.next_frame.checked_add(1)?;
             let outer = (current.frame, current.call);
-            current.frame = match current.next_frame.checked_add(1) {
-                Some(next) => {
-                    current.next_frame = next;
-                    next
-                }
-                None => 0,
-            };
+            current.next_frame = token;
+            current.frame = token;
             current.call = Some(call);
             owner.set(current);
-            outer
+            Some(NativeFrame {
+                token,
+                outer,
+                _thread: std::marker::PhantomData,
+            })
         })
-        .unwrap_or((0, None))
+        .ok()
+        .flatten()
 }
-#[inline]
-pub(crate) fn pop(frame: u64, call: Option<ModCall>) {
-    let _ = CURRENT_CRASH_OWNER.try_with(|owner| {
-        let mut current = owner.get();
-        current.frame = frame;
-        current.call = call;
-        owner.set(current);
-    });
+
+impl Drop for NativeFrame {
+    #[inline]
+    fn drop(&mut self) {
+        let _ = CURRENT_CRASH_OWNER.try_with(|owner| {
+            let mut current = owner.get();
+            if current.frame == self.token && !current.has_retired {
+                (current.frame, current.call) = self.outer;
+            } else {
+                self.retire(&mut current);
+            }
+            owner.set(current);
+        });
+    }
+}
+
+impl NativeFrame {
+    #[cold]
+    fn retire(&self, current: &mut CrashOwner) {
+        let restored = RETIRED.try_with(|retired| {
+            let mut retired = retired.borrow_mut();
+            if current.frame != self.token {
+                retired.push((self.token, self.outer));
+            } else {
+                let mut outer = self.outer;
+                while let Some(index) = retired.iter().position(|(token, _)| *token == outer.0) {
+                    outer = retired.swap_remove(index).1;
+                }
+                (current.frame, current.call) = outer;
+            }
+            current.has_retired = !retired.is_empty();
+        });
+        if restored.is_err() && current.frame == self.token {
+            // TLS teardown: no predecessor can be checked for liveness.
+            (current.frame, current.call) = (0, None);
+        }
+    }
 }
 // no wire: process-local crash attribution uses static runtime identities; not a hook payload.
 /// A call into one hook of a native mod.
@@ -169,6 +209,63 @@ pub fn current_native_mod() -> Option<&'static str> {
 #[inline]
 pub fn enter_native_mod(call: ModCall) -> ModGuard {
     crate::dispatch_scope::enter(call)
+}
+
+thread_local! {
+    static RECOVERY_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether the current thread is inside a recoverable mod-callback scope.
+/// The crash panic hook checks this so contained callback panics are logged
+/// without writing a crash report or marking the integrated server as crashed.
+// hidden: platform-owned instrumentation plumbing, not a mod authoring surface.
+#[doc(hidden)]
+#[inline]
+pub fn in_recovery_scope() -> bool {
+    RECOVERY_DEPTH.with(|depth| depth.get() > 0)
+}
+
+/// Let the panic hook report an engine failure even when a recoverable callback called in.
+/// Record only an unwind that starts here, since mod destructors can also call the engine.
+// hidden: platform-owned instrumentation plumbing, not a mod authoring surface.
+#[doc(hidden)]
+#[must_use]
+#[inline]
+pub fn enter_engine_call(unwound: &Cell<bool>) -> impl Drop + '_ {
+    struct EngineCall<'a> {
+        depth: u32,
+        panicking: bool,
+        unwound: &'a Cell<bool>,
+    }
+    impl Drop for EngineCall<'_> {
+        #[inline]
+        fn drop(&mut self) {
+            RECOVERY_DEPTH.with(|depth| depth.set(self.depth));
+            if !self.panicking && std::thread::panicking() {
+                self.unwound.set(true);
+            }
+        }
+    }
+    EngineCall {
+        depth: RECOVERY_DEPTH.with(|depth| depth.replace(0)),
+        panicking: std::thread::panicking(),
+        unwound,
+    }
+}
+
+/// Run `f` inside a recoverable scope, catching unwinds and restoring the scope on exit.
+// hidden: platform-owned instrumentation plumbing, not a mod authoring surface.
+#[doc(hidden)]
+pub fn catch_in_recovery_scope<T>(f: impl FnOnce() -> T) -> std::thread::Result<T> {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            RECOVERY_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        }
+    }
+    RECOVERY_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    let _reset = Reset;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
 }
 /// The current hosted package call.
 pub fn current_converted_call() -> Option<ConvertedCall> {

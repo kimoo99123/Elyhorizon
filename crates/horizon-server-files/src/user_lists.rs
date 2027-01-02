@@ -11,6 +11,9 @@ use horizon_java_properties::{civil_from_days, days_from_civil, now_millis};
 use horizon_protocol::crypto::uuid_string;
 use std::{cmp::Ordering, path::PathBuf};
 
+mod startup;
+pub use startup::load_dedicated_lists;
+
 /// A map key: a Java String.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JKey(pub String);
@@ -53,16 +56,54 @@ impl NameAndId {
     }
 }
 
-/// BanListEntry.DATE_FORMAT ("yyyy-MM-dd HH:mm:ss Z"), written in UTC.
+/// `BanListEntry.DATE_FORMAT` (`"yyyy-MM-dd HH:mm:ss Z"`, `Locale.ROOT`), also usercache.json's
+/// `CachedUserNameToIdResolver.createDateFormat`: a `SimpleDateFormat` with no zone set, so it writes in
+/// the server machine's zone.
 pub fn format_date(millis: i64) -> String {
-    let secs = millis.div_euclid(1000);
+    format_date_at(millis, crate::local_zone::offset_at(millis))
+}
+/// That format at `offset` seconds east of UTC. `Z` is the offset in whole minutes, `+hhmm` / `-hhmm`.
+pub fn format_date_at(millis: i64, offset: i32) -> String {
+    let (date, time) = wall_clock(millis, offset);
+    let minutes = offset / 60;
+    let sign = if minutes < 0 { '-' } else { '+' };
+    let minutes = minutes.abs();
+    format!("{date} {time} {sign}{:02}{:02}", minutes / 60, minutes % 60)
+}
+/// `PlayerList.BAN_DATE_FORMAT` (`"yyyy-MM-dd 'at' HH:mm:ss z"`, `Locale.ROOT`), a ban's expiry on the
+/// kick screen (`PlayerList.canPlayerLogin`), in the server machine's zone.
+pub fn format_ban_date(millis: i64) -> String {
+    format_ban_date_at(
+        millis,
+        crate::local_zone::offset_at(millis),
+        crate::local_zone::is_utc(),
+    )
+}
+/// That format at `offset` seconds east of UTC. Java 25's root-locale `z` names no zone by its
+/// abbreviation (Berlin is `GMT+01:00`, not `CET`): it is `UTC` for the UTC zones (`utc_zone`), `GMT`
+/// for any other zone at offset 0, else `GMT+hh:mm` / `GMT-hh:mm`.
+pub fn format_ban_date_at(millis: i64, offset: i32, utc_zone: bool) -> String {
+    let (date, time) = wall_clock(millis, offset);
+    let minutes = offset / 60;
+    let zone = if utc_zone {
+        "UTC".to_owned()
+    } else if minutes == 0 {
+        "GMT".to_owned()
+    } else {
+        let sign = if minutes < 0 { '-' } else { '+' };
+        let minutes = minutes.abs();
+        format!("GMT{sign}{:02}:{:02}", minutes / 60, minutes % 60)
+    };
+    format!("{date} at {time} {zone}")
+}
+/// `yyyy-MM-dd` and `HH:mm:ss` of `millis` on a clock `offset` seconds east of UTC.
+fn wall_clock(millis: i64, offset: i32) -> (String, String) {
+    let secs = millis.div_euclid(1000) + i64::from(offset);
     let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
     let rem = secs.rem_euclid(86_400);
-    format!(
-        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} +0000",
-        rem / 3600,
-        rem / 60 % 60,
-        rem % 60
+    (
+        format!("{y:04}-{m:02}-{d:02}"),
+        format!("{:02}:{:02}:{:02}", rem / 3600, rem / 60 % 60, rem % 60),
     )
 }
 /// The lenient SimpleDateFormat parse of that pattern: fields may overflow
@@ -383,6 +424,14 @@ pub enum Change<E> {
     Removed(E),
 }
 
+/// The dedicated ban loaders and old-list converters only catch IOExceptions.
+/// A malformed document stops them before they can save a replacement.
+#[derive(Debug)]
+pub(crate) enum LoadError {
+    Read(std::io::Error),
+    Parse(String),
+}
+
 /// StoredUserList.
 pub struct UserList<E: Entry> {
     pub file: PathBuf,
@@ -474,6 +523,29 @@ impl<E: Entry> UserList<E> {
         self.told(Change::Added(entry));
         Ok(true)
     }
+    /// `remove` with the same guarantee as `try_add`: when the file can't be written the error comes
+    /// back, the list is exactly as it was (its order included) and no watcher is told. A failed
+    /// save leaves the list as it was saved again, which replaces a recovery copy or emptied file.
+    pub fn try_remove(&mut self, user: &E::User) -> std::io::Result<bool> {
+        let key = JKey(E::key(user));
+        let mut staged = self.map.snapshot();
+        let Some(entry) = staged.remove(&key) else {
+            return Ok(false);
+        };
+        if let Err(e) = self.write(&Self::json_of(&staged)) {
+            if let Err(restore) = self.save() {
+                log::error!(
+                    "Could not save {} again as it was after a refused change ({restore}); \
+                     its next load may be missing the entry",
+                    self.file.display()
+                );
+            }
+            return Err(e);
+        }
+        self.map = staged;
+        self.told(Change::Removed(entry));
+        Ok(true)
+    }
     pub fn remove(&mut self, user: &E::User) -> bool {
         let Some(entry) = self.map.remove(&JKey(E::key(user))) else {
             return false;
@@ -522,6 +594,37 @@ impl<E: Entry> UserList<E> {
     /// StoredUserList.load: a missing file leaves the list as it is; a path that exists but cannot
     /// be read is an error, as vanilla's reader throws before it clears the map.
     pub fn load(&mut self) -> Result<(), String> {
+        self.load_detailed().map_err(|error| match error {
+            LoadError::Read(e) => format!("{}: {e}", self.file.display()),
+            LoadError::Parse(e) => e,
+        })
+    }
+
+    /// A running server already has a list to enforce. Keep it, including its order,
+    /// if loading fails even partway through the entries. A blank document or an
+    /// entry that cannot be read is a failed load here, not a replacement: both are
+    /// how an incomplete hand edit looks, and the next change would save the partial
+    /// result over the file. An explicit `[]` still clears the list. Initial loads
+    /// use vanilla's handling of partial lists in `load`.
+    pub fn reload(&mut self) -> Result<(), String> {
+        let previous = self.map.snapshot();
+        let result = self
+            .load_detailed_strict(true)
+            .map_err(|error| match error {
+                LoadError::Read(e) => format!("{}: {e}", self.file.display()),
+                LoadError::Parse(e) => e,
+            });
+        if result.is_err() {
+            self.map = previous;
+        }
+        result
+    }
+
+    pub(crate) fn load_detailed(&mut self) -> Result<(), LoadError> {
+        self.load_detailed_strict(false)
+    }
+
+    fn load_detailed_strict(&mut self, strict: bool) -> Result<(), LoadError> {
         match read_saved(&self.file, |bytes| Self::whole(&read_utf8(bytes))) {
             Ok((text, copy)) => {
                 if let Some(copy) = copy {
@@ -531,32 +634,52 @@ impl<E: Entry> UserList<E> {
                         copy.display()
                     );
                 }
-                self.load_str(&text)
+                self.load_str_strict(&text, strict)
+                    .map_err(LoadError::Parse)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("{}: {e}", self.file.display())),
+            Err(e) => Err(LoadError::Read(e)),
         }
     }
     /// `text` is a list every entry of which [`Self::load_str`] reads, none skipped.
     fn whole(text: &str) -> bool {
-        matches!(json::parse(text, false), Ok(Json::Array(items)) if items
+        matches!(json::parse(text, true), Ok(Json::Array(items)) if items
             .iter()
             .all(|item| matches!(item, Json::Object(_)) && E::from_json(item).is_some()))
     }
+    /// StoredUserList.load clears the map before Gson reads the entire array document.
+    /// Trailing data therefore fails before even the first entry can be added.
     pub fn load_str(&mut self, text: &str) -> Result<(), String> {
+        self.load_str_strict(text, false)
+    }
+
+    /// With `strict`, a blank document and an entry that cannot be read are errors
+    /// instead of an empty or partial list (see `reload`); the error says neither
+    /// the entry nor the file's contents.
+    fn load_str_strict(&mut self, text: &str, strict: bool) -> Result<(), String> {
         self.map = JavaHashMap::default();
         if text.trim().is_empty() {
-            return Ok(());
+            return if strict {
+                Err("The list file is blank".into())
+            } else {
+                Ok(())
+            };
         }
-        let Json::Array(items) = json::parse(text, false)? else {
+        let Json::Array(items) = json::parse(text, true)? else {
             return Err("Expected a JSON array".into());
         };
         for item in items {
             if !matches!(item, Json::Object(_)) {
                 return Err("Expected entry to be an object".into());
             }
-            if let Some(e) = E::from_json(&item) {
-                self.map.put(JKey(E::key(e.user())), e);
+            match E::from_json(&item) {
+                Some(e) => {
+                    self.map.put(JKey(E::key(e.user())), e);
+                }
+                None if strict => {
+                    return Err("An entry in the list file could not be read".into());
+                }
+                None => {}
             }
         }
         Ok(())
@@ -599,7 +722,7 @@ pub(crate) fn read_saved(
     if !lock.held() {
         return Ok((text, None));
     }
-    if matches!(json::parse(&text, false), Ok(Json::Array(_))) {
+    if matches!(json::parse(&text, true), Ok(Json::Array(_))) {
         // The file is whole, so no copy holds anything to recover: a copy left in place (the folder
         // or a copy could not be listed or removed) is only ever read against a cut-off file.
         for copy in crate::durable::kept_copies(file).unwrap_or_default() {
@@ -901,6 +1024,32 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[test]
+    fn trailing_data_invalidates_both_a_list_and_its_recovery_copy() {
+        let dir = crate::durable::scratch_dir("lists-trailing");
+        let file = dir.join("whitelist.json");
+        let valid = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Alex"}]"#;
+        let mut white = WhiteList::new(&file);
+        white.load_str(&format!("{valid} \r\n\t")).unwrap();
+        assert_eq!(white.entries()[0].user.name, "Alex");
+
+        // A cut-off save must not restore just the first array of a malformed copy.
+        let two = format!("{valid} []");
+        let copy = crate::durable::cut_off_write_in_place(&file, two.as_bytes());
+        assert!(white.load().is_err());
+        assert!(white.is_empty());
+        assert!(copy.exists());
+
+        // Nor may a malformed primary file count as whole and discard the copy.
+        for suffix in ["[]", " // comment", "\n/* comment */"] {
+            std::fs::write(&file, format!("{valid}{suffix}")).unwrap();
+            assert!(white.load().is_err(), "{suffix:?}");
+            assert!(white.is_empty());
+            assert!(copy.exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A copy holding an entry the list would skip is not loaded.
     #[test]
     fn a_copy_with_an_invalid_entry_is_not_loaded() {
@@ -954,10 +1103,151 @@ mod tests {
             parse_date("2026-10-12 08:00:00 +0000")
         );
         assert_eq!(
-            format_date(parse_date("2026-10-12 08:00:00 +0000").unwrap()),
+            format_date_at(parse_date("2026-10-12 08:00:00 +0000").unwrap(), 0),
             "2026-10-12 08:00:00 +0000"
         );
         assert_eq!(parse_date("forever"), None);
+    }
+
+    /// `BanListEntry.DATE_FORMAT` and `PlayerList.BAN_DATE_FORMAT` on a machine in another zone: each
+    /// expected value is what Java 25 printed for 2026-11-18 15:00:00 UTC with `TZ` set to that zone.
+    #[test]
+    fn dates_are_written_in_the_machines_zone() {
+        let at = 1_795_014_000_000;
+        for (zone, offset, utc, file, kick) in [
+            (
+                "Europe/Berlin",
+                3600,
+                false,
+                "2026-11-18 16:00:00 +0100",
+                "2026-11-18 at 16:00:00 GMT+01:00",
+            ),
+            (
+                "America/New_York",
+                -5 * 3600,
+                false,
+                "2026-11-18 10:00:00 -0500",
+                "2026-11-18 at 10:00:00 GMT-05:00",
+            ),
+            (
+                "Asia/Kathmandu",
+                20_700,
+                false,
+                "2026-11-18 20:45:00 +0545",
+                "2026-11-18 at 20:45:00 GMT+05:45",
+            ),
+            (
+                "America/St_Johns",
+                -12_600,
+                false,
+                "2026-11-18 11:30:00 -0330",
+                "2026-11-18 at 11:30:00 GMT-03:30",
+            ),
+            (
+                "Asia/Tokyo",
+                9 * 3600,
+                false,
+                "2026-11-19 00:00:00 +0900",
+                "2026-11-19 at 00:00:00 GMT+09:00",
+            ),
+            (
+                "Europe/London",
+                0,
+                false,
+                "2026-11-18 15:00:00 +0000",
+                "2026-11-18 at 15:00:00 GMT",
+            ),
+            (
+                "UTC",
+                0,
+                true,
+                "2026-11-18 15:00:00 +0000",
+                "2026-11-18 at 15:00:00 UTC",
+            ),
+        ] {
+            assert_eq!(format_date_at(at, offset), file, "{zone}");
+            assert_eq!(parse_date(file), Some(at), "{zone}");
+            assert_eq!(format_ban_date_at(at, offset, utc), kick, "{zone}");
+        }
+    }
+
+    /// The entrypoints that read the machine's zone (`format_date`, `format_ban_date`,
+    /// `one_month_later`) really do: each case runs this test alone in a fresh process with `TZ`
+    /// set, against the strings Java 25 printed in that zone. The explicit-offset test above cannot
+    /// catch a broken `Local`/`is_utc` wiring, so this one pins it (Berlin's month crosses the end
+    /// of summer time; London at offset 0 is `GMT`, where UTC itself is `UTC`).
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "daily"]
+    fn the_machine_zone_entrypoints_use_the_process_zone() {
+        use crate::user_cache::one_month_later;
+        const CHILD: &str = "HORIZON_TEST_MACHINE_ZONE_CHILD";
+        /// (the `TZ` the child runs under, `format_date` and `format_ban_date` at 2026-11-18
+        /// 15:00:00 UTC, the October instant a month is counted from, that month later in the zone)
+        const CASES: [(&str, &str, &str, &str, &str); 4] = [
+            (
+                "Europe/Berlin",
+                "2026-11-18 16:00:00 +0100",
+                "2026-11-18 at 16:00:00 GMT+01:00",
+                "2026-10-01 12:00:00 +0200",
+                "2026-11-01 12:00:00 +0100",
+            ),
+            (
+                "Europe/London",
+                "2026-11-18 15:00:00 +0000",
+                "2026-11-18 at 15:00:00 GMT",
+                "2026-10-01 12:00:00 +0100",
+                "2026-11-01 12:00:00 +0000",
+            ),
+            (
+                "UTC",
+                "2026-11-18 15:00:00 +0000",
+                "2026-11-18 at 15:00:00 UTC",
+                "2026-10-01 12:00:00 +0000",
+                "2026-11-01 12:00:00 +0000",
+            ),
+            (
+                "posix/Etc/UTC",
+                "2026-11-18 15:00:00 +0000",
+                "2026-11-18 at 15:00:00 UTC",
+                "2026-10-01 12:00:00 +0000",
+                "2026-11-01 12:00:00 +0000",
+            ),
+        ];
+        if std::env::var_os(CHILD).is_none() {
+            let module = module_path!().split_once("::").unwrap().1;
+            for (zone, ..) in CASES {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--include-ignored",
+                        "--exact",
+                        &format!("{module}::the_machine_zone_entrypoints_use_the_process_zone"),
+                        "--nocapture",
+                    ])
+                    .env(CHILD, "1")
+                    .env("TZ", zone)
+                    .output()
+                    .unwrap();
+                assert!(
+                    String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+                    "machine-zone child for {zone} did not run: {}",
+                    String::from_utf8_lossy(&output.stdout)
+                );
+                assert!(
+                    output.status.success(),
+                    "{zone}\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            return;
+        }
+        let tz = std::env::var("TZ").unwrap();
+        let case = CASES.iter().find(|case| case.0 == tz).unwrap();
+        let at = 1_795_014_000_000;
+        assert_eq!(format_date(at), case.1, "{tz}");
+        assert_eq!(format_ban_date(at), case.2, "{tz}");
+        let month_from = parse_date(case.3).unwrap();
+        assert_eq!(format_date(one_month_later(month_from)), case.4, "{tz}");
     }
 
     /// `SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.ROOT).parse`, as `BanListEntry` and
@@ -1121,6 +1411,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_failed_save_leaves_the_list_as_it_was() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-lists-trysave-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("whitelist.json");
+        let mut white = WhiteList::new(&file);
+        let kim = || WhiteEntry {
+            user: NameAndId::offline("Kim"),
+        };
+        assert!(white.try_add(kim()).unwrap());
+        // The file's place is taken by a directory, so a write cannot succeed.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(white.try_remove(&NameAndId::offline("Kim")).is_err());
+        assert!(white.contains(&NameAndId::offline("Kim")), "still listed");
+        let lee = WhiteEntry {
+            user: NameAndId::offline("Lee"),
+        };
+        assert!(white.try_add(lee).is_err());
+        assert!(!white.contains(&NameAndId::offline("Lee")), "never listed");
+        std::fs::remove_dir(&file).unwrap();
+        assert!(white.try_remove(&NameAndId::offline("Kim")).unwrap());
+        assert!(!white.try_remove(&NameAndId::offline("Kim")).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Java's reader gives one U+FFFD for an encoded UTF-16 surrogate (`ED A0 80`, and its truncated
     /// prefixes), where `String::from_utf8_lossy` gives two or three; both are read, not taken as missing.
     #[test]
@@ -1172,6 +1489,44 @@ mod tests {
         assert!(missing.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A live reload is not vanilla's startup load: a blank file or one with an entry
+    /// that cannot be read is an incomplete edit, not a replacement, so the live list
+    /// stays. `[]` still clears it, and a complete file still replaces it.
+    #[test]
+    fn a_reload_keeps_the_live_list_for_a_blank_or_partly_invalid_file() {
+        let dir = crate::durable::scratch_dir("lists-reload-invalid");
+        let file = dir.join("whitelist.json");
+        let alice = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Alice"}]"#;
+        std::fs::write(&file, alice).unwrap();
+        let mut white = WhiteList::new(&file);
+        white.load().unwrap();
+        assert_eq!(white.entries().len(), 1);
+
+        let other = r#"{"uuid":"853c80ef-3c37-49fd-aa49-938b674adae6","name":"Other"}"#;
+        for bad in [
+            "",
+            "  \n ",
+            "[{}]",
+            r#"[{"name":"Other","uuid":"mistyped"}]"#,
+            &format!("[{other},{{}}]"),
+        ] {
+            std::fs::write(&file, bad).unwrap();
+            assert!(white.reload().is_err(), "{bad:?}");
+            assert_eq!(white.entries().len(), 1, "{bad:?}");
+            assert_eq!(white.entries()[0].user.name, "Alice", "{bad:?}");
+        }
+
+        std::fs::write(&file, "[]").unwrap();
+        white.reload().unwrap();
+        assert!(white.is_empty());
+
+        std::fs::write(&file, format!("[{other}]")).unwrap();
+        white.reload().unwrap();
+        assert_eq!(white.entries().len(), 1);
+        assert_eq!(white.entries()[0].user.name, "Other");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -41,7 +41,6 @@ It needs no `.local/`, and writes nothing but the review record, and that only w
 
 import argparse
 import json
-import re
 import sys
 import unicodedata
 from dataclasses import dataclass, field
@@ -193,11 +192,14 @@ MAX_MARKS = 4  # the most combining marks in a row, unless the English text has 
 
 # Invisible characters a translation may carry only where its English text has the same one:
 # zero-width space and word joiner, line and paragraph separators, the byte order mark, the soft
-# hyphen, the combining grapheme joiner, the Mongolian vowel separator, the Hangul fillers and the
-# interlinear annotation controls. Tag characters, noncharacters and private-use characters are
-# checked by range (`invisible`).
+# hyphen, the combining grapheme joiner, the Mongolian vowel separator, the Hangul fillers, the
+# Khmer inherent vowels and the interlinear annotation controls. The invisible operators and
+# deprecated format characters, the shorthand and musical ones, tag characters, noncharacters and
+# private-use characters are checked by range (`invisible`). With the joiners and marks that stay
+# allowed, the bidi controls and the variation selectors, that is every character Unicode draws
+# nothing for (Default_Ignorable_Code_Point).
 INVISIBLE = frozenset("\u200b\u2060\u2028\u2029\ufeff\u00ad\u034f\u180e"
-                      "\u115f\u1160\u3164\uffa0\ufff9\ufffa\ufffb")
+                      "\u115f\u1160\u3164\uffa0\u17b4\u17b5\ufff9\ufffa\ufffb")
 # Openers of a bidi embedding or override (closed by U+202C) and of an isolate (closed by U+2069).
 EMBEDDINGS, ISOLATES = frozenset("\u202a\u202b\u202d\u202e"), frozenset("\u2066\u2067\u2068")
 # Character tables both sides read, written by tools/gen_lang_unicode_tables.py from the Unicode
@@ -228,7 +230,10 @@ def _in_table(name: str, c: str) -> bool:
 
 def invisible(c: str) -> bool:
     o = ord(c)
-    return (c in INVISIBLE or 0xE0000 <= o <= 0xE007F  # tags
+    return (c in INVISIBLE or 0xE0000 <= o <= 0xE00FF or 0xE01F0 <= o <= 0xE0FFF  # tags, and unassigned
+            or 0x2061 <= o <= 0x2065 or 0x206A <= o <= 0x206F  # invisible operators, deprecated formats
+            or 0xFFF0 <= o <= 0xFFF8  # unassigned specials
+            or 0x1BCA0 <= o <= 0x1BCA3 or 0x1D173 <= o <= 0x1D17A  # shorthand and musical formats
             or 0xFDD0 <= o <= 0xFDEF or o & 0xFFFE == 0xFFFE  # noncharacters
             or 0xE000 <= o <= 0xF8FF or 0xF0000 <= o <= 0xFFFFD or 0x100000 <= o <= 0x10FFFD)
 
@@ -313,12 +318,18 @@ def text_problem(english: str, text: str) -> str | None:
     return None
 
 
-HOLE = re.compile(r"\{([A-Za-z0-9_]+)\}")
+# (no HOLE regex: holes() below reads placeholders the way the Rust test does)
 
 
 def holes(text: str) -> set[str]:
-    """The `{name}` a launcher string fills in (`trf`)."""
-    return set(HOLE.findall(text))
+    """The `{name}` a launcher string fills in (`trf`), read as the Rust catalog test
+    reads it (`launcher/src/i18n/tests.rs`): every `{` opens a hole that ends at the
+    next `}`, whatever characters the name holds (a hyphen included)."""
+    found = set()
+    for part in text.split("{")[1:]:
+        if "}" in part:
+            found.add(part.split("}", 1)[0])
+    return found
 
 
 def entry_lines(body: str) -> list[str]:
@@ -360,12 +371,17 @@ class LangFile:
             return
         try:
             data = json.loads(body)
-        except json.JSONDecodeError as error:
+        except (ValueError, RecursionError) as error:
+            # JSONDecodeError is a ValueError; a huge number is refused with a plain
+            # ValueError and deep nesting with RecursionError, and both are corrupt here.
             self.problem = f"not JSON: {error}"
             return
         if not isinstance(data, dict) or not all(
                 isinstance(key, str) and isinstance(value, str) for key, value in data.items()):
             self.problem = "not a flat map of key to text"
+            return
+        if any("\ud800" <= c <= "\udfff" for pair in data.items() for text in pair for c in text):
+            self.problem = "a lone surrogate escape (\\ud800 to \\udfff), which is no character"
             return
         self.entries = data
         if len(entry_lines(body)) != len(data):
@@ -447,6 +463,8 @@ def launcher_rows(directory: Path, codes: set[str], review: Path | None = None) 
     the entries no person checked. Its key set is the code's job (`i18n/tests.rs`)."""
     rows = []
     for path in sorted(directory.glob("*.json")):
+        if path.name == "en.json":
+            continue  # the English source catalog Crowdin translates from, not a language
         if codes and path.stem not in codes:
             continue
         lang = LangFile(path)
@@ -560,22 +578,12 @@ def print_unreviewed(kind: str, rows: list[dict], english: dict[str, str] | None
             print(f"    {row['code']}: {text.get(key, '')}")
 
 
-def mark_reviewed(lang: Path, record_path: Path, keys: list[str]) -> list[str]:
-    """Records `keys` of `lang` as checked by a person, in their present text, and drops the
-    record's keys the file no longer has. Returns the keys `lang` does not have."""
-    entries = LangFile(lang).entries
-    record = {key: text for key, text in reviewed(record_path).items() if key in entries}
-    unknown = [key for key in keys if key not in entries]
-    for key in keys:
-        if key in entries:
-            record[key] = entries[key]
-    ordered = {key: record[key] for key in entries if key in record}
-    if ordered:
+def write_review(record_path: Path, record: dict[str, str]) -> None:
+    if record:
         record_path.parent.mkdir(parents=True, exist_ok=True)
-        record_path.write_text(json.dumps(ordered, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        record_path.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     elif record_path.exists():
         record_path.unlink()
-    return unknown
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -620,6 +628,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.fail_under is not None and args.launcher_only:
         print("--fail-under measures the game's languages; --launcher-only has none", file=sys.stderr)
         return 2
+    if args.fail_under is not None and not 0 <= args.fail_under <= 100:  # nan too
+        print("--fail-under is a percentage from 0 to 100", file=sys.stderr)
+        return 2
     result: dict = {}
     game: list[dict] = []
     reference = None
@@ -656,8 +667,12 @@ def main(argv: list[str] | None = None) -> int:
             print(error, file=sys.stderr)
             return 2
         result["launcher"] = {"files": launcher}
-    if codes and not game and not launcher and not any(rows for *_, rows in crates):
+    game_coverage = game + [row for *_, rows in crates for row in rows]
+    if codes and not game_coverage and not launcher:
         print(f"no lang file is named {' or '.join(sorted(codes))}", file=sys.stderr)
+        return 2
+    if args.fail_under is not None and not game_coverage:
+        print("--fail-under needs at least one game language in the selection", file=sys.stderr)
         return 2
 
     if args.json:
@@ -696,8 +711,7 @@ def main(argv: list[str] | None = None) -> int:
             print_launcher_keys(launcher)
 
     if args.fail_under is not None:
-        every = game + [row for *_, rows in crates for row in rows]
-        under = [row for row in every if 100 * row["coverage"] + 1e-9 < args.fail_under]
+        under = [row for row in game_coverage if 100 * row["coverage"] + 1e-9 < args.fail_under]
         for row in under:
             print(f"{row['code']}: {100 * row['coverage']:.1f}% < {args.fail_under:g}%", file=sys.stderr)
         if under:
@@ -738,19 +752,32 @@ def mark_command(args, codes: set[str]) -> int:
         print("--mark-reviewed needs keys, on the command line or in --keys-file", file=sys.stderr)
         return 2
     # Each key goes to the first folder that has it; a key none has is reported against them all.
+    # Check all inputs before writing: a broken file must not erase reviews or leave a partial update.
     left = list(keys)
+    updates = []
     for kind, lang in found:
-        entries = LangFile(lang).entries
+        source = LangFile(lang)
+        if source.problem:
+            print(f"{shown(lang)}: {source.problem}", file=sys.stderr)
+            return 2
+        entries = source.entries
         mine = [key for key in left if key in entries]
         left = [key for key in left if key not in entries]
         if not mine and len(found) > 1:
             continue
+        record_path = args.review_dir / kind / lang.name
         try:
-            mark_reviewed(lang, args.review_dir / kind / lang.name, mine)
+            record = reviewed(record_path)
         except ValueError as error:
             print(error, file=sys.stderr)
             return 2
-        print(f"{len(mine)} entries of {shown(lang)} recorded as reviewed")
+        record.update((key, entries[key]) for key in mine)
+        # Keep file order and drop keys the language no longer has.
+        ordered = {key: record[key] for key in entries if key in record}
+        updates.append((lang, record_path, ordered, len(mine)))
+    for lang, record_path, record, count in updates:
+        write_review(record_path, record)
+        print(f"{count} entries of {shown(lang)} recorded as reviewed")
     for key in left:
         print(f"{' or '.join(shown(lang) for _, lang in found)} has no key {key!r}", file=sys.stderr)
     return 1 if left else 0

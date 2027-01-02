@@ -102,6 +102,10 @@ joins the mobs near its owner and no mob between. A pet whose owner isn't in thi
 such place: it cannot teleport. The resource-backed regression teleports a wolf, a cat and a
 parrot from one herd to their owner in the next, with the third herd in a group of its own.
 
+## Villager points of interest
+
+A villager's claims are the points it already holds (its snapshot's `job`, `bed`, `potential_job` and `meeting`, at any distance) plus the POI blocks it could claim this tick: acquisition (`pois_in_range`) searches the world's POI index within 48 blocks (`POI_CLAIM`), so the planner enumerates those blocks (`villager_brain::pois_in_block_box`) once per column of villagers and claims their points, not the whole 48-block box around every villager. With no POI block in range a villager claims nothing and joins no village reader, so herds of villagers with no beds or job blocks tick apart however far a reader's village reads reach (#15519). A column too wide to enumerate (a teleporting meal's body reaches the world's floor) keeps the whole acquisition box instead.
+
 ## Teleport consumables
 
 A mob that finishes an item whose consumable has `ConsumeEffect::TeleportRandomly` (chorus fruit;
@@ -184,8 +188,9 @@ What a mod can run in a mob's turn: the hooks of its tick, `native_living_change
 `native_living_death_message`, `native_living_incoming_damage`, `native_living_damage_pre` and
 `native_living_knockback`; the hooks of its move, `native_trample` (farmland it falls on),
 `native_block_step_on` (a content mod's block it touches), and the block parts it asks there,
-`native_fall_on`, `native_bounce_on` and `native_entity_inside` (the block it lands on, the one it
-bounces off, and the ones its sweep crosses); the physics of that move,
+`native_fall_on`, `native_bounce_on`, `native_step_on` and `native_entity_inside` (the block it
+lands on, the one it bounces off, the one underfoot, and the ones its sweep crosses).
+Movement also uses
 `native_friction`, `native_block_speed_factor`, `native_block_jump_factor`, `native_is_ladder`,
 `native_makes_open_trapdoor_above_climbable`, `native_living_speed`, `native_living_jump_power`,
 `native_living_flying_speed`, `native_fluid_flow` and `native_sound_type` (the surface under it,
@@ -212,6 +217,11 @@ listens) and keep the two notifications, which the server thread tells at the jo
 turn. A mob carrying a content mod's effect keeps the tick serial while mods
 are loaded. The entity tick Pre's cancellations are heard before the loop and passed to every group.
 
+A lingering potion cloud doses its mobs at its own place in the join order (#12183): a cloud
+that joined before some of the loop's mobs doses before the turn of the first of them, every mob
+in its box, whatever their island. A tick with such a dose runs serially. A cloud that joined after
+every mob doses after the loop, so its dose does not keep the tick serial (another rule still can).
+
 The tick profiler samples on whichever thread runs a mob: each helper samples for whoever
 samples on the server thread, into its own sums, which join the server thread's when it ends.
 A sampled mob's time on a helper includes its waits for earlier mobs' level random.
@@ -228,7 +238,7 @@ Acceptance command (not validation of the default build, which keeps the loop se
 cargo test -p horizon-client --lib game::creatures::mob_islands:: -- --include-ignored --test-threads=1
 ```
 
-Set `HORIZON_TEST_RESOURCES` to prepared resources and isolate game homes as `CLAUDE.md`
+Set `HORIZON_TEST_RESOURCES` to prepared resources and isolate game homes as `AGENTS.md`
 requires. Do not set `HORIZON_TEST_SEEDS` when proving grouped execution: it forces fallback.
 
 ## Other ways a turn moves a mob

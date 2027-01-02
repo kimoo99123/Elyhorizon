@@ -15,22 +15,48 @@ use crate::graphics::ParallelTickMode;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
-/// `HORIZON_PARALLEL_TICK`, whatever the setting says: `0` keeps every tick serial, `1` turns the
-/// server tick's parallel phases on, and `verify` does too, also checking the phases that can be
-/// checked against the serial code. Unset, the setting decides.
-fn forced() -> Option<u8> {
-    static FORCED: OnceLock<Option<u8>> = OnceLock::new();
-    *FORCED.get_or_init(|| match std::env::var("HORIZON_PARALLEL_TICK").as_deref() {
-        Ok("0" | "off" | "false") => Some(0),
-        Ok("1" | "on" | "true") => Some(1),
-        Ok("verify") => Some(2),
-        _ => None,
-    })
+/// What `HORIZON_PARALLEL_TICK` asked for: the mode it forces, and whether it asks for the Auto
+/// setting instead of forcing one.
+///
+/// `0` keeps every tick serial, `1` turns the server tick's parallel phases on, `verify` does too
+/// and also checks the phases that can be checked against the serial code, and `auto` hands the
+/// decision to the machine (the setting), as the window's settings screen would. Anything else,
+/// and no variable at all, leaves the setting alone.
+fn from_env(value: Option<&str>) -> (Option<u8>, bool) {
+    match value {
+        Some("0" | "off" | "false") => (Some(0), false),
+        Some("1" | "on" | "true") => (Some(1), false),
+        Some("verify") => (Some(2), false),
+        Some("auto") => (None, true),
+        _ => (None, false),
+    }
 }
 
-/// The Parallel Tick setting, as the window last applied it; Off until it does (a dedicated
-/// server never does).
+/// What reading `HORIZON_PARALLEL_TICK` does: the mode it forces, and, for `auto`, the Auto
+/// setting, which then decides between ticks itself.
+fn init_forced(raw: Option<&str>) -> Option<u8> {
+    let (mode, auto) = from_env(raw);
+    if auto {
+        apply_setting(ParallelTickMode::Auto);
+    }
+    mode
+}
+
+/// `HORIZON_PARALLEL_TICK`, whatever the setting says, except `auto`: that one applies the Auto
+/// setting once and forces nothing, so the machine decides (a dedicated server's `"auto"`). It is
+/// read before any setting is applied ([`set_setting`]), so on a client the window's own setting
+/// (`apply_ui_settings`, a settings change or a pack reload) stands either way; a dedicated server
+/// has no window, so its `auto` stays.
+fn forced() -> Option<u8> {
+    static FORCED: OnceLock<Option<u8>> = OnceLock::new();
+    *FORCED.get_or_init(|| init_forced(std::env::var("HORIZON_PARALLEL_TICK").ok().as_deref()))
+}
+
+/// The Parallel Tick setting, as last applied: by the window's settings on a client, and on a
+/// dedicated server by `HORIZON_PARALLEL_TICK=auto` or `server.toml`'s `parallel_tick = "auto"`,
+/// which starts the game with that variable. Off until one of them does.
 static SETTING: AtomicU8 = AtomicU8::new(0);
 /// Whether the server's next tick shares its phases' work, by the setting ([`after_tick`]).
 static SHARED: AtomicU8 = AtomicU8::new(0);
@@ -44,9 +70,21 @@ pub fn parallel_tick() -> u8 {
     forced().unwrap_or_else(|| SHARED.load(Ordering::Relaxed))
 }
 
-/// The Parallel Tick setting, from the window's settings: On and Off apply from the next tick,
-/// and Auto starts watching the ticks again.
+/// The Parallel Tick setting, from the window's settings: it stands over the variable's `auto`.
+/// The variable is read first, and its `auto` applies the Auto setting at that reading and never
+/// after this call, so it cannot land on top of the setting.
 pub fn set_setting(mode: ParallelTickMode) {
+    let _ = forced();
+    if apply_setting(mode) {
+        follow_frames();
+    }
+}
+
+/// The setting applied: On and Off apply from the next tick, and Auto starts watching the ticks again.
+/// Returns whether it changed. It does not call [`follow_frames`]: reading the variable (`auto`)
+/// applies the setting inside `FORCED.get_or_init`, and `follow_frames` reads `forced()` again
+/// (through `FrameGate::now`), which would re-enter that `OnceLock` on the same thread and deadlock.
+fn apply_setting(mode: ParallelTickMode) -> bool {
     let mode = mode as u8;
     if SETTING.swap(mode, Ordering::Relaxed) != mode {
         *AUTO.lock().unwrap_or_else(PoisonError::into_inner) = Auto::new();
@@ -55,13 +93,16 @@ pub fn set_setting(mode: ParallelTickMode) {
             u8::from(mode == ParallelTickMode::On as u8),
             Ordering::Relaxed,
         );
-        follow_frames();
+        true
+    } else {
+        false
     }
 }
 
 /// The server thread, after a tick that took `ms`, `cpu_ms` of them on the processor (where the
 /// system tells): decides whether the next tick shares its phases' work. Only Auto has something
-/// to decide.
+/// to decide. A dedicated server feeds it from its tick loop as the integrated one does, when the
+/// host asks for Auto (`parallel_tick = "auto"`, `HORIZON_PARALLEL_TICK=auto`).
 pub fn after_tick(ms: f32, cpu_ms: Option<f32>) {
     if forced().is_some() || SETTING.load(Ordering::Relaxed) != ParallelTickMode::Auto as u8 {
         return;
@@ -306,11 +347,29 @@ fn try_pool() -> Option<&'static rayon::ThreadPool> {
                     horizon_threads::sizing::Pool::TickHelper,
                 ))
                 .thread_name(|i| format!("tick-helper-{i}"))
+                .start_handler(|_| {
+                    horizon_threads::behind_server();
+                    // Windows runs a thread below normal only when none at normal wants the
+                    // core, and a frame that shares a crowd ([`share_crowd`]) waits for its
+                    // helpers: there they stand level with the render thread. A run that turns
+                    // the sharing off for a comparison keeps them as they were.
+                    if cfg!(windows)
+                        && frame_threads() == CROWD_THREADS
+                        && !crate::par::serial_frame()
+                        && forced().is_none()
+                    {
+                        horizon_threads::unfavour_current();
+                    }
+                    horizon_threads::release_if_asked();
+                })
                 .build()
                 .inspect_err(|e| log::warn!("Horizon: the tick's helper threads didn't start: {e}"))
                 .ok()
         })
         .as_ref();
+    if pool.is_some() && made {
+        horizon_threads::register_release_helper(release_helpers);
+    }
     // A change `follow_frames` made while the pool was being made found no pool to tell.
     if let Some(pool) = pool.filter(|_| made)
         && *RAISE.lock().unwrap_or_else(PoisonError::into_inner)
@@ -326,24 +385,54 @@ fn pool() -> &'static rayon::ThreadPool {
     try_pool().expect("the tick's helper threads start")
 }
 
-/// How many tick phases have parts in the pool now, queued or running. A frame shares the
-/// helpers only while none has ([`run_parts_on`]), so its parts never queue behind a phase's;
+/// Broadcasts [`horizon_threads::release_if_asked`] to every parked `tick-helper-*` worker
+/// when [`horizon_threads::release_everywhere`] runs from outside the pool (#19332).
+fn release_helpers() {
+    if let Some(Some(pool)) = POOL.get()
+        && pool.current_thread_index().is_none()
+    {
+        pool.spawn_broadcast(|_| {
+            horizon_threads::release_if_asked();
+        });
+    }
+}
+
+/// Whether a tick phase has parts in the pool now, queued or running (0 or 1). A frame shares
+/// the helpers only while none has ([`run_parts_on`]), so its parts never queue behind a phase's;
 /// the lock orders a phase's start against a frame queueing its parts.
 static PHASES: Mutex<usize> = Mutex::new(0);
 
 /// A tick phase's `work` on this thread and `lanes - 1` helpers, each taking the phase's parts
-/// until none is left: counted in [`PHASES`] from before its parts are queued until all have run.
+/// until none is left, or all on this thread while another tick phase owns the helpers.
+/// [`PHASES`] stays occupied from before the owner's parts are queued until all have run.
 fn share_out(lanes: usize, work: &(dyn Fn() + Sync)) {
-    /// Takes the phase off [`PHASES`] however it ends, a part's panic included.
-    struct Phase;
-    impl Drop for Phase {
+    share_out_on(lanes, pool(), &PHASES, work);
+}
+
+fn share_out_on(
+    lanes: usize,
+    pool: &rayon::ThreadPool,
+    phases: &Mutex<usize>,
+    work: &(dyn Fn() + Sync),
+) {
+    /// Takes the phase off the count however it ends, a part's panic included.
+    struct Phase<'a>(&'a Mutex<usize>);
+    impl Drop for Phase<'_> {
         fn drop(&mut self) {
-            *PHASES.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
         }
     }
-    let pool = pool();
-    *PHASES.lock().unwrap_or_else(PoisonError::into_inner) += 1;
-    let _phase = Phase;
+    // Reserve the helpers before queueing work. A second phase could finish every part on its
+    // own thread and still have to join empty helper jobs queued behind the first one.
+    let mut occupied = phases.lock().unwrap_or_else(PoisonError::into_inner);
+    if *occupied != 0 {
+        drop(occupied);
+        work();
+        return;
+    }
+    *occupied = 1;
+    drop(occupied);
+    let _phase = Phase(phases);
     pool.in_place_scope(|s| {
         for _ in 1..lanes {
             s.spawn(|_| work());
@@ -352,9 +441,83 @@ fn share_out(lanes: usize, work: &(dyn Fn() + Sync)) {
     });
 }
 
-/// Fewer hardware threads than this and frames never share: the helpers can't take the render
-/// thread's priority there (`favour_current`), and would wait behind the chunk workers.
+/// Fewer hardware threads than this and frames don't share their long loops: the helpers can't
+/// take the render thread's priority there (`favour_current`), and would wait behind the chunk
+/// workers. The one exception is a large crowd ([`share_crowd`]).
 const FRAME_MIN_THREADS: usize = 5;
+
+/// The hardware threads on which a large crowd's posing is still shared, on Linux and Windows
+/// only. The limits below were measured on Linux; Windows takes them over unmeasured, with its
+/// helpers at normal priority ([`try_pool`]).
+const CROWD_THREADS: usize = 4;
+/// The fewest mobs worth sharing on [`CROWD_THREADS`]: with 300, waiting for a helper that lost
+/// its core cost the slowest frames more than sharing saved; with 600 it didn't.
+pub const CROWD_BODIES: usize = 400;
+/// The threads a crowd is posed on there, the render thread among them: one stays free for the
+/// integrated server.
+const CROWD_LANES: usize = 3;
+/// How long the chunk workers must have had nothing to do before a crowd is shared there. While
+/// terrain loads they never do, so a frame never waits for a helper behind them.
+const QUIET: Duration = Duration::from_millis(40);
+
+/// Since when the chunk workers were seen to have nothing to do; `None` while they were last seen
+/// busy.
+struct Quiet {
+    queued: u64,
+    since: Option<Instant>,
+}
+
+impl Quiet {
+    /// Takes in the job pool's [`activity`](horizon_threads::jobs::Pool::activity) at `now`:
+    /// whether it has been quiet for [`QUIET`].
+    fn observe(&mut self, (queued, running): (u64, usize), now: Instant) -> bool {
+        if running > 0 || queued != self.queued {
+            self.queued = queued;
+            self.since = None;
+        }
+        // A job's end isn't counted, so the wait starts at the first look that finds none running.
+        running == 0 && now.duration_since(*self.since.get_or_insert(now)) >= QUIET
+    }
+}
+
+thread_local! {
+    /// This thread holds a [`CrowdShare`].
+    static CROWD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While held, the frame loops of the thread that took it run on [`CROWD_LANES`] threads.
+pub struct CrowdShare(());
+
+impl Drop for CrowdShare {
+    fn drop(&mut self) {
+        CROWD.set(false);
+    }
+}
+
+/// On a machine of [`CROWD_THREADS`], where frames otherwise keep to the render thread: lets the
+/// caller share the posing of a crowd of [`CROWD_BODIES`] or more, if nothing else wants the
+/// helpers or the cores now. `None` there while the chunk workers have work, and on every other
+/// machine, whose frames go by [`frame_lanes`] alone.
+pub fn share_crowd() -> Option<CrowdShare> {
+    static SEEN: Mutex<Option<Quiet>> = Mutex::new(None);
+    if !FrameGate::now().crowd() {
+        return None;
+    }
+    let activity = horizon_threads::jobs::pool().activity();
+    let now = Instant::now();
+    let quiet = SEEN
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert(Quiet {
+            queued: activity.0,
+            since: None,
+        })
+        .observe(activity, now);
+    quiet.then(|| {
+        CROWD.set(true);
+        CrowdShare(())
+    })
+}
 
 /// The hardware threads frames count by: `horizon_threads::worker_count`, which
 /// `HORIZON_WORKER_THREADS` caps, never more than the machine's own count, the one
@@ -412,13 +575,26 @@ impl FrameGate {
             && !self.tick_shares
             && self.threads >= FRAME_MIN_THREADS
     }
+
+    /// Whether a large crowd may be shared on a machine whose frames are otherwise serial. The
+    /// helpers keep their priority ([`Self::open`] stays false).
+    fn crowd(self) -> bool {
+        cfg!(any(target_os = "linux", windows))
+            && self.frames
+            && !self.serial_frame
+            && self.forced.is_none()
+            && !self.tick_shares
+            && self.threads == CROWD_THREADS
+    }
 }
 
 /// How many threads a frame's loop may share now, the render thread among them
 /// (`horizon_client::par::FramePool::lanes`, handed over by [`hand_to_frames`]): the helpers and
 /// the render thread while `FrameGate` is open, else 1.
 pub fn frame_lanes() -> usize {
-    if FrameGate::now().open() {
+    if CROWD.get() {
+        CROWD_LANES
+    } else if FrameGate::now().open() {
         horizon_threads::sizing::for_pool(horizon_threads::sizing::Pool::TickHelper) + 1
     } else {
         1
@@ -428,7 +604,8 @@ pub fn frame_lanes() -> usize {
 /// Hands a window's frames the helpers for their long loops (`horizon_client::par::extend_frame`),
 /// as its game starts. They share them from then on whenever they may (Parallel Tick isn't
 /// sharing the tick, no `HORIZON_PARALLEL_TICK` or `HORIZON_SERIAL_FRAME=1`, five hardware
-/// threads or more), and the helpers run at the render thread's priority for as long.
+/// threads or more), and the helpers run at the render thread's priority for as long. Four
+/// threads share a large crowd only ([`share_crowd`]), at the helpers' own priority.
 pub fn hand_to_frames() {
     FRAMES.store(true, Ordering::Relaxed);
     crate::par::set_frame_pool(crate::par::FramePool {
@@ -539,8 +716,8 @@ pub fn par_map<T: Sync, R: Send>(
     par_map_on(items, min, lanes(), f)
 }
 
-/// `f` over `items` in chunks of `chunk`, in place, on the pool: the same sharing out as
-/// `horizon_threads::par_chunks_mut`, without starting threads for every call. A chunk runs on
+/// `f` over `items` in chunks of `chunk`, in place, on the pool, without starting threads for
+/// every call. A chunk runs on
 /// whatever thread takes it, so `f` must not depend on the order. Unlike [`par_map`] it does not
 /// wait for the parallel tick's switch (the phases that use it ran shared out before the pool
 /// existed, #8158): it shares out unless `HORIZON_SERIAL_TICK=all` or one thread is all there is.
@@ -564,12 +741,31 @@ pub fn worker_lanes() -> usize {
     }
 }
 
+/// [`worker_lanes`] for work outside the tick, which must not stop the game when the helpers can't
+/// start: 1 then, so [`par_map_on`] stays on the calling thread.
+pub fn helper_lanes() -> usize {
+    match worker_lanes() {
+        lanes if lanes > 1 && try_pool().is_some() => lanes,
+        _ => 1,
+    }
+}
+
 /// [`par_chunks_mut`] on `lanes` threads of the persistent `tick-helper` pool.
 pub fn par_chunks_mut_on<T: Send>(
     items: &mut [T],
     chunk: usize,
     lanes: usize,
     f: impl Fn(&mut [T]) + Send + Sync,
+) {
+    par_chunks_mut_with(items, chunk, lanes, f, share_out);
+}
+
+fn par_chunks_mut_with<T: Send>(
+    items: &mut [T],
+    chunk: usize,
+    lanes: usize,
+    f: impl Fn(&mut [T]) + Send + Sync,
+    share: impl FnOnce(usize, &(dyn Fn() + Sync)),
 ) {
     let chunk = chunk.max(1);
     let count = items.len().div_ceil(chunk);
@@ -579,18 +775,21 @@ pub fn par_chunks_mut_on<T: Send>(
         }
         return;
     }
-    // A thread takes a chunk whole; the lock is only held while a chunk is taken, never while
-    // it runs: the chunk is popped in a statement of its own, so the guard is gone before `f`
-    // (a guard in a `while let` scrutinee would live through the loop body).
-    let pending = Mutex::new(items.chunks_mut(chunk).collect::<Vec<_>>());
+    // Every thread, this one too, takes the next chunk as it finishes one, so costly chunks that
+    // sit together don't pile up on one thread. The lock is only held while a chunk is taken: the
+    // chunk is taken in a statement of its own, so the guard is gone before `f`.
+    let pending = Mutex::new(items.chunks_mut(chunk));
     let work = || {
         loop {
-            let next = pending.lock().unwrap_or_else(PoisonError::into_inner).pop();
+            let next = pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .next();
             let Some(slice) = next else { break };
             f(slice);
         }
     };
-    share_out(lanes.min(count), &work);
+    share(lanes.min(count), &work);
 }
 
 /// [`par_map`] on `lanes` threads (a test's count, or a caller that caps them).
@@ -637,6 +836,87 @@ pub fn par_map_on<T: Sync, R: Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `HORIZON_PARALLEL_TICK` forces a mode for `0`, `1` and `verify`, and asks for Auto for
+    /// `auto` instead of forcing one, so the machine still decides; anything else, and no variable,
+    /// leaves the setting alone.
+    #[test]
+    fn the_variable_asks_for_auto_without_forcing_it() {
+        assert_eq!(from_env(None), (None, false));
+        assert_eq!(from_env(Some("auto")), (None, true), "the machine decides");
+        assert_eq!(from_env(Some("0")), (Some(0), false));
+        assert_eq!(from_env(Some("1")), (Some(1), false));
+        assert_eq!(from_env(Some("verify")), (Some(2), false));
+        for off in ["off", "false"] {
+            assert_eq!(from_env(Some(off)), (Some(0), false), "{off}");
+        }
+        for on in ["on", "true"] {
+            assert_eq!(from_env(Some(on)), (Some(1), false), "{on}");
+        }
+        for junk in ["", "2", "sometimes", "AUTO", " on"] {
+            assert_eq!(from_env(Some(junk)), (None, false), "{junk:?}");
+        }
+    }
+
+    /// Runs `body` in a process of its own with `HORIZON_PARALLEL_TICK=auto`: the variable is read
+    /// once per process, so the case that needs it there needs its own process too, as
+    /// `game::in_own_process` runs the cases that need their own process-wide state.
+    fn with_auto_in_own_process(name: &str, body: impl FnOnce()) {
+        const OWN_PROCESS: &str = "HORIZON_TEST_OWN_PROCESS";
+        if std::env::var_os(OWN_PROCESS).is_some_and(|v| v == name) {
+            return body();
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--include-ignored", "--exact", "--test-threads=1"])
+            .env(OWN_PROCESS, name)
+            .env("HORIZON_PARALLEL_TICK", "auto")
+            .output()
+            .unwrap();
+        let report = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && report.contains("test result: ok. 1 passed;"),
+            "{name} failed in its own process:\n{report}"
+        );
+    }
+
+    /// `HORIZON_PARALLEL_TICK=auto` must not land on top of a setting a window applied first: the
+    /// window's settings run before the first tick, and the variable is read before a setting is
+    /// applied, so the setting stands and the next tick stays on one thread.
+    #[test]
+    #[ignore = "daily"]
+    fn the_variable_does_not_override_a_setting_applied_first() {
+        with_auto_in_own_process(
+            "parallel::tests::the_variable_does_not_override_a_setting_applied_first",
+            || {
+                set_setting(ParallelTickMode::Off);
+                assert_eq!(status().0, "off", "the window's setting stands");
+                assert!(!status().1, "the next tick stays on one thread");
+            },
+        );
+    }
+
+    /// The variable's `auto` applies the Auto setting when the variable is read, and a setting
+    /// applied after that stands: `set_setting` reads the variable first, so Auto cannot land on
+    /// top of a setting the window has applied.
+    #[test]
+    fn a_setting_applied_after_the_reading_stands() {
+        assert_eq!(init_forced(Some("auto")), None, "auto forces no mode");
+        assert_eq!(
+            SETTING.load(Ordering::Relaxed),
+            ParallelTickMode::Auto as u8,
+            "auto puts the setting in Auto"
+        );
+        set_setting(ParallelTickMode::Off);
+        assert_eq!(
+            SETTING.load(Ordering::Relaxed),
+            ParallelTickMode::Off as u8,
+            "the setting stands"
+        );
+    }
 
     /// Auto keeps a quiet world on one thread, shares a heavy tick only after two heavy windows,
     /// keeps the trial when the ticks got faster, goes back once they are light, and after a
@@ -735,23 +1015,111 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         let runs: Vec<AtomicUsize> = (0..64).map(|_| AtomicUsize::new(0)).collect();
         let mut items: Vec<usize> = (0..64).collect();
-        par_chunks_mut_on(&mut items, 4, 4, |chunk| {
-            for &i in chunk.iter() {
-                runs[i].fetch_add(1, Ordering::SeqCst);
-            }
-            if active.fetch_add(1, Ordering::SeqCst) >= 1 {
-                overlapped.store(true, Ordering::SeqCst);
-            }
-            while !overlapped.load(Ordering::SeqCst) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            active.fetch_sub(1, Ordering::SeqCst);
-        });
+        // This fixture owns its helpers: unrelated tests may have active tick phases.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let phases = Mutex::new(0);
+        par_chunks_mut_with(
+            &mut items,
+            4,
+            4,
+            |chunk| {
+                for &i in chunk.iter() {
+                    runs[i].fetch_add(1, Ordering::SeqCst);
+                }
+                if active.fetch_add(1, Ordering::SeqCst) >= 1 {
+                    overlapped.store(true, Ordering::SeqCst);
+                }
+                while !overlapped.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
+            },
+            |lanes, work| share_out_on(lanes, &pool, &phases, work),
+        );
         assert!(
             overlapped.load(Ordering::SeqCst),
             "no two chunks ran at once"
         );
         assert!(runs.iter().all(|r| r.load(Ordering::SeqCst) == 1));
+    }
+
+    /// A second tick phase finishes on its caller while the first phase still owns its helper.
+    /// Even a helper job that finds no work left would otherwise block the second phase's join.
+    #[test]
+    fn an_overlapping_tick_phase_never_waits_for_helpers() {
+        use std::{sync::mpsc, thread, time::Duration};
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let phases = Mutex::new(0);
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let (done_tx, done_rx) = mpsc::channel();
+        let calls = Mutex::new(Vec::new());
+        thread::scope(|s| {
+            let first = s.spawn(|| {
+                let caller = thread::current().id();
+                share_out_on(2, &pool, &phases, &|| {
+                    if thread::current().id() != caller {
+                        entered_tx.send(()).unwrap();
+                        release_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(10))
+                            .unwrap();
+                    }
+                });
+            });
+            entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            let second = s.spawn(|| {
+                let caller = thread::current().id();
+                share_out_on(2, &pool, &phases, &|| {
+                    calls.lock().unwrap().push(thread::current().id());
+                });
+                done_tx.send(caller).unwrap();
+            });
+            // Always release the held helper before asserting the result, including on the old
+            // implementation where the second phase times out waiting for an empty helper job.
+            let completed_before_release = done_rx.recv_timeout(Duration::from_secs(2));
+            release_tx.send(()).unwrap();
+            first.join().unwrap();
+            second.join().unwrap();
+            let caller = completed_before_release.expect("second phase waited for a busy helper");
+            assert_eq!(*calls.lock().unwrap(), [caller]);
+        });
+    }
+
+    /// When a part panics, the phase must relinquish its helpers to the next tick phase.
+    #[test]
+    fn a_panicking_phase_releases_helpers() {
+        use std::{panic, thread};
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let phases = Mutex::new(0);
+        let caller = thread::current().id();
+        let caught = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            share_out_on(2, &pool, &phases, &|| {
+                assert_ne!(thread::current().id(), caller, "caller part failed");
+            });
+        }));
+        assert!(caught.is_err());
+        let helper_ran = AtomicBool::new(false);
+        share_out_on(2, &pool, &phases, &|| {
+            if thread::current().id() != caller {
+                helper_ran.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(
+            helper_ran.load(Ordering::Relaxed),
+            "helpers were not released"
+        );
     }
 
     /// A frame's parts each run once, on more than one thread while there are lanes for them (one
@@ -862,6 +1230,75 @@ mod tests {
         }
     }
 
+    /// Four threads share a large crowd on Linux and Windows, and nothing else: not on two or
+    /// three threads, not where frames share anyway, and not while anything else closes the gate.
+    #[test]
+    fn only_four_threads_share_a_crowd() {
+        let four = FrameGate { threads: 4, ..OPEN };
+        assert_eq!(four.crowd(), cfg!(any(target_os = "linux", windows)));
+        assert!(!four.open(), "other loops stay serial");
+        for threads in [1, 2, 3, 5, 16] {
+            assert!(!FrameGate { threads, ..OPEN }.crowd(), "{threads} threads");
+        }
+        for (gate, case) in [
+            (
+                FrameGate {
+                    frames: false,
+                    ..four
+                },
+                "a dedicated server",
+            ),
+            (
+                FrameGate {
+                    serial_frame: true,
+                    ..four
+                },
+                "HORIZON_SERIAL_FRAME=1",
+            ),
+            (
+                FrameGate {
+                    forced: Some(0),
+                    ..four
+                },
+                "HORIZON_PARALLEL_TICK",
+            ),
+            (
+                FrameGate {
+                    tick_shares: true,
+                    ..four
+                },
+                "the tick's phases share the helpers",
+            ),
+        ] {
+            assert!(!gate.crowd(), "{case}");
+        }
+    }
+
+    /// The chunk workers count as quiet only after [`QUIET`] with nothing running and nothing
+    /// queued, a job that came and went between two frames included.
+    #[test]
+    fn a_crowd_waits_for_the_chunk_workers_to_fall_quiet() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut quiet = Quiet {
+            queued: 7,
+            since: None,
+        };
+        assert!(!quiet.observe((7, 0), at(0)));
+        assert!(!quiet.observe((7, 0), at(39)));
+        assert!(quiet.observe((7, 0), at(40)));
+        assert!(!quiet.observe((7, 1), at(50)), "a job is running");
+        assert!(
+            !quiet.observe((7, 0), at(100)),
+            "it may have ended just now"
+        );
+        assert!(!quiet.observe((7, 0), at(139)));
+        assert!(quiet.observe((7, 0), at(140)));
+        assert!(!quiet.observe((8, 0), at(150)), "a job came and went");
+        assert!(!quiet.observe((8, 0), at(189)));
+        assert!(quiet.observe((8, 0), at(190)));
+    }
+
     /// `HORIZON_PARALLEL_TICK` keeps frames on the render thread and the helpers unraised
     /// whatever it says, `0` included: an A/B run of the tick has the helpers to itself.
     #[test]
@@ -904,5 +1341,28 @@ mod tests {
         let limit =
             horizon_threads::sizing::for_pool(horizon_threads::sizing::Pool::TickHelper) + 1;
         assert!(seen.lock().unwrap().len() <= limit);
+    }
+
+    #[test]
+    fn release_helpers_answers_asks_on_all_workers_without_deadlock() {
+        use std::time::{Duration, Instant};
+        let pool = pool();
+        let expected = pool.current_num_threads();
+        // Calling from inside a worker thread is a guarded no-op and never deadlocks.
+        pool.install(release_helpers);
+
+        horizon_threads::release_everywhere();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (total, answered) = horizon_threads::release_answered_count("tick-helper-");
+            if total == expected && answered == expected {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "tick-helper-* workers did not all answer release_everywhere: {answered}/{total} (expected {expected})"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
 }

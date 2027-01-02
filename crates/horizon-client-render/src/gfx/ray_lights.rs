@@ -15,11 +15,10 @@ use horizon_shader_api::stages::{
     RAY_LIGHT_CELL, RAY_LIGHT_GRID, RAY_LIGHT_HEADER, RAY_LIGHT_MAX, RAY_LIGHT_PER_CELL,
     RAY_LIGHT_WORDS,
 };
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
-use super::block_light::SectionLights;
+use super::block_light::{SectionLights, SectionSources};
 use horizon_items::blocks::Fluid;
 
 /// The grid moves in steps of this many blocks.
@@ -67,7 +66,7 @@ pub fn source(
 
 /// The id `RayHit.material` reports on the first face, of `layers`, whose sprite layer has one
 /// in `materials` (sorted by layer); 0 where none does.
-fn material_of(layers: impl IntoIterator<Item = u32>, materials: &[(u32, u32)]) -> u32 {
+pub(super) fn material_of(layers: impl IntoIterator<Item = u32>, materials: &[(u32, u32)]) -> u32 {
     let id = |layer| (materials.binary_search_by_key(&layer, |m| m.0).ok()).map(|i| materials[i].1);
     layers.into_iter().find_map(id).unwrap_or(0)
 }
@@ -80,7 +79,7 @@ pub struct RayLights {
     shown: Option<[i32; 3]>,
     /// The worker (`start`), whether it runs a rebuild, and the buffers of the last one, for
     /// the next.
-    worker: Option<Worker>,
+    worker: Option<Worker<Job>>,
     running: bool,
     spare: Job,
     /// When a worker last failed to start (the next try waits `RESPAWN`), and whether that was
@@ -105,29 +104,31 @@ struct Job {
     epoch: u64,
     origin: [i32; 3],
     camera: DVec3,
-    blocks: Vec<Arc<[([i32; 3], u32)]>>,
+    blocks: Vec<SectionSources>,
     words: Vec<u32>,
 }
 
-/// The thread that builds the words (`Builder`), so a rebuild costs the render thread only the
-/// gathering of the sections' lists (one shared handle each, whatever they hold) and the upload.
-struct Worker {
-    jobs: Sender<Job>,
-    done: Receiver<Job>,
+/// A thread that rebuilds one of the grids around the camera (the words here, the cells of
+/// `block_light`), so a rebuild costs the render thread only the gathering of the sections'
+/// lists (one shared handle each, whatever they hold) and the upload.
+pub(super) struct Worker<J> {
+    pub(super) jobs: Sender<J>,
+    pub(super) done: Receiver<J>,
 }
 
-impl Worker {
-    fn spawn(table: Sources) -> std::io::Result<Self> {
-        let (jobs, job_rx) = mpsc::channel::<Job>();
+impl<J: Send + 'static> Worker<J> {
+    /// The thread `name`, which gives each job sent to `build` and sends it back.
+    pub(super) fn spawn(
+        name: &str,
+        mut build: impl FnMut(&mut J) + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (jobs, job_rx) = mpsc::channel::<J>();
         let (done_tx, done) = mpsc::channel();
         std::thread::Builder::new()
-            .name("ray lights".into())
+            .name(name.into())
             .spawn(move || {
-                let mut builder = Builder::default();
                 while let Ok(mut job) = job_rx.recv() {
-                    builder.build(&table, &mut job);
-                    // A section's list replaced since is freed here, not on the render thread.
-                    job.blocks.clear();
+                    build(&mut job);
                     if done_tx.send(job).is_err() {
                         break;
                     }
@@ -171,12 +172,18 @@ impl RayLights {
 
     /// The worker, started (again) if there is none, unless the last try failed under
     /// `RESPAWN` ago.
-    fn spawned(&mut self, now: Instant) -> Option<&Worker> {
+    fn spawned(&mut self, now: Instant) -> Option<&Worker<Job>> {
         let waits = self
             .failed
             .is_some_and(|at| now.duration_since(at) < RESPAWN);
         if self.worker.is_none() && !waits {
-            match Worker::spawn(self.table.clone()) {
+            let (table, mut builder) = (self.table.clone(), Builder::default());
+            let worker = Worker::spawn("ray lights", move |job: &mut Job| {
+                builder.build(&table, job);
+                // A section's list replaced since is freed here, not on the render thread.
+                job.blocks.clear();
+            });
+            match worker {
                 Ok(w) => (self.worker, self.failed) = (Some(w), None),
                 Err(e) => {
                     self.failed = Some(now);
@@ -228,7 +235,7 @@ impl RayLights {
         if !self.running && due(self.built, origin, revision, now) {
             let mut job = std::mem::take(&mut self.spare);
             (job.epoch, job.origin, job.camera) = (self.epoch, origin, camera);
-            gather(origin, min_y, sections, &mut job.blocks);
+            gather(origin, SPAN, min_y, sections, &mut job.blocks);
             let sent = match self.spawned(now) {
                 Some(w) => w.jobs.send(job).map_err(|mpsc::SendError(job)| job),
                 None => Err(job),
@@ -293,7 +300,7 @@ impl RayLights {
 /// Whether to rebuild the grid last sent (`built`: its corner, revision and when) for the corner
 /// `origin` and the sources' `revision` at `now`: at once for a new corner, at most every
 /// `SOURCE_REBUILDS` for new sources alone.
-fn due(
+pub(super) fn due(
     built: Option<([i32; 3], u64, Instant)>,
     origin: [i32; 3],
     revision: u64,
@@ -316,17 +323,20 @@ fn grid_origin(camera: DVec3) -> [i32; 3] {
         .map(|v| v * STEP)
 }
 
-/// The light-giving block lists of the sections that the grid at `origin`, or light reaching
-/// into it (15 blocks), touches, into `blocks`: only the sections in that range are looked up,
-/// not the whole map, which may hold the render distance, and each list is shared, not copied
-/// (a lava sea's lists are long). The sections' keys count from `min_y`.
-fn gather(
+/// The blocks the grid spans on each axis.
+const SPAN: i32 = RAY_LIGHT_GRID as i32 * RAY_LIGHT_CELL as i32;
+
+/// The light-giving block lists of the sections that the grid of `span` blocks at `origin`, or
+/// light reaching into it (15 blocks), touches, into `blocks`: only the sections in that range
+/// are looked up, not the whole map, which may hold the render distance, and each list is
+/// shared, not copied (a lava sea's lists are long). The sections' keys count from `min_y`.
+pub(super) fn gather(
     origin: [i32; 3],
+    span: i32,
     min_y: i32,
     sections: &SectionLights,
-    blocks: &mut Vec<Arc<[([i32; 3], u32)]>>,
+    blocks: &mut Vec<SectionSources>,
 ) {
-    let span = RAY_LIGHT_GRID as i32 * RAY_LIGHT_CELL as i32;
     let lo = origin.map(|v| (v - 15).div_euclid(16));
     let hi = origin.map(|v| (v + span + 15).div_euclid(16));
     let below = min_y.div_euclid(16);
@@ -364,12 +374,12 @@ fn nearest_first(a: &Found, b: &Found) -> std::cmp::Ordering {
 fn find(
     table: &Sources,
     (origin, camera): ([i32; 3], DVec3),
-    blocks: &[Arc<[([i32; 3], u32)]>],
+    blocks: &[SectionSources],
     found: &mut Vec<Found>,
 ) {
     let corner = IVec3::from(origin).as_dvec3();
     found.clear();
-    for &(block, state) in blocks.iter().flat_map(|lights| lights.iter()) {
+    for (block, state) in blocks.iter().flat_map(|lights| lights.iter()) {
         let Some(source) = table.get(&state) else {
             continue;
         };
@@ -514,7 +524,7 @@ fn build(
         camera,
         ..Job::default()
     };
-    gather(origin, min_y, sections, &mut job.blocks);
+    gather(origin, SPAN, min_y, sections, &mut job.blocks);
     Builder::default().build(table, &mut job);
     job.words
 }
@@ -633,7 +643,7 @@ mod tests {
             if (0..3).any(|i| key[i] < lo[i] || key[i] > hi[i]) {
                 continue;
             }
-            for &(block, state) in lights.iter() {
+            for (block, state) in lights.iter() {
                 let Some(source) = table.get(&state) else {
                     continue;
                 };
@@ -735,7 +745,7 @@ mod tests {
             let full = (0..CELLS as usize).filter(|&c| want[COUNTS as usize + c] == 24);
             assert!(seed == 2 || full.count() > 0, "no cell overflows");
             (job.origin, job.camera) = (origin, camera);
-            gather(origin, MIN_Y, &sections, &mut job.blocks);
+            gather(origin, SPAN, MIN_Y, &sections, &mut job.blocks);
             builder.build(&table, &mut job);
             let got = &job.words;
             assert_eq!(
@@ -902,9 +912,9 @@ mod tests {
             let runs: u32 = 200;
             let (mut builder, mut job) = (Builder::default(), Job::default());
             (job.origin, job.camera) = (origin, camera);
-            gather(origin, MIN_Y, &sections, &mut job.blocks);
+            gather(origin, SPAN, MIN_Y, &sections, &mut job.blocks);
             let start = Instant::now();
-            let copied: Vec<_> = job.blocks.iter().flat_map(|l| l.iter().copied()).collect();
+            let copied: Vec<_> = job.blocks.iter().flat_map(|l| l.iter()).collect();
             let copy = start.elapsed().as_secs_f64() * 1e6;
             assert_eq!(copied.len(), blocks.len());
             let start = Instant::now();

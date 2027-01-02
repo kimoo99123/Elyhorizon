@@ -84,7 +84,7 @@ fn save_later_writes_the_calculated_heights_of_a_hooked_folder() {
     hook(&save, (12, 0), &owner);
     save.save_later(
         &[Arc::new(old_chunk(12, 0)), Arc::new(old_chunk(11, 0))],
-        assets.registry,
+        &assets.registry,
         &biomes,
     )
     .unwrap();
@@ -107,7 +107,8 @@ fn a_queued_record_keeps_its_snapshot_after_the_owner_is_dropped() {
     let owner = Arc::new(Owner(calculated(-4, 20)));
     hook(&save, (12, 0), &owner);
     let encoding = Arc::new(Encoding {
-        registry: assets.registry,
+        provenance: false,
+        registry: assets.registry.clone(),
         biomes: biomes.clone(),
         tables: save.tables.get().cloned(),
         shape: save.shape,
@@ -151,7 +152,7 @@ fn an_unhooked_folder_or_another_section_range_keeps_the_raw_compound() {
     let (dir, nether) = folder("nether", &assets);
     let owner = Arc::new(Owner(calculated(-4, 20)));
     nether
-        .save_later(&[Arc::new(old_chunk(12, 0))], assets.registry, &biomes)
+        .save_later(&[Arc::new(old_chunk(12, 0))], &assets.registry, &biomes)
         .unwrap();
     nether.flush().unwrap();
     assert_eq!(saved_heights(&nether, 12, 0), Some(None));
@@ -160,7 +161,7 @@ fn an_unhooked_folder_or_another_section_range_keeps_the_raw_compound() {
     let elsewhere = Arc::new(Owner(calculated(0, 16)));
     hook(&other, (12, 0), &elsewhere);
     other
-        .save(&[Arc::new(old_chunk(12, 0))], assets.registry, &biomes)
+        .save(&[Arc::new(old_chunk(12, 0))], &assets.registry, &biomes)
         .unwrap();
     assert_eq!(saved_heights(&other, 12, 0), Some(None));
     drop(owner);

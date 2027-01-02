@@ -25,7 +25,7 @@ impl Game<'_> {
     ) -> Option<mod_api::InteractionResult> {
         use mod_api::InteractionResult as Answer;
         let pos = hit.pos;
-        let registry = self.pack.assets.registry;
+        let registry = &self.pack.assets.registry.clone();
         let info = registry.state(state).filter(|s| s.name == BLOCK)?;
         let item_phase = matches!(branch, horizon_world::level::UseBranch::ItemOn);
         if self.bookshelf_items(pos).is_none() {
@@ -76,16 +76,19 @@ impl Game<'_> {
             } else {
                 "minecraft:block.chiseled_bookshelf.insert"
             };
-            self.bookshelf_items(pos)?[slot] = Some(ItemStack {
-                count: 1,
-                ..book.clone()
-            });
-            self.consume_held();
+            let one = self.one_from_hand(&book);
+            self.bookshelf_items(pos)?[slot] = Some(one);
+            self.consume_held_for_transfer();
             self.chiseled_bookshelf_update_state(pos, slot);
             self.audio.play(sound, Some(centre), 1.0, 1.0);
             return Some(Answer::Success);
         }
         if !occupied {
+            return Some(Answer::Consume);
+        }
+        // Quarantine keeps a held book in its slot.
+        let kept = self.bookshelf_items(pos)?[slot].clone();
+        if kept.is_some_and(|book| self.quarantine_holds(&book)) {
             return Some(Answer::Consume);
         }
         // removeBook: the book goes to the inventory, or is dropped. A slot the
@@ -146,7 +149,7 @@ impl Game<'_> {
         };
         b.last_slot = slot as i32;
         let occupied: Vec<bool> = b.items.iter().map(Option::is_some).collect();
-        let registry = self.pack.assets.registry;
+        let registry = &self.pack.assets.registry;
         let Some(mut state) = registry
             .state(self.world.block(pos[0], pos[1], pos[2]))
             .cloned()
@@ -169,7 +172,7 @@ impl Game<'_> {
         } else {
             self.journal_set_block(pos, new);
         }
-        self.world.modified.insert((pos[0] >> 4, pos[2] >> 4));
+        self.world.mark_dirty((pos[0] >> 4, pos[2] >> 4));
         self.post_block_game_event("minecraft:block_change", pos, None, Some(new));
     }
 

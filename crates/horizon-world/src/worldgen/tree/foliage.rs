@@ -77,7 +77,7 @@ fn abs(v: i32) -> i32 {
 impl FoliagePlacer {
     pub(super) fn decode(
         raw: &RawValue,
-        decoder: &mut TreeDecoder<'_, '_>,
+        decoder: &mut TreeDecoder<'_>,
     ) -> Result<Self, DecodeError> {
         let object: Object = serde_json::from_str(raw.get())?;
         let radius = decoder.int_provider(required(&object, "radius")?, 0, 16)?;
@@ -247,7 +247,6 @@ impl FoliagePlacer {
         };
         self.skip(random, mx, y, mz, r, double)
     }
-    #[allow(clippy::too_many_arguments)]
     fn leaves_row<W: FeatureWorld + PlacementContext, R: RandomSource>(
         &self,
         run: &mut Run<'_, W, R>,
@@ -271,7 +270,6 @@ impl FoliagePlacer {
         }
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
     fn leaves_row_with_hanging<W: FeatureWorld + PlacementContext, R: RandomSource>(
         &self,
         run: &mut Run<'_, W, R>,

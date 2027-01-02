@@ -4,14 +4,17 @@
 //! 21 MB of NBT took 150 to 200 ms of every world's opening, on the path the
 //! generator's other tables wait for. The tables depend on those files and the
 //! block registry alone (not on the data packs, which only change the tags the
-//! survival rules bind afterwards), so the key is the build, the files' contents
-//! and every registry state ([`keyed_snapshots::key`]). Any miss or error loads
-//! the files.
+//! survival rules bind afterwards), so the key is this snapshot's format
+//! version, the files' contents and every registry state
+//! ([`keyed_snapshots::key`]) — no build hash, so loader or layout changes
+//! must bump `VERSION`. Any miss or error loads the files.
 use crate::{
     block_properties::{BlockDefinitionProperties, BlockPropertiesRegistry, BoundOcclusionFaces},
     block_support::{BlockSupportRegistry, CachedBlockSupportRegistry},
-    collision::CachedCollisionRegistry,
-    level::data::keyed_snapshots::{self, Shape, grid_key, shape_from_wire, shape_wire},
+    collision::{CachedCollisionRegistry, share_shapes},
+    level::data::keyed_snapshots::{
+        self, KeyUse, Shape, SourceStamps, grid_key, shape_from_wire, shape_wire,
+    },
     registry::{BlockRegistry, BlockStateId},
 };
 use horizon_core::geometry::VoxelShape;
@@ -24,8 +27,8 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"HZWGBLK\0";
-const VERSION: u32 = 2;
-const FILE_NAME: &str = "worldgen-blocks-v1.bin";
+const VERSION: u32 = 4;
+const FILE_NAME: &str = "worldgen-blocks-v2.bin";
 /// The files the tables are read from, under the bundle's `blocks/`.
 const SOURCES: [&str; 3] = [
     "cached-collision.nbt",
@@ -35,9 +38,9 @@ const SOURCES: [&str; 3] = [
 
 /// What `BlockBehavior::load` reads from the three tables.
 pub(super) type Tables = (
-    CachedCollisionRegistry<'static>,
-    BlockPropertiesRegistry<'static>,
-    Arc<BlockSupportRegistry<'static>>,
+    CachedCollisionRegistry,
+    BlockPropertiesRegistry,
+    Arc<BlockSupportRegistry>,
 );
 
 #[derive(Serialize, Deserialize)]
@@ -60,6 +63,7 @@ struct Collision {
     contexts: Vec<(u32, [Option<u32>; 9])>,
     outline_edges: Vec<(u32, Vec<[f64; 6]>)>,
     scaffolding_collision: Vec<u32>,
+    block_entity_shapes: Vec<u32>,
 }
 
 /// A table's shape, with the identity `CachedCollisionRegistry::from_table` gave
@@ -75,25 +79,51 @@ enum Entry {
     New(Shape),
 }
 
-/// The key of the tables' snapshot: `None` when the bundle isn't under a
-/// resource root with the block sources (a test bundle), or a file is missing.
-fn key(dir: &Path, registry: &BlockRegistry) -> io::Result<[u8; 32]> {
+/// The resource root over the bundle `dir`, and the tables' files.
+fn sources(dir: &Path) -> io::Result<(&Path, Vec<PathBuf>)> {
     let root = dir
         .parent()
         .and_then(Path::parent)
         .ok_or_else(|| io::Error::other("worldgen blocks outside a resource root"))?;
-    let files: Vec<PathBuf> = SOURCES.iter().map(|name| dir.join(name)).collect();
-    keyed_snapshots::key("horizon worldgen block tables 1", registry, root, &files)
+    Ok((root, SOURCES.iter().map(|name| dir.join(name)).collect()))
+}
+
+/// The stamps of the tables' sources before the tables are read, for
+/// [`store`]. `None` without a cache folder or a resource root.
+pub(super) fn stamps_before_load(dir: &Path) -> Option<SourceStamps> {
+    keyed_snapshots::dir()?;
+    stamps(dir).ok()
+}
+
+fn stamps(dir: &Path) -> io::Result<SourceStamps> {
+    let (root, files) = sources(dir)?;
+    keyed_snapshots::stamps(root, &files)
+}
+
+/// The key of the tables' snapshot: an error when the bundle isn't under a
+/// resource root with the block sources (a test bundle), or a file is missing.
+fn key(dir: &Path, registry: &BlockRegistry, key_use: KeyUse) -> io::Result<[u8; 32]> {
+    let (root, files) = sources(dir)?;
+    keyed_snapshots::key(
+        "horizon worldgen block tables 2",
+        VERSION,
+        registry,
+        root,
+        &files,
+        key_use,
+    )
 }
 
 /// The tables from the cache folder's snapshot, if one was made for these
-/// files, this registry and this build.
-pub(super) fn read(dir: &Path, registry: &'static BlockRegistry) -> Option<Tables> {
+/// files, this registry and this snapshot format version.
+pub(super) fn read(dir: &Path, registry: &BlockRegistry) -> Option<Tables> {
     read_from(keyed_snapshots::dir()?, dir, registry)
 }
 
-fn read_from(cache: &Path, dir: &Path, registry: &'static BlockRegistry) -> Option<Tables> {
-    let bytes = keyed_snapshots::read(cache, FILE_NAME, MAGIC, VERSION, || key(dir, registry))?;
+fn read_from(cache: &Path, dir: &Path, registry: &BlockRegistry) -> Option<Tables> {
+    let bytes = keyed_snapshots::read(cache, FILE_NAME, MAGIC, VERSION, || {
+        key(dir, registry, KeyUse::Find)
+    })?;
     let snapshot: Snapshot = postcard::from_bytes(&bytes).ok()?;
     match snapshot.restore(registry) {
         Ok(tables) => Some(tables),
@@ -104,19 +134,23 @@ fn read_from(cache: &Path, dir: &Path, registry: &'static BlockRegistry) -> Opti
     }
 }
 
-/// Keep `tables` for the next start. The capture is taken here; the key, the
+/// Keep `tables` for the next start, unless a source changed since `before`,
+/// taken before they were read. The capture is taken here; the key, the
 /// encoding and the write run on a thread of their own, so the load doesn't
 /// wait for them.
-pub(super) fn store(dir: &Path, registry: &'static BlockRegistry, tables: &Tables) {
+pub(super) fn store(dir: &Path, registry: &BlockRegistry, tables: &Tables, before: SourceStamps) {
     let Some(cache) = keyed_snapshots::dir() else {
         return;
     };
     let snapshot = Snapshot::capture(tables);
+    let registry = registry.clone();
     let dir = dir.to_owned();
+    let pending = horizon_core::background_writes::begin();
     let spawned = std::thread::Builder::new()
         .name("Worldgen snapshot".into())
         .spawn(move || {
-            if let Err(e) = write_to(cache, &dir, registry, &snapshot) {
+            let _pending = pending;
+            if let Err(e) = write_to(cache, &dir, &registry, &snapshot, &before) {
                 log::debug!("Horizon: worldgen block table snapshot not written: {e}");
             }
         });
@@ -130,14 +164,18 @@ fn write_to(
     dir: &Path,
     registry: &BlockRegistry,
     snapshot: &Snapshot,
+    before: &SourceStamps,
 ) -> io::Result<()> {
-    let key = key(dir, registry)?;
+    let key = key(dir, registry, KeyUse::Store)?;
+    if stamps(dir)? != *before {
+        return Err(io::Error::other("sources changed during load"));
+    }
     let serialized = postcard::to_allocvec(snapshot).map_err(io::Error::other)?;
     keyed_snapshots::write(cache, FILE_NAME, MAGIC, VERSION, &key, &serialized)
 }
 
 impl Collision {
-    fn capture(table: &CachedCollisionRegistry<'_>) -> Self {
+    fn capture(table: &CachedCollisionRegistry) -> Self {
         let (empty, block) = (VoxelShape::empty(), VoxelShape::block());
         // The first entry of each grid, canonical ones included, as
         // `from_table` keys them: a later entry with that grid is a fresh
@@ -178,6 +216,12 @@ impl Collision {
             .map(|state| state.0)
             .collect();
         scaffolding_collision.sort_unstable();
+        let mut block_entity_shapes: Vec<u32> = table
+            .block_entity_shapes
+            .iter()
+            .map(|state| state.0)
+            .collect();
+        block_entity_shapes.sort_unstable();
         Self {
             shapes,
             state_shapes: table.state_shapes.clone(),
@@ -186,13 +230,11 @@ impl Collision {
             contexts,
             outline_edges,
             scaffolding_collision,
+            block_entity_shapes,
         }
     }
 
-    fn restore(
-        self,
-        registry: &'static BlockRegistry,
-    ) -> io::Result<CachedCollisionRegistry<'static>> {
+    fn restore(self, registry: &BlockRegistry) -> io::Result<CachedCollisionRegistry> {
         let invalid =
             |message: &str| io::Error::new(io::ErrorKind::InvalidData, message.to_owned());
         if self.state_shapes.len() != registry.len()
@@ -237,15 +279,23 @@ impl Collision {
             }
             scaffolding_collision.insert(BlockStateId(state));
         }
+        let mut block_entity_shapes = std::collections::HashSet::new();
+        for state in self.block_entity_shapes {
+            if state as usize >= registry.len() {
+                return Err(invalid("block_entity_shapes state outside registry"));
+            }
+            block_entity_shapes.insert(BlockStateId(state));
+        }
         Ok(CachedCollisionRegistry {
-            registry,
-            shapes,
+            registry: registry.clone(),
+            shapes: share_shapes(shapes),
             state_shapes: self.state_shapes,
             grid_count: self.grid_count as usize,
             canonical_identities: self.canonical_identities,
             contexts,
             outline_edges,
             scaffolding_collision,
+            block_entity_shapes,
         })
     }
 }
@@ -274,7 +324,7 @@ impl Snapshot {
         }
     }
 
-    fn restore(self, registry: &'static BlockRegistry) -> io::Result<Tables> {
+    fn restore(self, registry: &BlockRegistry) -> io::Result<Tables> {
         let invalid =
             |message: &str| io::Error::new(io::ErrorKind::InvalidData, message.to_owned());
         if self.support_states.len() != registry.len()
@@ -289,7 +339,7 @@ impl Snapshot {
             states: self.support_states,
         })?;
         let properties = BlockPropertiesRegistry {
-            registry,
+            registry: registry.clone(),
             definitions: self
                 .definitions
                 .into_iter()

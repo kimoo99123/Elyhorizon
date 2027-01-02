@@ -1,4 +1,4 @@
-//! The registry index through Horizon's signed registry list (mirror v2, #21270): the list verified for this
+//! The registry index through KNG Client's signed registry list (mirror v2, #21270): the list verified for this
 //! operation pins the index's SHA-256 and size; the index is fetched as `(objects, <sha256>)` from the list's bases
 //! and kept in the game folder by that digest (`index::record`), where the game reads it too.
 use horizon_platform::mod_package::index::record::{self, Pin, Record};
@@ -23,7 +23,7 @@ pub struct Verified {
 impl Verified {
     pub(super) fn of(list: &List) -> Result<Self, String> {
         let Body::Registry(registry) = &list.body else {
-            return Err("Horizon's registry list isn't a registry list.".into());
+            return Err("KNG Client's registry list isn't a registry list.".into());
         };
         Ok(Verified {
             epoch: list.epoch,
@@ -124,7 +124,12 @@ static REFRESHED: Mutex<Option<Instant>> = Mutex::new(None);
 /// The registry list for an operation on `home`: the records are refreshed from the network when the last refresh
 /// is ten minutes old, and the local snapshot is read every time.
 pub fn current(home: &Path) -> Result<Verified, String> {
-    current_in(&crate::dist::refresh, &now, home, super::FRESH)
+    current_in(
+        &|| crate::dist::refresh().map(drop),
+        &now,
+        home,
+        super::FRESH,
+    )
 }
 
 /// [`current`] by these `refresh` and `now`, refreshing when the last refresh is `fresh` old. Offline or refused,

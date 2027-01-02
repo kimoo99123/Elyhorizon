@@ -208,6 +208,22 @@ fn tooltip_display_decodes_complete_persistent_nbt_codec() {
             ])
         );
     }
+    // 26.4's `split_lines` (default true) stays out unless it is false.
+    assert_eq!(
+        decode(&Tag::compound([("split_lines", Tag::Byte(1))])).unwrap(),
+        Tag::compound([
+            ("hide_tooltip", Tag::Byte(0)),
+            ("hidden_components", Tag::List(vec![]))
+        ])
+    );
+    assert_eq!(
+        decode(&Tag::compound([("split_lines", Tag::Byte(0))])).unwrap(),
+        Tag::compound([
+            ("split_lines", Tag::Byte(0)),
+            ("hide_tooltip", Tag::Byte(0)),
+            ("hidden_components", Tag::List(vec![]))
+        ])
+    );
     let expected = Tag::compound([
         ("hide_tooltip", Tag::Byte(0)),
         (
@@ -256,6 +272,7 @@ fn tooltip_display_decodes_complete_persistent_nbt_codec() {
         Tag::Byte(0),
         Tag::compound([("hide_tooltip", Tag::String("true".into()))]),
         Tag::compound([("hide_tooltip", Tag::Compound(Default::default()))]),
+        Tag::compound([("split_lines", Tag::String("true".into()))]),
         Tag::compound([("hidden_components", Tag::String("damage".into()))]),
         Tag::compound([("hidden_components", Tag::List(vec![Tag::Int(1)]))]),
         Tag::compound([("hidden_components", Tag::ByteArray(vec![1]))]),
@@ -454,7 +471,7 @@ fn fox_variant_codec_accepts_only_exact_persistent_names() {
                 &Tag::String(name.into()),
                 &registry
             ),
-            Err(format!("Unknown element name:{name}"))
+            Err(format!("Unknown element name: {name}"))
         );
     }
     for units in [vec![0xd800], vec![114, 101, 100, 0xdc00]] {
@@ -1080,6 +1097,10 @@ fn item_predicate_codecs_match_vanilla_26_3_sub_predicates_and_reject_malformed(
     }
 
     for invalid in [
+        // Vanilla's `predicate~` rule takes a required value (no `Term.optional`).
+        "*[minecraft:damage~]",
+        "*[!minecraft:damage~]",
+        "*[minecraft:damage~,minecraft:custom_data~{}]",
         // 26.3 PotionsPredicate is a record `{potions?, effects?}`, not a bare HolderSet.
         r#"*[minecraft:potion_contents~"minecraft:swiftness"]"#,
         r#"*[minecraft:potion_contents~["minecraft:swiftness","minecraft:water"]]"#,
@@ -1135,5 +1156,23 @@ fn item_predicate_codecs_match_vanilla_26_3_sub_predicates_and_reject_malformed(
             "internal exists: prefix leaked in error for {invalid}: {}",
             err.message.plain()
         );
+    }
+}
+
+#[test]
+fn invalid_count_alternatives_report_the_end_of_the_bad_value() {
+    use super::{Reader, Registries, parse_predicate};
+    let prefix = "clear @s ";
+    for (op, key) in [
+        ("=", "arguments.item.component.malformed"),
+        ("~", "arguments.item.predicate.malformed"),
+    ] {
+        let text = format!("{prefix}*[count=1|!count{op}{{min:4,max:2}}] 0");
+        let mut reader = Reader::new(&text);
+        reader.cursor = prefix.len();
+        let err = parse_predicate(&mut reader, &Registries::default()).unwrap_err();
+        assert_eq!(err.key, key);
+        assert_eq!(err.cursor, text.find(']').unwrap());
+        assert_eq!(err.input.as_deref(), Some(text.as_str()));
     }
 }

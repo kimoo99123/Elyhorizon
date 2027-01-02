@@ -96,6 +96,7 @@ impl Game<'_> {
             speed: [0.0; 3],
             count: 0,
             randomization: 0,
+            force: false,
         });
     }
 
@@ -175,13 +176,41 @@ impl Game<'_> {
         scale > 0.9 && falling && !restricted
     }
 
+    pub(super) fn strike_painting(&mut self, i: usize) -> bool {
+        // BlockAttachedEntity.skipAttackInteraction: a player may not
+        // touch a decoration where `mayInteract` refuses (spawn
+        // protection, the world border), and the attack goes no further.
+        let p = self.paintings[i].pos;
+        if !self.may_interact_at(BlockPos::new(p[0], p[1], p[2])) {
+            return true;
+        }
+        // `BlockAttachedEntity.hurtServer` refuses first through `isInvulnerableToBase`.
+        if self.native_player_hit_invulnerable(self.paintings[i].id, "minecraft:painting") {
+            self.attack_ticks = 0;
+        } else {
+            self.break_painting(i, true);
+        }
+        true
+    }
+
     /// Player.attack with the attack-strength charge, crits and knockback.
     pub(super) fn attack(&mut self) -> bool {
         if self.spectator() {
             return false;
         }
+        // Painting and frame candidates fire client_targeting on every query,
+        // even off the ray. A listener can change its answer between picks.
+        // Otherwise only membership checks separate these picks, and a match returns.
+        let mut cached = None;
+        let mut pick = || {
+            if self.paintings.is_empty() && self.item_frames.is_empty() {
+                *cached.get_or_insert_with(|| self.pick_entity_hit_at())
+            } else {
+                self.pick_entity_hit_at()
+            }
+        };
         if !self.tnts.is_empty()
-            && let Some((distance, Some(id))) = self.pick_entity_hit_at()
+            && let Some((distance, Some(id))) = pick()
             && self.tnts.iter().any(|tnt| tnt.id as i32 == id)
         {
             if !self.held_range_allows(distance) {
@@ -191,25 +220,55 @@ impl Game<'_> {
             self.swing_arm();
             return true;
         }
+        // A falling block (`FallingBlockEntity.isPickable`) selected by the
+        // crosshair takes the click, as primed TNT does: a mob behind it is
+        // not attacked through it.
+        if !self.falling.is_empty()
+            && let Some((distance, Some(id))) = pick()
+            && self.falling.iter().any(|f| f.id as i32 == id)
+        {
+            if !self.held_range_allows(distance) {
+                return false;
+            }
+            self.swing_arm();
+            return true;
+        }
+        if !self.resident_entities.general.rows.is_empty()
+            && let Some((distance, Some(id))) = pick()
+            && let Some(target @ super::commands::Target::General(_)) = self.level_entity(id)
+        {
+            if !self.held_range_allows(distance) {
+                return false;
+            }
+            let kind = self.target_type(target);
+            let at = self.target_position(target).unwrap_or_default();
+            let mut canceled = false;
+            let dimension = self.dim.id();
+            self.native_attack_entity(dimension, id, &kind, at, &mut canceled);
+            if canceled || self.native_left_click_entity_event(id, &kind) {
+                return false;
+            }
+            if !self.entity_is_attackable(target) {
+                return false;
+            }
+            if self.level_entity(id) == Some(target) {
+                let ((_, scale, _, _), admitted) = self.melee_damage_with_admission(
+                    &kind,
+                    false,
+                    Some(super::wire_entity_id_to_u32(id)),
+                );
+                self.attack_nonliving_without_damage(&kind, scale, admitted);
+                self.swing_arm();
+                return true;
+            }
+            return false;
+        }
         // A painting nearer than the targeted block and mob breaks instead.
         if let Some((i, d)) = self.painting_hit()
             && self.mob_hit().is_none_or(|m| d < m.1)
             && self.before_block(d)
         {
-            // BlockAttachedEntity.skipAttackInteraction: a player may not
-            // touch a decoration where `mayInteract` refuses (spawn
-            // protection, the world border), and the attack goes no further.
-            let p = self.paintings[i].pos;
-            if !self.may_interact_at(BlockPos::new(p[0], p[1], p[2])) {
-                return true;
-            }
-            // `BlockAttachedEntity.hurtServer` refuses first through `isInvulnerableToBase`.
-            if self.native_player_hit_invulnerable(self.paintings[i].id, "minecraft:painting") {
-                self.attack_ticks = 0;
-            } else {
-                self.break_painting(i, true);
-            }
-            return true;
+            return self.strike_painting(i);
         }
         // A ghast's fireball or a wind charge in front: turned back.
         if self.attack_redirectable() {
@@ -244,8 +303,7 @@ impl Game<'_> {
     /// sounds.
     pub(super) fn attack_mob(&mut self, index: usize) {
         let attack = self.attack_of(self.player.as_ref().map_or(0, |p| p.entity_id));
-        let target_kind = self.mobs[index].kind.id.clone();
-        let target_kind = format!("minecraft:{}", target_kind.trim_start_matches("minecraft:"));
+        let target_kind = super::native_hooks::mob_kind(&self.mobs[index]);
         let ((amount, scale, crit, magic), admitted) =
             self.melee_damage_with_admission(&target_kind, true, Some(self.mobs[index].id));
         // Player.onAttack: the hit starts the attack strength again, hurt or not.
@@ -257,13 +315,16 @@ impl Game<'_> {
             return;
         }
         let sweep = self.sweep_attack_position(scale, crit, &target_kind);
-        let (knockback, knockback_attack) = self.extra_knockback(&target_kind, scale);
+        let victim = self.mobs[index].position;
+        let (knockback, knockback_attack) =
+            self.extra_knockback(&target_kind, Some([victim.x, victim.y, victim.z]), scale);
         let player = self.player.as_ref();
         let from = player.map(|p| [p.position.x, p.position.y, p.position.z]);
         if knockback_attack {
             self.audio
                 .play("minecraft:entity.player.attack.knockback", from, 1.0, 1.0);
         }
+        let weapon = self.held().cloned();
         let old_health = self.mobs[index].health;
         let source = match from {
             Some(f) => self.attack_source(f),
@@ -276,14 +337,9 @@ impl Game<'_> {
         if landed {
             // Player.attack: setLastHurtMob only inside `if (wasHurt)` — a
             // refused hit must not summon a tamed wolf onto the target.
-            self.combat.last_hurt_mob = Some((self.mobs[index].id, self.world.game_time));
-            let victim = self.mob_entity(&self.mobs[index]);
-            self.player_hit(
-                &victim,
-                creatures::damage_type(source.kind, true),
-                None,
-                amount,
-            );
+            self.set_player_hurt_target(Some(self.mobs[index].id));
+            // PLAYER_HURT_ENTITY fired inside `hurt_by_player`, where every
+            // player-caused mob hurt passes.
         }
         if let Some(p) = self.player.as_mut() {
             if p.attack_log.len() >= 64 {
@@ -326,7 +382,9 @@ impl Game<'_> {
                         true,
                     );
                 }
-                self.stop_sprint_after_extra_knockback();
+                // causeExtraKnockback cuts the attacker's horizontal speed
+                // to 0.6 and stops its sprint.
+                self.special_attack_slowdown(knockback);
             }
             let mob = &self.mobs[index];
             let actual = old_health - mob.health; // Player.damageStatsAndHearts
@@ -379,6 +437,7 @@ impl Game<'_> {
                     speed: [0.2; 3],
                     count: (actual * 0.5) as u32 as i32,
                     randomization: 0,
+                    force: false,
                 });
             }
             self.remember_mob_player_credit(self.mobs[index].id);
@@ -408,13 +467,17 @@ impl Game<'_> {
             for event in queued {
                 match event {
                     horizon_client::mobs::MobEvent::Sound(s, at, volume, pitch) => {
-                        self.audio
-                            .play(&format!("minecraft:{s}"), Some(at), volume, pitch);
+                        self.audio.play(
+                            &horizon_client::mobs::entity_sounds::full_id(s),
+                            Some(at),
+                            volume,
+                            pitch,
+                        );
                     }
                     horizon_client::mobs::MobEvent::SourcedSound(s, source, at, volume, pitch) => {
                         self.audio.play_on(
                             source.index(),
-                            &format!("minecraft:{s}"),
+                            &horizon_client::mobs::entity_sounds::full_id(s),
                             Some(at),
                             volume,
                             pitch,
@@ -432,7 +495,11 @@ impl Game<'_> {
             for (at, velocities) in infested {
                 self.spawn_infested(at, velocities);
             }
-            self.weapon_hit(index);
+            self.weapon_hit(
+                index,
+                weapon.as_ref(),
+                creatures::damage_type(source.kind, true),
+            );
             // Player.attack: causeFoodExhaustion(0.1F) only when the hit hurt
             // (inside `if (wasHurt)`), after damageStatsAndHearts.
             if let Some(p) = self.player.as_mut()
@@ -445,6 +512,23 @@ impl Game<'_> {
                 .play("minecraft:entity.player.attack.nodamage", from, 1.0, 1.0);
         }
     }
+
+    /// `Player.attack`'s critical decision for an admitted living hit. The
+    /// server-only API runs first; the wider hook inherits its changes.
+    pub(super) fn decide_critical_hit(
+        &mut self,
+        target: &str,
+        vanilla: bool,
+        multiplier: &mut f32,
+    ) -> bool {
+        let mut critical = vanilla;
+        if self.is_logical_server() {
+            self.native_critical_hit(target, vanilla, &mut critical, multiplier);
+        }
+        self.native_critical_hit_v2(target, vanilla, &mut critical, multiplier);
+        critical
+    }
+
     /// `Player.attack`'s damage against `target_kind` (with the attack
     /// strength and whether it is a critical hit): the weapon and effects
     /// scaled by the attack strength, a mace's smash, the critical hit, then
@@ -475,12 +559,13 @@ impl Game<'_> {
         // enchantment damage: checked before the mace's smash bonus is added.
         let damaging = amount > 0.0 || enchant_bonus * scale > 0.0;
         // Item.getAttackDamageBonus (a mace's smash), before the critical hit.
-        amount += self.smash_damage_bonus(target_kind);
+        let origin = victim.and_then(|id| self.entity_origin(id));
+        amount += self.smash_damage_bonus(target_kind, origin);
         let vanilla_crit = living && self.critical_attack(scale);
         let mut crit = vanilla_crit;
         let mut multiplier = if vanilla_crit { 1.5 } else { 1.0 };
         if living && damaging {
-            self.native_critical_hit(target_kind, vanilla_crit, &mut crit, &mut multiplier);
+            crit = self.decide_critical_hit(target_kind, vanilla_crit, &mut multiplier);
         }
         if crit {
             amount *= multiplier;

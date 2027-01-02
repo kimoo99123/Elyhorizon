@@ -57,6 +57,7 @@ fn a_trident_joining_after_tracking_is_paired_before_its_throw_sound() {
     hub.captured_sound(
         &crate::audio::CapturedSound {
             event: "minecraft:item.trident.throw".into(),
+            fixed_range: None,
             position: trident.position,
             volume: 1.0,
             pitch: 1.0,
@@ -146,6 +147,7 @@ fn a_captured_sound_reaches_the_client_before_its_emitter_is_removed() {
     ctx.entities = &[];
     let sound = crate::audio::CapturedSound {
         event: "minecraft:entity.mooshroom.shear".into(),
+        fixed_range: None,
         position: mooshroom.position,
         volume: 1.0,
         pitch: 1.0,
@@ -240,6 +242,7 @@ fn a_new_pair_does_not_reorder_sounds_or_remove_an_old_emitter_early() {
             let mut random = LegacyRandom::new(0);
             let old_sound = crate::audio::CapturedSound {
                 event: "minecraft:entity.mooshroom.shear".into(),
+                fixed_range: None,
                 position: old.position,
                 volume: 1.0,
                 pitch: 1.0,
@@ -346,6 +349,7 @@ fn direct_removals_split_the_sound_emitters_and_do_not_leak_into_the_next_batch(
         let (hub, rx) = hub_with_a_guest();
         let sound = crate::audio::CapturedSound {
             event: "fixture:bound".into(),
+            fixed_range: None,
             position: [0.5, 64.0, 0.5],
             volume: 1.0,
             pitch: 1.0,
@@ -397,12 +401,69 @@ fn direct_removals_split_the_sound_emitters_and_do_not_leak_into_the_next_batch(
 }
 
 #[test]
+fn an_ordered_list_with_a_protected_removal_waits_whole_for_the_sound_batch() {
+    let (hub, rx) = hub_with_a_guest();
+    let sound = crate::audio::CapturedSound {
+        event: "fixture:bound".into(),
+        fixed_range: None,
+        position: [0.5, 64.0, 0.5],
+        volume: 1.0,
+        pitch: 1.0,
+        source: 6,
+        entity: Some(38),
+        except_entity: None,
+    };
+    let mut sounds = vec![
+        sound.clone(),
+        crate::audio::CapturedSound {
+            entity: Some(37),
+            ..sound
+        },
+    ];
+    let fresh = EntityState {
+        id: 38,
+        ..EntityState::default()
+    };
+    hub.prepare_captured_sounds(&mut sounds, std::slice::from_ref(&fresh));
+    // A bundled remove-then-replace list for the protected emitter: nothing
+    // in it may reach the client before the removal, delimiters included.
+    hub.send_list_to(
+        1,
+        vec![
+            C::BundleDelimiter(horizon_protocol::packets::Empty),
+            C::RemoveEntities(play::RemoveEntities { ids: vec![37] }),
+            C::RemoveEntities(play::RemoveEntities { ids: vec![99] }),
+            C::BundleDelimiter(horizon_protocol::packets::Empty),
+        ],
+    );
+    assert!(rx.try_recv().is_err(), "the whole list is held");
+    for sound in sounds {
+        hub.captured_sound(&sound, None);
+    }
+    assert!(matches!(next_sent_packet(&rx), C::SoundEntity(p) if p.id == 38));
+    assert!(matches!(next_sent_packet(&rx), C::SoundEntity(p) if p.id == 37));
+    hub.finish_captured_sounds();
+    assert!(matches!(next_sent_packet(&rx), C::BundleDelimiter(_)));
+    let C::RemoveEntities(packet) = next_sent_packet(&rx) else {
+        panic!("expected the protected removal first in the list")
+    };
+    assert_eq!(packet.ids, vec![37]);
+    let C::RemoveEntities(packet) = next_sent_packet(&rx) else {
+        panic!("expected the later removal after it")
+    };
+    assert_eq!(packet.ids, vec![99]);
+    assert!(matches!(next_sent_packet(&rx), C::BundleDelimiter(_)));
+    assert!(rx.try_recv().is_err(), "the held list is not sent twice");
+}
+
+#[test]
 fn captured_entity_sound_routes_by_player_dimension_range_and_exclusion() {
     let (mut hub, rx) = hub_with_a_guest();
     *hub.sound_seeds.lock().unwrap() = LegacyRandom::new(0);
     let mut random = LegacyRandom::new(0);
     let mut sound = crate::audio::CapturedSound {
         event: "fixture:bound".into(),
+        fixed_range: None,
         position: [0.0; 3],
         volume: 1.0,
         pitch: 1.2,
@@ -476,6 +537,41 @@ fn captured_entity_sound_routes_by_player_dimension_range_and_exclusion() {
 }
 
 #[test]
+fn fixed_range_overrides_volume_even_for_a_registered_sound() {
+    let mut sync = SyncData::empty();
+    sync.builtin.registries.insert(
+        "minecraft:sound_event".into(),
+        horizon_protocol::registry::Ids::from_names(vec!["fixture:shot".into()]),
+    );
+    let (mut hub, rx) = hub_with_sync(sync);
+    let mut sound = crate::audio::CapturedSound {
+        event: "fixture:shot".into(),
+        fixed_range: Some(64.0),
+        position: [0.0; 3],
+        volume: 1.0,
+        pitch: 1.0,
+        source: crate::sound_engine::BLOCKS,
+        entity: None,
+        except_entity: None,
+    };
+    hub.guests.update(0, |g| g.position = [63.99, 0.0, 0.0]);
+    hub.captured_sound(&sound, None);
+    let C::Sound(packet) = next_sent_packet(&rx) else {
+        panic!("expected positional sound")
+    };
+    assert_eq!(
+        packet.sound,
+        (-1, Some(("fixture:shot".into(), Some(64.0))))
+    );
+
+    // Increasing the volume cannot extend a fixed range.
+    sound.volume = 8.0;
+    hub.guests.update(0, |g| g.position = [64.0, 0.0, 0.0]);
+    hub.captured_sound(&sound, None);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn captured_and_direct_sounds_share_the_server_seed_stream_and_synced_registry() {
     let mut sync = SyncData::empty();
     sync.builtin.registries.insert(
@@ -487,6 +583,7 @@ fn captured_and_direct_sounds_share_the_server_seed_stream_and_synced_registry()
     let mut random = LegacyRandom::new(0);
     let sound = crate::audio::CapturedSound {
         event: "fixture:bound".into(),
+        fixed_range: None,
         position: [0.5, 64.0, 0.5],
         volume: 1.0,
         pitch: 1.0,

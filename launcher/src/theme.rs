@@ -1,6 +1,6 @@
-//! The launcher's view of Horizon's design tokens (`crates/horizon-theme`, described in
+//! The launcher's view of KNG Client's design tokens (`crates/horizon-theme`, described in
 //! `docs/design-system.md`): the night look (`horizon_theme::night`, a night sky or a dawn with
-//! Horizon's violet) in Bricolage Grotesque, with Geist Mono for paths and codes (all bundled, SIL
+//! KNG Client's violet) in Bricolage Grotesque, with Geist Mono for paths and codes (all bundled, SIL
 //! Open Font License). Screens not rebuilt yet draw the Blocks parts in the night's colours.
 use gpui::{rgb, Hsla, WindowAppearance};
 use horizon_launcher::backend::{Appearance, Settings};
@@ -64,7 +64,6 @@ pub struct Theme {
     pub well: Hsla,
     pub bevel: Hsla,
     pub lip: Hsla,
-    pub outline: Hsla,
     pub face: Hsla,
     pub face_bevel: Hsla,
     pub face_lip: Hsla,
@@ -143,7 +142,7 @@ pub fn pinned_dark(choice: Appearance) -> Option<bool> {
 }
 
 /// The look Settings ask for: the accent and launcher theme, at the player's Glass and Blur. A
-/// theme is one look: Horizon's own is the night (an old light appearance became Taiga when the
+/// theme is one look: KNG Client's own is the night (an old light appearance became Taiga when the
 /// settings were read).
 pub fn from_settings(settings: &Settings, system: WindowAppearance) -> Theme {
     let mut theme = Theme::for_appearance(Appearance::Dark, settings.accent, system);
@@ -173,7 +172,7 @@ impl Theme {
         let night = *night;
         let accent = self.accent_choice;
         if picked.look != themes::Look::Solid {
-            // The same glass pages as Horizon's own: only the skies, the plates and the accent
+            // The same glass pages as KNG Client's own: only the skies, the plates and the accent
             // change, so a theme never changes how a page is laid out or works.
             let mut themed = Self::from(accent.apply(night.blocks()), night, accent).glass(accent);
             if themed.dark && picked.look == themes::Look::Oled {
@@ -271,7 +270,6 @@ impl Theme {
             well: white(fill::FIELD),
             bevel: none,
             lip: none,
-            outline: none,
             face: c(look.accent),
             face_bevel: none,
             face_lip: none,
@@ -307,7 +305,6 @@ impl Theme {
             well: c(p.well),
             bevel: c(p.bevel),
             lip: c(p.lip),
-            outline: c(p.outline),
             face: c(p.face),
             face_bevel: c(p.face_bevel),
             face_lip: c(p.face_lip),
@@ -333,7 +330,7 @@ mod tests {
     use horizon_launcher::themes::Accent;
 
     /// Nord asks for the solid, square Blocks look: no glass, and its own polar-night palette
-    /// with the frost accent rather than Horizon's violet glass colours.
+    /// with the frost accent rather than KNG Client's violet glass colours.
     #[test]
     fn a_palette_theme_is_solid_and_square() {
         let settings = Settings {
@@ -350,16 +347,16 @@ mod tests {
         assert_eq!(theme.accent_choice.rgb(), 0x88c0d0);
     }
 
-    /// Every theme keeps Horizon's glass pages (so no page changes how it works) in its one
+    /// Every theme keeps KNG Client's glass pages (so no page changes how it works) in its one
     /// look: Hypr's plates frost its black night with an edge, the painted ones their own sky,
     /// Taiga a snowy blue hour.
     #[test]
     fn the_new_families_keep_the_glass_pages() {
-        for (id, oled, dark) in [
-            ("sunrise", false, true),
-            ("hypr_neon", true, true),
-            ("overworld", false, true),
-            ("taiga", false, true),
+        for (id, oled) in [
+            ("sunrise", false),
+            ("hypr_neon", true),
+            ("overworld", false),
+            ("taiga", false),
         ] {
             let settings = Settings {
                 accent: horizon_launcher::themes::starting_accent(Some(id), &Default::default()),
@@ -368,7 +365,7 @@ mod tests {
             };
             let theme = from_settings(&settings, WindowAppearance::Light);
             assert!(theme.glass, "{id}: glass pages");
-            assert_eq!(theme.dark, dark, "{id}: one look");
+            assert!(theme.dark, "{id}: one look");
             assert_eq!(theme.edge.is_some(), oled);
             let painted = matches!(id, "overworld" | "taiga");
             assert_eq!(
@@ -380,21 +377,9 @@ mod tests {
             if oled {
                 assert_eq!(theme.night.page, 0x000000);
             }
-            // Text on the main action, and the light look's accent on white.
+            // Text on the main action.
             let label = tokens::contrast(theme.look.on_accent, theme.look.accent);
             assert!(label >= 4.5, "{id}: label {label:.2}");
-            if !dark {
-                let soft = tokens::contrast(theme.look.accent_soft, 0xffffff);
-                assert!(soft >= 4.5, "{id}: accent on white {soft:.2}");
-                // Dark text on a frosted plate over the sky's brightest band.
-                let worst = tokens::night::over(
-                    theme.look.plate,
-                    theme.look.plate_alpha,
-                    theme.night.sky[5],
-                );
-                let ratio = tokens::contrast(theme.night.ink, worst);
-                assert!(ratio >= 4.5, "{id}: ink on a plate {ratio:.2}");
-            }
         }
     }
 
@@ -417,7 +402,7 @@ mod tests {
         );
     }
 
-    /// The light look keeps Horizon's violet as it is and darkens only accents too pale for white.
+    /// The light look keeps KNG Client's violet as it is and darkens only accents too pale for white.
     #[test]
     fn the_light_accent_reads_on_white() {
         assert_eq!(super::readable_on_white(0x6b4bff), 0x6b4bff);

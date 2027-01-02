@@ -2,9 +2,6 @@
 //! Wasmtime listener and wire transport, not game selector parsing or permission checks.
 #[path = "support/bulk_files.rs"]
 mod bulk_files;
-#[path = "support/no_hooks.rs"]
-mod no_hooks;
-
 use mod_api::*;
 
 use bulk_files::World;
@@ -77,7 +74,7 @@ fn real_wasm_command_listener_receives_ordered_selector_handles() {
                 CommandArgumentValue::Id(Identifier::parse("minecraft:zombie").unwrap()),
             ),
         ];
-        mod_api::testing::with_mods(loaded.mods.into(), || {
+        mod_api::testing::with_mods(loaded.into_mods().into(), || {
             mod_api::__private::mark_game_thread();
             let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
             let mut world = World::default();

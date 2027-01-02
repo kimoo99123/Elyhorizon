@@ -183,6 +183,8 @@ pub struct Snapshot {
     /// The copies of each list the refresh that read this fetched and refused, and why: empty when
     /// read without a refresh.
     pub refused: Vec<(Kind, String)>,
+    /// Why the bases that refresh asked had no copy of each list to give, one entry a base.
+    pub failed: Vec<(Kind, String)>,
 }
 
 impl Snapshot {
@@ -287,6 +289,7 @@ fn load(state: &Path, anchor: &Anchor) -> Result<Snapshot, String> {
         registry: read_record(state, Kind::Registry, &roles)?,
         roles,
         refused: Vec::new(),
+        failed: Vec::new(),
     })
 }
 
@@ -319,6 +322,7 @@ pub fn with_snapshot<T>(
                 releases: None,
                 registry: None,
                 refused: Vec::new(),
+                failed: Vec::new(),
             }));
         }
         Err(e) => return then(Err(format!("{}: {e}", path.display()))),
@@ -333,12 +337,38 @@ pub fn with_snapshot<T>(
     out
 }
 
+/// Whether this operation verified the releases record against a host's response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseSource {
+    /// No accepted response: only a previously stored record, if any, is available.
+    Stored,
+    /// A host supplied the accepted list, even if its bytes were already stored.
+    Network,
+}
+
+/// The exact releases envelope accepted during one refresh, even if a later write failed.
+#[derive(Default)]
+pub struct ReleaseConfirmation(Option<String>);
+
+impl ReleaseConfirmation {
+    /// A fallback may have read an older record, or one from a concurrent refresh.
+    pub fn source(&self, snapshot: &Snapshot) -> ReleaseSource {
+        match (&self.0, &snapshot.releases) {
+            (Some(digest), Some(Record::Current(list))) if *digest == list.digest => {
+                ReleaseSource::Network
+            }
+            _ => ReleaseSource::Stored,
+        }
+    }
+}
+
 /// What a refresh did: the state after it, with each list copy refused ([`Snapshot::refused`]),
 /// and how the roles walk ended.
 #[derive(Debug)]
 pub struct Refreshed {
     pub snapshot: Snapshot,
     pub roles: WalkEnd,
+    pub release_source: ReleaseSource,
 }
 
 /// The bases a refresh tries, in order: the first two built-in ones, then the others the stored
@@ -396,8 +426,26 @@ pub fn refresh(
     dir: &Path,
     anchor: &Anchor,
     built_in: &[String],
-    mut fetch: impl FnMut(&str, usize) -> Result<Vec<u8>, String>,
+    fetch: impl FnMut(&str, usize) -> Result<Vec<u8>, String>,
 ) -> Result<Refreshed, String> {
+    refresh_with_confirmation(
+        dir,
+        anchor,
+        built_in,
+        fetch,
+        &mut ReleaseConfirmation::default(),
+    )
+}
+
+/// Like [`refresh`], retaining confirmation for a caller that reads a fallback on error.
+pub fn refresh_with_confirmation(
+    dir: &Path,
+    anchor: &Anchor,
+    built_in: &[String],
+    mut fetch: impl FnMut(&str, usize) -> Result<Vec<u8>, String>,
+    confirmed: &mut ReleaseConfirmation,
+) -> Result<Refreshed, String> {
+    confirmed.0 = None;
     let state = state_dir(dir, anchor);
     let lock = lock_file(&state)?;
     let lock_error = |e: std::io::Error| format!("{}: {e}", state.join(LOCK_FILE).display());
@@ -451,12 +499,16 @@ pub fn refresh(
         }
         refused.into_iter().collect()
     });
-    let mut refused = Vec::new();
+    let (mut refused, mut failed) = (Vec::new(), Vec::new());
     let lists = [Kind::Releases, Kind::Registry].map(|kind| {
         let mut best: Option<List> = None;
         for base in &bases {
-            let Ok(bytes) = get(&record_file(kind), dist::MAX_ENVELOPE, base) else {
-                continue;
+            let bytes = match get(&record_file(kind), dist::MAX_ENVELOPE, base) {
+                Ok(bytes) => bytes,
+                Err(why) => {
+                    failed.push((kind, why));
+                    continue;
+                }
             };
             match dist::check_list(kind, &bytes, &fetched.roles) {
                 Ok(list)
@@ -510,10 +562,15 @@ pub fn refresh(
         };
         let Some(list) = list else { continue };
         match dist::accept(kind, &list.bytes, &roles, record.as_ref()) {
-            Ok(list) if record.as_ref().is_none_or(|r| r.bytes != list.bytes) => {
-                store(&state.join(record_file(kind)), &list.bytes)?;
+            Ok(list) => {
+                // A rename can succeed even when the subsequent directory sync fails.
+                if kind == Kind::Releases {
+                    confirmed.0 = Some(list.digest);
+                }
+                if record.as_ref().is_none_or(|r| r.bytes != list.bytes) {
+                    store(&state.join(record_file(kind)), &list.bytes)?;
+                }
             }
-            Ok(_) => {}
             Err(e) => refused.push((kind, e)),
         }
     }
@@ -524,7 +581,9 @@ pub fn refresh(
     let mut snapshot = load(&state, anchor)?;
     drop(lock);
     snapshot.refused = refused;
+    snapshot.failed = failed;
     Ok(Refreshed {
+        release_source: confirmed.source(&snapshot),
         snapshot,
         roles: end,
     })

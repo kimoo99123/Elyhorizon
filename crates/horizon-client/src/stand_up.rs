@@ -47,17 +47,17 @@ impl StandUpType {
 }
 
 /// The level as the stand-up search reads it (a `CollisionGetter`).
-pub struct StandUpLevel<'a, 'r> {
+pub struct StandUpLevel<'a> {
     pub world: &'a World,
     pub registry: &'a BlockRegistry,
     pub facts: &'a BlockFacts,
-    pub collision: &'a BlockCollisionRegistry<'r>,
+    pub collision: &'a BlockCollisionRegistry,
     pub block_tags: &'a HashMap<String, HashSet<String>>,
     /// The world border; None: none (every box is inside).
     pub border: Option<&'a BorderGeometry>,
 }
 
-impl StandUpLevel<'_, '_> {
+impl StandUpLevel<'_> {
     fn name(&self, p: [i32; 3]) -> &str {
         &self.facts.get(self.world.block(p[0], p[1], p[2])).name
     }
@@ -227,8 +227,12 @@ impl StandUpLevel<'_, '_> {
             })
         };
         let below = [pos[0], pos[1] - 1, pos[2]];
-        // isBunkBed: a bed below.
-        if self.name(below).ends_with("_bed") {
+        // isBunkBed: an AbstractBedBlock below.
+        if self
+            .facts
+            .get(self.world.block(below[0], below[1], below[2]))
+            .has_class("AbstractBedBlock")
+        {
             return at(pos, &surround, true)
                 .or_else(|| at(below, &surround, true))
                 .or_else(|| at(pos, &above, true))

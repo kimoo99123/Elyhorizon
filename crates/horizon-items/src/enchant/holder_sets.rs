@@ -19,11 +19,27 @@ impl HolderSetBinding {
     ) -> crate::Result<Self> {
         enchantments.sort();
         enchantments.dedup();
+        let enchantment_tags =
+            crate::items::load_tag_lists_matching(root, "enchantment", overlay, |id| {
+                enchantments
+                    .binary_search_by(|name| name.as_str().cmp(id))
+                    .is_ok()
+            });
+        Self::with_tags(root, overlay, defaults, enchantments, enchantment_tags)
+    }
+    /// Reuse the ordered enchantment IDs and tags already bound by gameplay.
+    pub(super) fn with_tags(
+        root: &Path,
+        overlay: &horizon_world::loot::PackOverlay,
+        defaults: &horizon_world::item_defaults::ItemDefaults,
+        enchantments: Vec<String>,
+        enchantment_tags: HashMap<String, Vec<String>>,
+    ) -> crate::Result<Self> {
         Ok(Self {
             items: defaults.entries().keys().cloned().collect(),
             enchantments,
             item_tags: crate::items::load_tag_lists(root, "item", overlay)?,
-            enchantment_tags: crate::items::load_tag_lists(root, "enchantment", overlay)?,
+            enchantment_tags,
         })
     }
     /// Whether a definition needs binding; plain vanilla forms remain untouched.
@@ -43,19 +59,51 @@ impl HolderSetBinding {
             } else {
                 ("item", &self.items, &self.item_tags)
             };
-            let universe = || ids.clone();
-            let tag = |tag: &str| {
-                Ok(tags
-                    .get(&crate::recipe_sources::qualified(tag))
-                    .cloned()
-                    .unwrap_or_default())
-            };
-            let entry = |id: &str| Ok(vec![crate::recipe_sources::qualified(id)]);
-            let lookup = horizon_world::holder_set::StringLookup {
-                what: registry,
-                ids: Some(&universe),
-                tag: &tag,
-                entry: &entry,
+            struct EnchantLookup<'a> {
+                registry: &'a str,
+                ids: &'a [String],
+                tags: &'a HashMap<String, Vec<String>>,
+            }
+            impl horizon_world::holder_set::HolderLookup for EnchantLookup<'_> {
+                type Id = String;
+                fn what(&self) -> &str {
+                    self.registry
+                }
+                fn entry(&self, id: &str) -> Result<Vec<String>, String> {
+                    Ok(vec![crate::recipe_sources::qualified(id)])
+                }
+                fn tag(&self, tag: &str) -> Result<Vec<String>, String> {
+                    Ok(self
+                        .tags
+                        .get(&crate::recipe_sources::qualified(tag))
+                        .cloned()
+                        .unwrap_or_default())
+                }
+                fn all(&self) -> Result<Vec<String>, String> {
+                    Ok(self.ids.to_vec())
+                }
+                fn all_keys(&self) -> Result<Vec<String>, String> {
+                    self.all()
+                }
+                fn tag_keys(&self, tag: &str) -> Result<Vec<String>, String> {
+                    let key = crate::recipe_sources::qualified(tag);
+                    self.tags
+                        .get(&key)
+                        .cloned()
+                        .ok_or_else(|| format!("Missing tag: '{key}' in '{}'", self.registry_key()))
+                }
+                fn entry_key(&self, id: &str) -> Result<String, String> {
+                    let key = crate::recipe_sources::qualified(id);
+                    if !self.ids.iter().any(|known| known == &key) {
+                        return Err(format!("unknown {} {key}", self.registry));
+                    }
+                    Ok(key)
+                }
+            }
+            let lookup = EnchantLookup {
+                registry,
+                ids,
+                tags,
             };
             let resolved = horizon_world::holder_set::resolve(&value[field], &lookup)
                 .map_err(|error| format!("enchantment {id} {field}: {error}"))?;
@@ -98,9 +146,13 @@ mod tests {
             json!(["test:tool", "minecraft:stick"])
         );
         assert_eq!(definition["exclusive_set"], json!(["test:b", "test:c"]));
-        let entry =
-            super::super::parse_entry("test:a", &definition, &HashMap::new(), &HashMap::new())
-                .unwrap();
+        let entry = crate::enchant::loader::parse_entry(
+            "test:a",
+            &definition,
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .unwrap();
         let items = crate::items::Items::for_tests(HashMap::new());
         assert!(super::super::Enchantments::item_in(
             &items,

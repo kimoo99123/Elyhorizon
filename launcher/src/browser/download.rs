@@ -8,8 +8,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Hosts a file may come from: Modrinth's and CurseForge's file servers, and the release assets
-/// of Horizon's registry (and, see [`github_release_asset`], of the repository a registry entry
-/// names), besides the bases of Horizon's signed registry list for a registry file ([`fetch_from`]).
+/// of KNG Client's registry (and, see [`github_release_asset`], of the repository a registry entry
+/// names), besides the bases of KNG Client's signed registry list for a registry file ([`fetch_from`]).
 const HOSTS: [&str; 4] = [
     "https://cdn.modrinth.com/",
     "https://edge.forgecdn.net/",
@@ -69,10 +69,7 @@ pub(super) fn agent(url: &str) -> ureq::Agent {
             .redirects(if crate::proxy::loopback(url) { 0 } else { 5 })
             .timeout_connect(std::time::Duration::from_secs(15))
             .timeout_read(std::time::Duration::from_secs(60));
-        match proxy {
-            Some(proxy) => builder.proxy(proxy).build(),
-            None => builder.build(),
-        }
+        horizon_port_pack::net::configure_builder(builder, proxy).build()
     })
 }
 
@@ -88,7 +85,7 @@ pub(super) fn refuse_from(file: &FileRef, listed: &dyn Fn(&str) -> bool) -> Opti
         && !github_release_asset(&file.url)
     {
         return Some(format!(
-            "{} isn't on Modrinth's, CurseForge's or Horizon's file servers, or a GitHub release.",
+            "{} isn't on Modrinth's, CurseForge's or KNG Client's file servers, or a GitHub release.",
             file.url
         ));
     }
@@ -154,7 +151,7 @@ pub fn save(
     if let Some(why) = refuse(file) {
         return Err(why);
     }
-    save_from_anywhere(file, reader, folder, progress)
+    save_from_anywhere(file, reader, folder, progress).map_err(String::from)
 }
 
 /// [`save`] for a file that comes from no host: a local test registry's.
@@ -163,9 +160,9 @@ pub(super) fn save_from_anywhere(
     mut reader: impl Read,
     folder: &Path,
     progress: &dyn Fn(f32),
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, Failure> {
     if let Some(why) = refuse_file(file) {
-        return Err(why);
+        return Err(why.into());
     }
     let (algo, want) = file.checksum().expect("refuse checks for one");
     let name = plain_name(&file.name).expect("refuse checks it");
@@ -226,18 +223,18 @@ fn part_file(folder: &Path, name: &str) -> std::io::Result<tempfile::NamedTempFi
 
 /// Downloads `file` into `folder`, checked as [`save`] does.
 pub fn fetch(file: &FileRef, folder: &Path, progress: &dyn Fn(f32)) -> Result<PathBuf, String> {
-    fetch_from(file, folder, &|_| false, progress)
+    fetch_from(file, folder, &|_| false, progress).map_err(String::from)
 }
 
 /// [`fetch`], also from the URLs `listed` allows.
-pub(super) fn fetch_from(
+pub(crate) fn fetch_from(
     file: &FileRef,
     folder: &Path,
     listed: &dyn Fn(&str) -> bool,
     progress: &dyn Fn(f32),
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, Failure> {
     if let Some(why) = refuse_from(file, listed) {
-        return Err(why);
+        return Err(why.into());
     }
     // Followed hop by hop, each hop judged by `secure_url` before it is asked for (see
     // `agent`): a loopback http initial may redirect only to loopback http or https.

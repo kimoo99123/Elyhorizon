@@ -76,7 +76,7 @@ pub struct JarRequirement {
 struct RequirementFields {
     owners: Vec<String>,
     jar: JarRef,
-    #[serde(default = "both_sides")]
+    #[serde(default = "super::both_sides")]
     side: Side,
     #[serde(default)]
     url: Option<String>,
@@ -340,7 +340,7 @@ impl JarRef {
             && (!bytes.contains(&b'-') || bytes[0].is_ascii_lowercase());
         if !valid_id {
             return Err(format!(
-                "jar id {id:?} is not a supported NeoForge or Fabric ID"
+                "jar id {id:?} is not a supported NeoForge, Fabric or Forge ID"
             ));
         }
         if version.is_empty() {

@@ -1,17 +1,26 @@
-//! Home's Console tab: the game's output of this run as it comes, with a search, Follow (keep the
-//! newest line in view), Copy, and Share log (`horizon_launcher::game_log`): an upload to mclo.gs
-//! that happens only after the player confirms, without their home folder or names.
+//! Home's Console: live game and launcher logs with search, Follow and Copy. Only the game
+//! log can be shared, and only after confirmation (`horizon_launcher::game_log`).
 use super::servers_page::Field;
 use super::*;
 use crate::scrollbar::TakeWheel;
 use gpui::ClipboardItem;
 use horizon_launcher::game_log::{self, Shared};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Game,
+    Launcher,
+}
+
+const SOURCES: [(Source, &str); 2] = [(Source::Game, "Game"), (Source::Launcher, "Launcher")];
+
 pub(super) struct Console {
+    source: Source,
+    file_revision: u64,
     follow: bool,
     /// Which lines show: every one, warnings and errors, or errors only.
     level: Level,
-    /// The last run's `latest.log`, shown while this run has no lines.
+    /// The launcher's file, or the last game's `latest.log` before a new game starts.
     file: Option<FileLog>,
     /// A read of `file` is running off the UI thread.
     reading: bool,
@@ -43,6 +52,8 @@ struct CopyStamp {
 impl Default for Console {
     fn default() -> Self {
         Console {
+            source: Source::Game,
+            file_revision: 0,
             follow: true,
             level: Level::All,
             file: None,
@@ -202,6 +213,16 @@ fn severity(line: &str) -> u8 {
     }
 }
 
+struct View {
+    latest: std::path::PathBuf,
+    note: String,
+    lines: Vec<String>,
+    stamp: CopyStamp,
+    empty: Option<String>,
+    retry: bool,
+    from_file: bool,
+}
+
 impl Launcher {
     /// Shows Home's Console/Log tab at the newest line once after a crash.
     pub(super) fn open_logs_after_crash(&mut self) {
@@ -236,6 +257,7 @@ impl Launcher {
         let shared = self.log_to_share();
         self.console.confirm_share = false;
         self.console.sharing = true;
+        self.console.unshare_error = None;
         let task = cx.background_executor().spawn(async move {
             let (source, homes) = shared;
             let text = match source {
@@ -275,6 +297,7 @@ impl Launcher {
             return;
         };
         self.console.sharing = true;
+        self.console.unshare_error = None;
         let task = cx
             .background_executor()
             .spawn(async move { game_log::unshare(&shared) });
@@ -282,25 +305,33 @@ impl Launcher {
             let done = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.console.sharing = false;
-                this.console.shared = match done {
-                    Ok(()) => None,
-                    Err(e) => Some(Err(e)),
-                };
+                match done {
+                    Ok(()) => {
+                        this.console.shared = None;
+                        this.console.unshare_error = None;
+                    }
+                    // Keep the shared handle so Delete it can be tried again.
+                    Err(e) => this.console.unshare_error = Some(e),
+                }
                 cx.notify();
             });
         })
         .detach();
     }
 
-    /// Home's Console tab, once the game has said something (or is running): how many lines
-    /// (beside the tabs) and the log.
+    /// Home's Console tab: the count beside the tabs and the selected log.
     pub(super) fn console_section(&mut self, cx: &mut Context<Self>) -> Option<(Div, Div)> {
         let t = self.theme;
-        if self.prepare_log.is_empty() && self.client.is_none() {
-            return None;
-        }
-        let count = self.prepare_log.len();
-        let header = text(theme::CAPTION)
+        let View {
+            latest,
+            note,
+            lines,
+            stamp: copy_stamp,
+            empty,
+            ..
+        } = self.console_view(cx);
+        let game = self.console.source == Source::Game;
+        let header = crate::glass_ui::tabular(text(theme::CAPTION))
             .text_color(t.muted)
             .child(match self.client {
                 Some(_) => trf(
@@ -375,23 +406,18 @@ impl Launcher {
                     cx.notify();
                 })),
             )
-            .child({
+            .when(game, |d| {
                 let b = button("console-share", "Share log…", Kind::Ghost, &t);
-                match self.console.sharing {
+                d.child(match self.console.sharing {
                     true => disabled(b),
                     false => b.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.console.confirm_share = true;
                         cx.notify();
                     })),
-                }
+                })
             })
             .child({
-                let logs = self
-                    .client_home
-                    .clone()
-                    .or_else(|| self.selected_instance().map(|i| i.home.clone()))
-                    .unwrap_or_else(backend::game_home)
-                    .join("logs");
+                let logs = latest.parent().unwrap().to_owned();
                 button("console-folder", "Open logs folder", Kind::Ghost, &t).on_click(
                     move |_, _, cx| {
                         let _ = std::fs::create_dir_all(&logs);
@@ -435,6 +461,7 @@ impl Launcher {
             );
         }
         match &self.console.shared {
+            _ if !game => {}
             _ if self.console.sharing => {
                 section = section.child(
                     text(theme::CAPTION)
@@ -474,33 +501,30 @@ impl Launcher {
                             ),
                         ),
                 );
+                if let Some(e) = &self.console.unshare_error {
+                    section = section.child(notice(e.clone(), &t));
+                }
             }
             Some(Err(e)) => section = section.child(notice(e.clone(), &t)),
             None => {}
         }
         let shown = lines.len().saturating_sub(LOG_LINES);
-        let body = div()
-            .id("console-lines")
-            .track_scroll(&self.console.scroll.handle)
-            .h(px(320.))
-            .overflow_y_scroll()
-            .take_wheel(&self.console.scroll)
-            .p(px(10.))
-            .border_2()
-            .border_color(t.outline)
-            .bg(t.well)
-            .font_family(theme::MONO)
-            .text_size(px(12.))
-            .children(lines.into_iter().skip(shown).map(|line| {
-                let color = if line.contains("/ERROR]") || line.contains("ERROR:") {
-                    t.danger
-                } else if line.contains("/WARN]") {
-                    t.warn
-                } else {
-                    t.ink_soft
-                };
-                div().text_color(color).child(line)
-            }));
+        let body = crate::pad_nav::viewport_scope(
+            self.console
+                .log_box()
+                .h(px(320.))
+                .p(px(10.))
+                .bg(t.well)
+                .children(empty.map(|note| div().text_color(t.muted).child(note)))
+                .children(lines.into_iter().skip(shown).map(|line| {
+                    let color = match severity(&line) {
+                        2 => t.danger,
+                        1 => t.warn,
+                        _ => t.ink_soft,
+                    };
+                    div().text_color(color).child(line)
+                })),
+        );
         Some((header, section.child(body)))
     }
 }
@@ -514,22 +538,29 @@ impl Launcher {
         use crate::glass_ui::{self as ui, white};
         use horizon_theme::glass::{ink, radius};
         let t = self.theme;
-        let logs = self
-            .client_home
-            .clone()
-            .or_else(|| self.selected_instance().map(|i| i.home.clone()))
-            .unwrap_or_else(backend::game_home)
-            .join("logs");
-        let latest = logs.join("latest.log");
-        // No line from this run: the last run's latest.log, its end read off the UI thread and
-        // again only when it changed.
-        let from_file = self.prepare_log.is_empty() && self.client.is_none();
-        if from_file {
-            if self.console.file.as_ref().is_none_or(|f| f.path != latest) {
-                self.console.file = Some(FileLog {
-                    path: latest.clone(),
-                    stamp: None,
-                    tail: Tail::Loading,
+        let View {
+            latest,
+            note,
+            lines,
+            stamp: copy_stamp,
+            empty,
+            retry,
+            from_file,
+        } = self.console_view(cx);
+        let logs = latest.parent().unwrap().to_owned();
+        let game = self.console.source == Source::Game;
+        let level = copy_stamp.level;
+        let count = copy_stamp.count;
+        let this = cx.entity().downgrade();
+        let sources = ui::segments(
+            "console-source",
+            &SOURCES,
+            self.console.source,
+            &t,
+            move |source, _, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.console.select(source);
+                    cx.notify();
                 });
                 self.console.checked = None;
             }
@@ -644,6 +675,7 @@ impl Launcher {
             .cursor_pointer()
             .child(ui::toggle(
                 "console-follow-switch",
+                tr("Follow"),
                 self.console.follow,
                 self.look.accent,
                 self.look.on_accent,
@@ -734,10 +766,11 @@ impl Launcher {
                 })),
                 nothing_to_act_on,
             ))
-            .child(inert(share, nothing_to_act_on))
+            .when(game, |d| d.child(inert(share, nothing_to_act_on)))
             .child(
                 ui::icon_button(
                     "console-folder",
+                    tr("Open the logs folder"),
                     "folder-01",
                     36.,
                     17.,
@@ -760,7 +793,7 @@ impl Launcher {
         let mut body = div()
             .flex()
             .flex_col()
-            .child(ui::list_head(note))
+            .child(ui::tabular(ui::list_head(note)).child(sources))
             .child(tools);
         // Share log asks first, on a card as the patch log's (white at 4 %, round at 14).
         if self.console.confirm_share {
@@ -800,62 +833,72 @@ impl Launcher {
                     ),
             );
         }
-        let status =
-            match &self.console.shared {
-                _ if self.console.sharing => Some(ui::list_head(tr("Sending…"))),
-                Some(Ok(shared)) => {
-                    let (url, open_url) = (shared.url.clone(), shared.url.clone());
-                    Some(
-                        ui::list_head(trf("Shared: {url}", &[("url", &shared.url)])).child(
-                            div()
-                                .flex()
-                                .gap(px(8.))
-                                .child(
-                                    ui::quiet("console-link-copy", tr("Copy link"), 36., &t)
-                                        .on_click(move |_, _, cx| {
-                                            copy_to_clipboard(
-                                                cx,
-                                                ClipboardItem::new_string(url.clone()),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    ui::quiet("console-link-open", tr("Open"), 36., &t)
-                                        .on_click(move |_, _, cx| cx.open_url(&open_url)),
-                                )
-                                .child(
-                                    ui::quiet("console-unshare", tr("Delete it"), 36., &t)
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            this.unshare_log(cx);
-                                            cx.notify();
-                                        })),
-                                ),
+        let status = match &self.console.shared {
+            _ if !game => None,
+            _ if self.console.sharing => Some(ui::list_head(tr("Sending…"))),
+            Some(Ok(shared)) => {
+                let (url, open_url) = (shared.url.clone(), shared.url.clone());
+                let row = ui::list_head(trf("Shared: {url}", &[("url", &shared.url)])).child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(
+                            ui::quiet("console-link-copy", tr("Copy link"), 36., &t).on_click(
+                                move |_, _, cx| {
+                                    copy_to_clipboard(cx, ClipboardItem::new_string(url.clone()))
+                                },
+                            ),
+                        )
+                        .child(
+                            ui::quiet("console-link-open", tr("Open"), 36., &t)
+                                .on_click(move |_, _, cx| cx.open_url(&open_url)),
+                        )
+                        .child(
+                            ui::quiet("console-unshare", tr("Delete it"), 36., &t).on_click(
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.unshare_log(cx);
+                                    cx.notify();
+                                }),
+                            ),
                         ),
-                    )
-                }
-                Some(Err(e)) => Some(
-                    div().px(px(12.)).pb(px(8.)).child(
-                        ui::text(13., FontWeight::NORMAL, ink::FULL)
-                            .text_color(ui::danger())
-                            .child(e.clone()),
+                );
+                let card = div().flex().flex_col().child(row);
+                Some(match &self.console.unshare_error {
+                    Some(e) => card.child(
+                        div().px(px(12.)).pb(px(8.)).child(
+                            ui::text(13., FontWeight::NORMAL, ink::FULL)
+                                .text_color(ui::danger())
+                                .child(e.clone()),
+                        ),
                     ),
+                    None => card,
+                })
+            }
+            Some(Err(e)) => Some(
+                div().px(px(12.)).pb(px(8.)).child(
+                    ui::text(13., FontWeight::NORMAL, ink::FULL)
+                        .text_color(ui::danger())
+                        .child(e.clone()),
                 ),
-                None => None,
-            };
+            ),
+            None => None,
+        };
         let shown = lines.len().saturating_sub(LOG_LINES);
-        let empty = lines.is_empty();
-        let filtered = count > 0;
         // The terminal (the mockup's `logbox`): black under the glass, Geist Mono 12 on 1.7, the
         // warnings and errors in their colours, a caret after the last line while the game runs.
-        let title = if from_file { "latest.log" } else { "horizon" };
+        let title = if !game {
+            "launcher.log"
+        } else if from_file {
+            "latest.log"
+        } else {
+            "horizon"
+        };
         let bar = div()
             .flex()
             .flex_none()
             .items_center()
             .h(px(32.))
             .px(px(12.))
-            .border_b_1()
-            .border_color(white(0.08))
             .child(
                 div()
                     .flex_1()
@@ -865,65 +908,43 @@ impl Launcher {
                     .text_color(white(ink::QUIET))
                     .child(title),
             );
-        let log = div()
-            .id("console-lines")
-            .track_scroll(&self.console.scroll.handle)
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .take_wheel(&self.console.scroll)
-            .px(px(14.))
-            .py(px(10.))
-            .font_family(theme::MONO)
-            .text_size(px(12.))
-            .line_height(px(20.))
-            .children(lines.into_iter().skip(shown).map(|line| {
-                let color = match severity(&line) {
-                    2 => ui::danger(),
-                    1 => ui::warn(),
-                    _ => white(0.75),
-                };
-                div().text_color(color).child(line)
-            }))
-            .when(empty, |d| {
-                d.child(
-                    div()
-                        .text_color(white(ink::DIM))
-                        .child(match (&failure, filtered) {
-                            (_, true) => {
-                                tr("No line matches. Clear the search or pick All.").to_string()
-                            }
-                            (Some(e), _) => {
-                                trf("Could not read the last game log: {error}", &[("error", e)])
-                            }
-                            _ if loading => tr("Reading the last game log…").to_string(),
-                            _ if absent => {
-                                tr("No game log yet. It shows here as soon as the game starts.")
-                                    .to_string()
-                            }
-                            _ => tr("The game's log shows here as soon as it starts.").to_string(),
-                        }),
-                )
-            })
-            .when(failure.is_some() && !filtered, |d| {
-                d.child(div().mt(px(10.)).child(
-                    ui::quiet("console-retry", tr("Retry"), 36., &t).on_click(cx.listener(
-                        |this, _: &ClickEvent, _, cx| {
-                            this.console.file = None;
-                            cx.notify();
-                        },
-                    )),
-                ))
-            })
-            .when(self.client.is_some(), |d| {
-                d.child(
-                    div()
-                        .mt(px(2.))
-                        .w(px(7.))
-                        .h(px(14.))
-                        .bg(ui::color(ui::look().accent)),
-                )
-            });
+        let log = crate::pad_nav::viewport_scope(
+            self.console
+                .log_box()
+                .flex_1()
+                .min_h_0()
+                .px(px(14.))
+                .py(px(10.))
+                .line_height(px(20.))
+                .children(lines.into_iter().skip(shown).map(|line| {
+                    let color = match severity(&line) {
+                        2 => ui::danger(),
+                        1 => ui::warn(),
+                        _ => white(0.75),
+                    };
+                    div().text_color(color).child(line)
+                }))
+                .children(empty.map(|note| div().text_color(white(ink::DIM)).child(note)))
+                .when(retry, |d| {
+                    d.child(div().mt(px(10.)).child(
+                        ui::quiet("console-retry", tr("Retry"), 36., &t).on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
+                                this.console.file = None;
+                                cx.notify();
+                            },
+                        )),
+                    ))
+                })
+                .when(game && self.client.is_some(), |d| {
+                    d.child(
+                        div()
+                            .mt(px(2.))
+                            .w(px(7.))
+                            .h(px(14.))
+                            .bg(ui::color(ui::look().accent)),
+                    )
+                }),
+        );
         let terminal = div()
             .flex()
             .flex_col()
@@ -931,10 +952,8 @@ impl Launcher {
             .mx(px(12.))
             .mb(px(12.))
             .rounded(px(12.))
-            .overflow_hidden()
+            .cut_straight()
             .bg(gpui::black().opacity(0.42))
-            .border_1()
-            .border_color(white(0.12))
             .child(bar)
             .child(log);
         Some(body.children(status).child(terminal))
@@ -944,6 +963,81 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn launcher_tab_follows_appends_without_showing_game_lines(cx: &mut gpui::TestAppContext) {
+        use std::io::Write;
+
+        struct Panel {
+            console: Console,
+            path: std::path::PathBuf,
+            game: VecDeque<String>,
+            shown: String,
+        }
+
+        impl Render for Panel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let view = self.console.view(
+                    self.path.clone(),
+                    &mut self.game,
+                    1,
+                    true,
+                    "install",
+                    Level::All,
+                );
+                self.shown = view.lines.join("\n");
+                crate::pad_nav::viewport_scope(
+                    self.console.log_box().h(px(60.)).children(
+                        view.lines
+                            .into_iter()
+                            .map(|line| div().h(px(20.)).child(line)),
+                    ),
+                )
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("launcher.log");
+        std::fs::write(&path, "INFO install step\n".repeat(12)).unwrap();
+        let (panel, window) = cx.add_window_view(|_, _| {
+            let mut console = Console::default();
+            console.select(Source::Launcher);
+            console.watch(&path);
+            console.loaded(&path, load_tail(&path, None));
+            Panel {
+                console,
+                path: path.clone(),
+                game: VecDeque::from(["game install".into()]),
+                shown: String::new(),
+            }
+        });
+        window.run_until_parked();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(file, "INFO ignored\nERROR install failed").unwrap();
+        window.update_entity(&panel, |panel, cx| {
+            let known = panel.console.file.as_ref().unwrap().stamp;
+            panel.console.loaded(&path, load_tail(&path, known));
+            cx.notify();
+        });
+        window.run_until_parked();
+        window.read_entity(&panel, |panel, _| {
+            assert!(panel.shown.ends_with("ERROR install failed"));
+            assert!(!panel.shown.contains("ignored") && !panel.shown.contains("game"));
+            let handle = &panel.console.scroll.handle;
+            assert!(handle.max_offset().y > px(0.));
+            assert_eq!(handle.offset().y, -handle.max_offset().y);
+        });
+        window.update_entity(&panel, |panel, cx| {
+            panel.console.select(Source::Game);
+            assert!(!panel.console.loaded(&path, load_tail(&path, None)));
+            cx.notify();
+        });
+        window.run_until_parked();
+        window.read_entity(&panel, |panel, _| assert_eq!(panel.shown, "game install"));
+    }
 
     #[test]
     fn follow_sees_new_lines_after_the_buffer_is_full() {

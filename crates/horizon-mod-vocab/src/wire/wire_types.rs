@@ -234,6 +234,20 @@ impl Wire for crate::ItemResource {
         Ok(Self::of(&input.take()?))
     }
 }
+impl Wire for crate::CarrierSelection {
+    layout_fields!("positions" => Vec<[i32; 3]>, "masses" => Vec<(BlockKey, f32)>);
+    const LAYOUT_SEED: u64 = crate::wire::layout_seed(stringify!(crate::CarrierSelection));
+    const MIN: usize = 8;
+    fn put(&self, out: &mut Writer) {
+        out.put(&self.positions);
+        out.put(&self.masses);
+    }
+    fn take(input: &mut Reader<'_>) -> Result<Self, WireError> {
+        let positions = input.list_with(Self::MAX_CELLS, Wire::take)?;
+        let masses = input.list_with(Self::MAX_CELLS, Wire::take)?;
+        Self::new(positions, masses).map_err(|_| WireError::Invalid("invalid carrier selection"))
+    }
+}
 impl Wire for crate::StoragePage {
     layout_fields!("entries" => Vec<(crate::ItemResource, u64)>, "limit" => u64);
     const LAYOUT_SEED: u64 = crate::wire::layout_seed(stringify!(crate::StoragePage));
@@ -387,21 +401,13 @@ mod resource_wire_tests {
         assert_eq!(decoded.kind(), crate::PackageKind::Content);
         assert_eq!(decoded.side(), crate::Side::Both);
         assert!(decoded.depends_on("other"));
-        assert_eq!(decoded.dependencies()[0].version(), "^1");
-        assert_eq!(
-            decoded.dependencies()[0].kind(),
-            crate::DependencyKind::Optional
-        );
-        assert_eq!(
-            decoded.dependencies()[0].order(),
-            crate::DependencyOrder::Before
-        );
-        assert_eq!(decoded.dependencies()[0].side(), crate::Side::Server);
-        assert_eq!(decoded.dependencies()[0].reason(), Some("Shared library"));
-        assert_eq!(
-            decoded.dependencies()[0].url(),
-            Some("https://example.org/library")
-        );
+        let dependency = &decoded.dependencies()[0];
+        assert_eq!(dependency.version(), "^1");
+        assert_eq!(dependency.kind(), crate::DependencyKind::Optional);
+        assert_eq!(dependency.order(), crate::DependencyOrder::Before);
+        assert_eq!(dependency.side(), crate::Side::Server);
+        assert_eq!(dependency.reason(), Some("Shared library"));
+        assert_eq!(dependency.url(), Some("https://example.org/library"));
         assert_eq!(decoded.name(), "Test");
         assert_eq!(decoded.homepage(), Some("https://example.org"));
         assert_eq!(decoded.runtime(), Some(crate::PackageRuntime::Wasm));
@@ -417,7 +423,41 @@ mod resource_wire_tests {
                     .is_err()
             );
         }
-        assert!(Reader::new(&[3, 0, 0, 0]).take::<crate::Side>().is_err());
+        assert_eq!(
+            Reader::new(&[3, 0, 0, 0]).take::<crate::Side>().unwrap(),
+            crate::Side::BothOptional
+        );
+        assert!(Reader::new(&[4, 0, 0, 0]).take::<crate::Side>().is_err());
+        let info = |id: &str, side| {
+            crate::PackageInfo::new(
+                id.into(),
+                "1.0.0".into(),
+                crate::PackageKind::Code,
+                side,
+                vec![id.into()],
+                Vec::new(),
+            )
+        };
+        let packages = vec![
+            info("plain", crate::Side::Both),
+            info("optional", crate::Side::BothOptional),
+        ];
+        let mut old = Writer::for_revision(8);
+        old.put(&packages);
+        assert_eq!(old.take_left_out(), Some("Side::BothOptional"));
+        let decoded: Vec<crate::PackageInfo> = Reader::for_revision(old.bytes(), 8).take().unwrap();
+        assert_eq!(
+            decoded
+                .iter()
+                .map(crate::PackageInfo::id)
+                .collect::<Vec<_>>(),
+            ["plain"]
+        );
+        let mut now = Writer::new();
+        now.put(&packages);
+        assert_eq!(now.take_left_out(), None);
+        let decoded: Vec<crate::PackageInfo> = Reader::new(now.bytes()).take().unwrap();
+        assert_eq!(decoded.len(), 2);
         assert!(
             Reader::new(&[2, 0, 0, 0])
                 .take::<crate::PackageKind>()
@@ -519,34 +559,34 @@ slot_keys!(u32; crate::GameEventKey, BlockEntityTypeKey, BlockKey, BoolGameRuleK
 // table. Tags and unresolved fluids are not registry-entry key families.
 slot_keys!(registries;
     BlockEntityTypeKey => as_block_entity_type_key, "block_entity_type", |id: &crate::Identifier| {
-        crate::parts::resolved_block_entity_types().get()?.identifiers.get(id).copied()
+        crate::parts::resolved_block_entity_types().get()?.identifier_slot(id)
     };
     BlockKey => as_block_key, "block", |id: &crate::Identifier| {
-        crate::content::registry_keys::block_definitions()?.names.identifiers.get(id).copied()
+        crate::content::registry_keys::resolved_block_keys().get()?.names.identifier_slot(id)
     };
     BoolGameRuleKey => as_bool_game_rule_key, "game_rule", |id: &crate::Identifier| {
-        let slot = *crate::parts::requested_keys().game_rules.identifiers.get(id)?;
+        let slot = crate::parts::requested_keys().game_rules.identifier_slot(id)?;
         crate::parts::game_rule_bool_slot(BoolGameRuleKey(slot))?;
         Some(slot)
     };
     DimensionKey => as_dimension_key, "dimension", crate::content::registry_keys::existing_dimension_slot;
     EffectKey => as_effect_key, "mob_effect", |id: &crate::Identifier| {
-        crate::parts::resolved_effects().get()?.names.identifiers.get(id).copied()
+        crate::parts::resolved_effects().get()?.names.identifier_slot(id)
     };
     EnchantmentKey => as_enchantment_key, "enchantment", |id: &crate::Identifier| {
-        crate::content::registry_keys::ENCHANTMENTS.read().ok()?.as_ref()?.identifiers.get(id).copied()
+        crate::content::registry_keys::ENCHANTMENTS.read().ok()?.as_ref()?.identifier_slot(id)
     };
     EntityTypeKey => as_entity_type_key, "entity_type", |id: &crate::Identifier| {
-        crate::content::registry_keys::resolved_entity_types().get()?.identifiers.get(id).copied()
+        crate::content::registry_keys::resolved_entity_types().get()?.identifier_slot(id)
     };
     FluidKey => as_fluid_key, "fluid", |id: &crate::Identifier| {
-        crate::parts::resolved_fluids().get()?.identifiers.get(id).copied()
+        crate::parts::resolved_fluids().get()?.names().identifier_slot(id)
     };
     ItemKey => as_item_key, "item", |id: &crate::Identifier| {
-        crate::content::registry_keys::resolved_items().get()?.identifiers.get(id).copied()
+        crate::content::registry_keys::resolved_items().get()?.identifier_slot(id)
     };
     MenuKey => as_menu_key, "menu", |id: &crate::Identifier| {
-        crate::content::registry_keys::MENUS.read().ok()?.as_ref()?.identifiers.get(id).copied()
+        crate::content::registry_keys::resolved_menus().read().ok()?.as_ref()?.identifier_slot(id)
     };
     crate::client::particle_keys::ParticleKey => as_particle_key, "particle_type", |id: &crate::Identifier| {
         crate::client::particle_keys::particle_key(id).map(|key| key.0)
@@ -717,6 +757,17 @@ impl Wire for crate::RenderPipelineRef {
         Self::from_parts(input.take()?, input.take()?).map_err(WireError::Invalid)
     }
 }
+impl Wire for crate::RenderTypeRef {
+    layout_fields!("id" => u64);
+    const LAYOUT_SEED: u64 = crate::wire::layout_seed(stringify!(crate::RenderTypeRef));
+    const MIN: usize = 8;
+    fn put(&self, out: &mut Writer) {
+        out.put(&self.0);
+    }
+    fn take(input: &mut Reader<'_>) -> Result<Self, WireError> {
+        Self::from_id(input.take()?).map_err(WireError::Invalid)
+    }
+}
 impl Wire for crate::InstanceGroupRef {
     layout_fields!("generation" => u64, "slot" => u32);
     const LAYOUT_SEED: u64 = crate::wire::layout_seed(stringify!(crate::InstanceGroupRef));
@@ -730,14 +781,33 @@ impl Wire for crate::InstanceGroupRef {
     }
 }
 impl Wire for crate::TicketController {
-    layout_fields!("0" => u32);
+    layout_fields!("slot" => u32, "id" => String);
     const LAYOUT_SEED: u64 = crate::wire::layout_seed(stringify!(crate::TicketController));
-    const MIN: usize = 4;
+    const MIN: usize = 8;
     fn put(&self, out: &mut Writer) {
         out.put(&self.slot());
+        out.put(&self.id());
     }
     fn take(input: &mut Reader<'_>) -> Result<Self, WireError> {
-        Self::from_slot(input.take()?).ok_or(WireError::Invalid("unknown ticket controller"))
+        let slot = input.take::<u32>()?;
+        let registered_id = input.take::<&str>()?;
+        // The slot belongs to the host's controller table. A wasm guest carries the
+        // opaque token and its registered id back; its separate table cannot
+        // validate a host slot or resolve the id, so the handle carries both.
+        // Host decoding remains the authoritative validation boundary and reads
+        // the id from its own table, never from the wire.
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(Self {
+                slot,
+                registered_id,
+            })
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = registered_id;
+            Self::from_slot(slot).ok_or(WireError::Invalid("unknown ticket controller"))
+        }
     }
 }
 
@@ -1562,7 +1632,7 @@ impl crate::wire::Wire for crate::AttachmentRowError {
 }
 #[allow(unreachable_patterns, unused_variables)]
 impl crate::wire::Wire for crate::AttachmentError {
-    layout_fields!("tag" => u32, "0:MissingHolder" => (), "1:TypeMismatch" => (), "2:Decode" => (), "3:Encode" => (), "4:InvalidNamespace" => (), "5:InvalidCopyPolicy" => (), "6:InvalidSyncPolicy" => (), "7:HolderBusy" => (), "8:UnsupportedHolder" => &'static str);
+    layout_fields!("tag" => u32, "0:MissingHolder" => (), "1:TypeMismatch" => (), "2:Decode" => (), "3:Encode" => (), "4:InvalidNamespace" => (), "5:InvalidCopyPolicy" => (), "6:InvalidSyncPolicy" => (), "7:HolderBusy" => (), "8:UnsupportedHolder" => &'static str, "9:ReadOnlyHolder" => () => since 3);
     const LAYOUT_SEED: u64 = crate::wire::layout_name("AttachmentError");
     const MIN: usize = 4;
     fn put(&self, out: &mut crate::wire::Writer) {
@@ -1580,6 +1650,9 @@ impl crate::wire::Wire for crate::AttachmentError {
                 out.put(kind);
                 return;
             }
+            Self::ReadOnlyHolder if out.knows(3) => 9u32,
+            // What a store that can't lend its map answers.
+            Self::ReadOnlyHolder => 0u32,
             _ => {
                 out.fail(crate::wire::WireError::Invalid("unknown AttachmentError"));
                 return;
@@ -1599,6 +1672,7 @@ impl crate::wire::Wire for crate::AttachmentError {
             6 => Self::InvalidSyncPolicy,
             7 => Self::HolderBusy,
             8 => Self::UnsupportedHolder(input.take()?),
+            9 if input.knows(3) => Self::ReadOnlyHolder,
             tag => return Err(crate::wire::WireError::Tag(tag)),
         })
     }

@@ -1,4 +1,4 @@
-//! Java mods (Fabric, NeoForge, Forge) from the browser (docs/mod-browser.md). Horizon doesn't
+//! Java mods (Fabric, NeoForge, Forge) from the browser (docs/mod-browser.md). KNG Client doesn't
 //! run their code; it ports what they carry (blocks, items, recipes, loot, tags, worldgen) with
 //! `horizon-port-pack`. Before a mod is offered for install its jar is downloaded (checked as
 //! every download is), carried over and its classes read (`horizon_port_pack::check`): the
@@ -128,10 +128,10 @@ pub fn check_project(
     let versions = source.versions(project)?;
     let version = pick(Kind::Mod, &versions, everything)
         .cloned()
-        .ok_or_else(|| match versions.iter().find_map(|v| v.blocked.clone()) {
+        .ok_or_else(|| match versions.iter().find_map(Version::why_blocked) {
             Some(why) => format!("{} can't be downloaded from here: {why}", project.title),
             None => format!(
-                "{} has no Fabric, NeoForge or Forge version Horizon can port.",
+                "{} has no Fabric, NeoForge or Forge version KNG Client can port.",
                 project.title
             ),
         })?;
@@ -142,10 +142,31 @@ pub fn check_project(
 
 /// Whether mod `id` is on in `horizon-mods.txt`.
 pub fn is_enabled(home: &Path, id: &str) -> bool {
+    is_enabled_in(&mods_list(home), id)
+}
+
+/// The text of `home`'s `horizon-mods.txt`, empty when there is none.
+pub fn mods_list(home: &Path) -> String {
+    mods_list_checked(home).unwrap_or_default()
+}
+
+/// Only a missing list means all switches are off. Decisions about updates must not
+/// treat a failed read (including a dangling link) as an empty list.
+pub(crate) fn mods_list_checked(home: &Path) -> Result<String, String> {
+    let path = home.join(MODS_LIST);
+    match fs::read_to_string(&path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
+            Ok(String::new())
+        }
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// Whether mod `id` is on in `list`, the text of a `horizon-mods.txt` ([`mods_list`]).
+pub fn is_enabled_in(list: &str, id: &str) -> bool {
     let key = format!("mod.{id}");
-    fs::read_to_string(home.join(MODS_LIST))
-        .unwrap_or_default()
-        .lines()
+    list.lines()
         .filter_map(|l| l.split_once(':'))
         .any(|(k, v)| k.trim() == key && v.trim() == "true")
 }
@@ -351,6 +372,8 @@ impl Job<'_> {
             verdict: Some(check.verdict.label().to_owned()),
             skipped,
             namespaces: check.namespaces.clone(),
+            required_deps: version.required.clone(),
+            pinned_deps: Default::default(),
         };
         let mut installed = super::installed::Installed::load(home)?;
         installed

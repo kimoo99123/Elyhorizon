@@ -64,6 +64,7 @@ impl Game<'_> {
                 GameMode::Adventure => horizon_hooks::GameMode::Adventure,
                 GameMode::Spectator => horizon_hooks::GameMode::Spectator,
             },
+            name: self.options.player_name(),
         }
     }
 }

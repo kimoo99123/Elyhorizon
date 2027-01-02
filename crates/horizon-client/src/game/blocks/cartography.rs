@@ -8,83 +8,135 @@ use super::{
     Game,
     maps::{MapData, map_id, shown_on_frame},
 };
-use horizon_client::{hud::HudBatch, items::ItemStack, menu::Maps};
-use std::{
-    cell::{Cell, RefCell},
-    collections::HashMap,
-};
+use horizon_client::{hud::HudBatch, menu::Maps};
+use std::cell::RefCell;
 
-/// The level's maps as a menu sees them (`ContainerLevelAccess`): the
-/// states of the maps the click can reach, and the copies it makes.
-#[derive(Clone)]
-pub(super) struct LevelMaps {
-    states: RefCell<HashMap<i32, (bool, u8)>>,
-    next_id: Cell<i32>,
-    /// (new id, source id, scaled) for each copy made.
-    made: RefCell<Vec<(i32, i32, bool)>>,
+use super::maps::{MapIds, Reservation};
+
+/// A server-side menu can be given a map that wasn't in any of its slots when it opened.
+/// Resolve ids on demand, not by walking the loaded maps (or guessing which slots to scan).
+trait MapSource {
+    fn state(&self, id: i32) -> Option<(bool, u8)>;
+    fn copy(&self, id: i32, scale: bool) -> Option<MapData>;
+    fn ids(&self) -> &MapIds;
 }
 
-impl Maps for LevelMaps {
-    fn with_staged(&self, edit: &mut dyn FnMut(&dyn Maps) -> bool) -> bool {
-        let staged = self.clone();
-        if !edit(&staged) {
-            return false;
-        }
-        self.states.replace(staged.states.into_inner());
-        self.next_id.set(staged.next_id.get());
-        self.made.replace(staged.made.into_inner());
-        true
-    }
+impl MapSource for Game<'_> {
     fn state(&self, id: i32) -> Option<(bool, u8)> {
-        self.states.borrow().get(&id).copied()
+        self.with_map(id, |m| (m.locked, m.scale))
+    }
+
+    fn copy(&self, id: i32, scale: bool) -> Option<MapData> {
+        self.with_map(id, |m| m.processed(scale))
+    }
+
+    fn ids(&self) -> &MapIds {
+        self.map_id_pool()
+    }
+}
+
+/// A copy has a number, but is not in the shared table or a save until its owner commits.
+pub(super) struct MadeMap {
+    pub(super) reservation: Reservation,
+    pub(super) data: MapData,
+    source: i32,
+    scale: bool,
+}
+
+impl MadeMap {
+    /// Ask a toss listener about the source, not a reservation it could retain after a
+    /// veto. Only put the processed components back if the listener left this request intact.
+    pub(super) fn restore_preview(
+        &self,
+        stack: &mut horizon_client::items::ItemStack,
+    ) -> impl Fn(&mut horizon_client::items::ItemStack) -> bool + use<> {
+        let (source, post, id) = (self.source, u8::from(self.scale), self.reservation.id);
+        let data = stack.data_mut();
+        data.map_id = Some(source);
+        data.map_post_processing = Some(post);
+        move |stack| {
+            if &*stack.item != "minecraft:filled_map"
+                || !stack.data().is_some_and(|d| {
+                    d.map_id == Some(source) && d.map_post_processing == Some(post)
+                })
+            {
+                return false;
+            }
+            let data = stack.data_mut();
+            data.map_id = Some(id);
+            data.map_post_processing = None;
+            true
+        }
+    }
+}
+
+pub(super) struct LevelMaps<'a> {
+    source: &'a dyn MapSource,
+    made: RefCell<Vec<MadeMap>>,
+}
+
+impl<'a> LevelMaps<'a> {
+    fn new(source: &'a dyn MapSource) -> Self {
+        Self {
+            source,
+            made: RefCell::default(),
+        }
+    }
+
+    pub(super) fn finish(self) -> Vec<MadeMap> {
+        self.made.into_inner()
+    }
+
+    fn pending<R>(&self, id: i32, read: impl FnOnce(&MapData) -> R) -> Option<R> {
+        self.made
+            .borrow()
+            .iter()
+            .rev()
+            .find(|map| map.reservation.id == id)
+            .map(|map| read(&map.data))
+    }
+}
+
+impl Maps for LevelMaps<'_> {
+    fn with_staged(&self, edit: &mut dyn FnMut(&dyn Maps) -> bool) -> bool {
+        let mark = self.made.borrow().len();
+        let accepted = edit(self);
+        if !accepted {
+            self.made.borrow_mut().truncate(mark);
+        }
+        accepted
+    }
+
+    fn state(&self, id: i32) -> Option<(bool, u8)> {
+        self.pending(id, |m| (m.locked, m.scale))
+            .or_else(|| self.source.state(id))
     }
 
     fn derive(&self, id: i32, scale: bool) -> Option<i32> {
-        let (_, s) = self.state(id)?;
-        let new = self.next_id.get();
-        self.next_id.set(new + 1);
-        let made = if scale {
-            (false, (s + 1).min(4))
-        } else {
-            (true, s)
-        };
-        self.states.borrow_mut().insert(new, made);
-        self.made.borrow_mut().push((new, id, scale));
-        Some(new)
+        let data = self
+            .pending(id, |m| m.processed(scale))
+            .or_else(|| self.source.copy(id, scale))?;
+        let reservation = self.source.ids().reserve();
+        let derived = reservation.id;
+        self.made.borrow_mut().push(MadeMap {
+            reservation,
+            data,
+            source: id,
+            scale,
+        });
+        Some(derived)
     }
 }
 
 impl Game<'_> {
-    /// The maps of `stacks` (loaded as needed) for a menu over this level.
-    pub(super) fn level_maps<'s>(
-        &mut self,
-        stacks: impl IntoIterator<Item = &'s ItemStack>,
-    ) -> LevelMaps {
-        let ids: Vec<i32> = stacks.into_iter().filter_map(map_id).collect();
-        let mut states = HashMap::new();
-        for id in ids {
-            if let Some(m) = self.map(id) {
-                states.insert(id, (m.locked, m.scale));
-            }
-        }
-        LevelMaps {
-            states: RefCell::new(states),
-            next_id: Cell::new(self.peek_map_id()),
-            made: RefCell::new(Vec::new()),
-        }
+    pub(super) fn level_maps(&self) -> LevelMaps<'_> {
+        LevelMaps::new(self)
     }
 
-    /// The scaled and locked copies a menu made (`level.setMapData`).
-    pub(super) fn register_made_maps(&mut self, maps: LevelMaps) {
-        for (id, source, scale) in maps.made.into_inner() {
-            let Some(data) = self
-                .map(source)
-                .map(|m| if scale { m.scaled() } else { m.locked_copy() })
-            else {
-                continue;
-            };
-            let new = self.new_map_id(data);
-            debug_assert_eq!(new, id, "map ids follow peek_map_id");
+    /// The scaled and locked copies an accepted menu click made (`level.setMapData`).
+    pub(super) fn register_made_maps(&mut self, maps: Vec<MadeMap>) {
+        for map in maps {
+            self.register_reserved_map(map.reservation, map.data);
         }
     }
     /// `CartographyTableScreen.extractBackground` after the background.
@@ -104,6 +156,15 @@ impl Game<'_> {
         );
         let id = map.as_ref().and_then(map_id);
         let state = id.and_then(|id| self.map(id).map(|m| (m.locked, m.scale)));
+        // CartographyTableScreen: a map that is not in EXTENDABLE_MAPS gets
+        // the error sprite instead of the scaled preview (the menu already
+        // required the tag for the result).
+        let extendable = map.as_ref().is_some_and(|m| {
+            self.items()
+                .item_tags
+                .get("minecraft:extendable_maps")
+                .is_some_and(|t| t.contains(&*m.item))
+        });
         let mut locked = false;
         let error = "gui/sprites/container/cartography_table/error";
         if let Some((is_locked, scale)) = state {
@@ -113,7 +174,7 @@ impl Game<'_> {
                     batch.sprite(&self.gui.atlas, error, ox + 35.0, oy + 31.0);
                 }
             }
-            if scaling && scale >= 4 {
+            if scaling && (!extendable || scale >= 4) {
                 locked = true;
                 batch.sprite(&self.gui.atlas, error, ox + 35.0, oy + 31.0);
             }
@@ -160,11 +221,12 @@ impl Game<'_> {
     /// `renderOnFrame` (`MapDecorationType.showOnItemFrame`) are drawn: the
     /// screen's `map` skips the player arrows and the two markers.
     fn draw_map_decorations(&self, batch: &mut HudBatch, id: i32, x: f32, y: f32, scale: f32) {
-        let Some(map) = self.maps.data.get(&id) else {
+        // Copied out: `mod_map_decorations` below locks the same map again.
+        let Some(decorations) = self.maps.data.get(id).map(|m| m.decorations.clone()) else {
             return;
         };
-        for d in map.decorations.iter().filter(|d| shown_on_frame(d.sprite)) {
-            let Some(s) = self.gui.atlas.sprites.get(d.sprite).copied() else {
+        for d in decorations.iter().filter(|d| shown_on_frame(d.sprite)) {
+            let Some(s) = self.gui.atlas.gui_lookup(d.sprite) else {
                 continue;
             };
             batch.quad(
@@ -198,7 +260,7 @@ impl Game<'_> {
         }
         // A native mod's own icons (`native_map_decorations`).
         for d in self.mod_map_decorations(id, true) {
-            let Some(s) = self.gui.atlas.sprites.get(d.sprite.as_str()).copied() else {
+            let Some(s) = self.gui.atlas.gui_lookup(&d.sprite) else {
                 continue;
             };
             batch.quad(
@@ -211,6 +273,30 @@ impl Game<'_> {
                 [[s.u0, s.v0], [s.u1, s.v0], [s.u1, s.v1], [s.u0, s.v1]],
                 u32::MAX,
             );
+            if let Some(name) = &d.name
+                && let Ok(text) = horizon_client::api_text::to_engine(name)
+            {
+                let f = self.gui.atlas.font.width_text(&text);
+                if f > 0.0 {
+                    let f1 = (25.0 / f).clamp(0.0, 6.0 / 9.0);
+                    let mut temp = HudBatch::scratch([1, 1]);
+                    temp.name_tag(&self.gui.atlas, &text, 0.0, 0xFFFF_FFFF, 0x8000_0000);
+                    batch.patches.extend(temp.patches);
+                    let tm = glam::Mat4::from_translation(glam::Vec3::new(
+                        x + (f32::from(d.x) / 2.0 + 64.0) * scale,
+                        y + (f32::from(d.y) / 2.0 + 64.0 + 4.0) * scale,
+                        0.0,
+                    )) * glam::Mat4::from_scale(glam::Vec3::splat(scale * f1));
+                    for quad in temp.vertices.as_chunks::<6>().0 {
+                        let corners = [quad[0], quad[1], quad[2], quad[5]].map(|v| {
+                            let p = tm.transform_point3(glam::Vec3::new(v.pos[0], v.pos[1], 0.0));
+                            [p.x, p.y]
+                        });
+                        let uvs = [quad[0].uv, quad[1].uv, quad[2].uv, quad[5].uv];
+                        batch.quad(corners, uvs, quad[0].color);
+                    }
+                }
+            }
         }
     }
 }
@@ -234,6 +320,14 @@ fn pose_corners(pose: glam::Mat4, x: f32, y: f32, scale: f32) -> [[f32; 2]; 4] {
 }
 
 impl MapData {
+    fn processed(&self, scale: bool) -> MapData {
+        if scale {
+            self.scaled()
+        } else {
+            self.locked_copy()
+        }
+    }
+
     /// `MapItemSavedData.scaled`: a fresh map one scale up around the same centre.
     pub(super) fn scaled(&self) -> MapData {
         let mut m = MapData::fresh(
@@ -268,29 +362,53 @@ impl MapData {
 
 #[cfg(test)]
 mod tests {
+    struct Source(MapIds);
+
+    impl MapSource for Source {
+        fn state(&self, id: i32) -> Option<(bool, u8)> {
+            (id == 7).then_some((false, 0))
+        }
+        fn copy(&self, id: i32, scale: bool) -> Option<MapData> {
+            self.state(id)?;
+            Some(MapData::fresh(0.0, 0.0, 0, "minecraft:overworld").processed(scale))
+        }
+        fn ids(&self) -> &MapIds {
+            &self.0
+        }
+    }
+
     #[test]
     fn staged_maps_restore_id_reservations_and_pending_copies_on_refusal() {
         for accepted in [false, true] {
-            let maps = LevelMaps {
-                states: RefCell::new(HashMap::from([(7, (false, 0))])),
-                next_id: Cell::new(42),
-                made: RefCell::new(Vec::new()),
-            };
+            let source = Source(MapIds::new(41));
+            let maps = LevelMaps::new(&source);
             assert_eq!(
                 maps.with_staged(&mut |staged| {
                     assert_eq!(staged.derive(7, true), Some(42));
                     assert_eq!(staged.state(42), Some((false, 1)));
+                    assert!(staged.with_staged(&mut |child| child.derive(42, false) == Some(43)));
                     accepted
                 }),
                 accepted
             );
-            assert_eq!(maps.next_id.get(), if accepted { 43 } else { 42 });
             assert_eq!(maps.state(42), accepted.then_some((false, 1)));
-            assert_eq!(
-                maps.made.borrow().as_slice(),
-                if accepted { &[(42, 7, true)][..] } else { &[] }
-            );
+            assert_eq!(maps.state(43), accepted.then_some((true, 1)));
+            assert_eq!(source.0.reserve().id, if accepted { 44 } else { 42 });
         }
+    }
+
+    #[test]
+    fn shared_pool_level_maps_never_alias_ids_across_concurrent_regions() {
+        let source = Source(MapIds::new(10));
+        let region_a = LevelMaps::new(&source);
+        let region_b = LevelMaps::new(&source);
+        let id_a1 = region_a.derive(7, true).unwrap();
+        let id_b1 = region_b.derive(7, false).unwrap();
+        let id_a2 = region_a.derive(7, true).unwrap();
+        let id_b2 = region_b.derive(7, false).unwrap();
+        let mut ids = vec![id_a1, id_b1, id_a2, id_b2];
+        ids.sort_unstable();
+        assert_eq!(ids, vec![11, 12, 13, 14]);
     }
 
     #[test]
@@ -302,7 +420,7 @@ mod tests {
                 let source = game.new_map_id(MapData::fresh(4.5, 4.5, 0, "minecraft:overworld"));
                 let mut input = ItemStack::new("minecraft:filled_map", 1);
                 input.data_mut().map_id = Some(source);
-                let maps = game.level_maps([&input]);
+                let maps = game.level_maps();
                 let env = Env {
                     maps: Some(&maps),
                     ..game.menu_env()
@@ -327,9 +445,11 @@ mod tests {
                 assert_eq!(output.data().and_then(|d| d.map_id), Some(source + 1));
                 assert_eq!(output.data().and_then(|d| d.map_post_processing), None);
                 assert!((1..10).all(|i| menu.slot(i).is_none()));
-                game.register_made_maps(maps);
+                game.register_made_maps(maps.finish());
+                assert_eq!(game.known_last_map_id(), source + 1);
                 let original = game.map(source).unwrap();
                 assert_eq!((original.scale, original.center), (0, [0, 0]));
+                drop(original);
                 let derived = game.map(source + 1).unwrap();
                 assert_eq!((derived.scale, derived.center), (1, [64, 64]));
             }
@@ -338,6 +458,7 @@ mod tests {
 
     use super::*;
     use crate::game::maps::{Decoration, Key};
+    use horizon_client::items::ItemStack;
 
     fn close(a: [[f32; 2]; 4], b: [[f32; 2]; 4]) {
         for (a, b) in a.iter().zip(&b) {

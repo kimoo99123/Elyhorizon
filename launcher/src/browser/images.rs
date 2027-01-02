@@ -21,7 +21,7 @@ const HOSTS: [&str; 6] = [
     "https://files.minecraftforge.net/static/images/",
     "https://media.forgecdn.net/",
     "https://edge.forgecdn.net/",
-    // Horizon's registry's icons on its GitHub Pages.
+    // KNG Client's registry's icons on its GitHub Pages.
     "https://horizon-rust.github.io/horizon-mods/",
 ];
 /// The most an image may weigh before decoding.
@@ -356,6 +356,41 @@ pub fn fit_png(bytes: Vec<u8>, side: u32, max_side: u32, max_alloc: u64) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two fetchers storing the same icon at once must leave one decodable
+    /// PNG, not each other's half-written staging file.
+    #[test]
+    fn concurrent_stores_leave_one_decodable_png() {
+        let home = std::env::temp_dir().join(format!("icon-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let bytes = crate::test_support::png(64, 64);
+        let mut handles = vec![];
+        for _ in 0..2 {
+            let home = home.clone();
+            let bytes = bytes.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..10 {
+                    store(&home, "https://example.com/icon.png", 64, &bytes).unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let target = path(&home, "https://example.com/icon.png", 64);
+        let cached = fs::read(&target).unwrap();
+        let image = image::load_from_memory(&cached).expect("one whole PNG");
+        assert_eq!((image.width(), image.height()), (64, 64));
+        let leftovers: Vec<String> = fs::read_dir(dir(&home))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".part"))
+            .collect();
+        assert!(leftovers.is_empty(), "no staging file left: {leftovers:?}");
+        fs::remove_dir_all(&home).unwrap();
+    }
 
     #[test]
     fn a_jar_names_its_icon() {

@@ -24,6 +24,8 @@ fn version(id: &str, games: &[&str], loaders: &[&str]) -> Version {
         }],
         required: Vec::new(),
         optional: Vec::new(),
+        dependencies: Vec::new(),
+        pinned: Vec::new(),
         blocked: None,
     }
 }
@@ -126,7 +128,7 @@ fn data_packs_are_their_own_kind() {
 
     assert_eq!(
         modrinth::facets(&Query::new("", Kind::DataPack)),
-        r#"[["project_type:datapack"],["versions:26.3"]]"#
+        r#"[["project_type:datapack"],["versions:26.4.1"]]"#
     );
     // A data pack's hit says `mod`: the search for data packs marks it.
     let hit = serde_json::json!({
@@ -185,7 +187,7 @@ fn modrinth_search_asks_for_what_runs() {
     assert_eq!(q.text, "faithful");
     assert_eq!(
         modrinth::facets(&q),
-        r#"[["project_type:resourcepack"],["versions:26.3"],["categories!=modded"]]"#
+        r#"[["project_type:resourcepack"],["versions:26.4.1"],["categories!=modded"]]"#
     );
     let url = modrinth::search_url(&q);
     assert!(url.starts_with("https://api.modrinth.com/v2/search?facets=%5B%5B%22project_type"));
@@ -221,13 +223,13 @@ fn modrinth_search_asks_for_what_runs() {
     // Mods that run are content the server needs: only mods marked server-required (#18616).
     assert_eq!(
         modrinth::facets(&Query::new("", Kind::Mod)),
-        r#"[["project_type:mod"],["versions:26.3"],["server_side:required"],["categories:neoforge","categories:fabric","categories:forge","categories:quilt"]]"#
+        r#"[["project_type:mod"],["versions:26.4.1"],["server_side:required"],["categories:neoforge","categories:fabric","categories:forge","categories:quilt"]]"#
     );
     let mut server = Query::new("", Kind::Mod);
     server.filters.environment = Some(details::Environment::Server);
     assert_eq!(
         modrinth::facets(&server),
-        r#"[["project_type:mod"],["versions:26.3"],["server_side:required"],["categories:neoforge","categories:fabric","categories:forge","categories:quilt"]]"#
+        r#"[["project_type:mod"],["versions:26.4.1"],["server_side:required"],["categories:neoforge","categories:fabric","categories:forge","categories:quilt"]]"#
     );
     let mut client = Query::new("", Kind::Mod);
     client.filters.environment = Some(details::Environment::Client);
@@ -254,10 +256,22 @@ fn modrinth_search_asks_for_what_runs() {
 }
 
 #[test]
+fn a_hash_names_one_project() {
+    let named = |text| SourceId::Modrinth.named(text);
+    assert_eq!(named("#pvc-plus"), Some("pvc-plus"));
+    assert_eq!(named("  # oKsOeGEg "), Some("oKsOeGEg"));
+    for text in ["", "#", " #  ", "pvc-plus", "pvc #plus"] {
+        assert_eq!(named(text), None, "{text:?}");
+    }
+    // The registry has no unlisted projects: `#` is text like any other there.
+    assert_eq!(SourceId::Horizon.named("#pvc-plus"), None);
+}
+
+#[test]
 fn java_mods_are_checked_for_1_21_and_later() {
     assert_eq!(
         support(Kind::Mod, &v(&["1.20.1"]), &v(&["forge"])),
-        Support::No("Made for 1.20.1: Horizon ports mods made for 1.21 and later.".into())
+        Support::No("Made for 1.20.1: KNG Client ports mods made for 1.21 and later.".into())
     );
     assert!(!support(Kind::Mod, &v(&[GAME]), &v(&["rift"])).installable());
     assert!(matches!(
@@ -291,7 +305,7 @@ fn modrinth_answers() {
         "project_id": "50dA9Sha", "project_type": "resourcepack", "slug": "fresh-animations",
         "title": "Fresh Animations", "description": "Animated entities.", "author": "FreshLX",
         "downloads": 51404735, "icon_url": "https://cdn.modrinth.com/data/50dA9Sha/icon.webp",
-        "license": "LicenseRef-See-Terms", "versions": ["1.21.11", "26.3"],
+        "license": "LicenseRef-See-Terms", "versions": ["1.21.11", "26.4.1"],
         "categories": ["16x", "minecraft"]
     });
     let p = modrinth::parse_hit(&hit).unwrap();
@@ -302,7 +316,7 @@ fn modrinth_answers() {
     assert_eq!(p.downloads, 51404735);
     // A Java mod is a result, checked before it is offered.
     let jar = json!({"project_id": "AANobbMI", "project_type": "mod", "slug": "sodium",
-        "versions": ["26.3"], "categories": ["fabric", "optimization"]});
+        "versions": ["26.4.1"], "categories": ["fabric", "optimization"]});
     let sodium = modrinth::parse_hit(&jar).unwrap();
     assert_eq!(sodium.kind, Kind::Mod);
     assert_eq!(sodium.page, "https://modrinth.com/mod/sodium");
@@ -320,7 +334,7 @@ fn modrinth_answers() {
         "id": "HVnmMxH1", "project_type": "resourcepack", "slug": "fresh-animations",
         "title": "Fresh Animations", "description": "d",
         "license": {"id": "LicenseRef-Custom", "name": ""},
-        "game_versions": ["26.3"], "loaders": ["minecraft"]
+        "game_versions": ["26.4.1"], "loaders": ["minecraft"]
     });
     let p = modrinth::parse_project(&project).unwrap();
     assert_eq!(p.kind, Kind::ResourcePack);
@@ -336,7 +350,7 @@ fn modrinth_answers() {
 
     let version = json!({
         "id": "tvGVYMD4", "version_number": "1.11.1", "date_published": "2026-10-20T02:23:13Z",
-        "game_versions": ["26.2", "26.3"], "loaders": ["minecraft"],
+        "game_versions": ["26.2", "26.4.1"], "loaders": ["minecraft"],
         "dependencies": [
             {"project_id": "need", "dependency_type": "required"},
             {"project_id": "maybe", "dependency_type": "optional"},
@@ -369,73 +383,6 @@ fn modrinth_answers() {
     let file = ver.file().unwrap();
     assert_eq!(file.name, "c.zip");
     assert_eq!(file.checksum(), Some(("SHA-512", "ef56")));
-}
-
-#[test]
-fn curseforge_stays_off_without_a_key() {
-    assert_eq!(curseforge::key(None, None), None);
-    assert_eq!(curseforge::key(Some("  ".into()), None), None);
-    assert_eq!(curseforge::key(None, Some("")), None);
-    assert_eq!(
-        curseforge::key(None, Some("built")).as_deref(),
-        Some("built")
-    );
-    assert_eq!(
-        curseforge::key(Some("env ".into()), Some("built")).as_deref(),
-        Some("env")
-    );
-}
-
-#[test]
-fn curseforge_answers() {
-    let q = Query::new("faithful", Kind::ResourcePack);
-    let url = curseforge::search_url(&q);
-    assert!(url.contains("gameId=432&classId=12&"), "{url}");
-    assert!(
-        url.contains("&gameVersion=26.3") && url.ends_with("&searchFilter=faithful"),
-        "{url}"
-    );
-
-    let m = json!({
-        "id": 238222, "classId": 6, "slug": "jei", "name": "Just Enough Items",
-        "summary": "s", "authors": [{"name": "mezz"}], "downloadCount": 1.5e7,
-        "links": {"websiteUrl": "https://www.curseforge.com/minecraft/mc-mods/jei"},
-        "logo": {"thumbnailUrl": "https://media.forgecdn.net/avatars/thumbnails/x.png"},
-        "latestFilesIndexes": [{"gameVersion": "1.21.1"}, {"gameVersion": "NeoForge"}]
-    });
-    let p = curseforge::parse_mod(&m).unwrap();
-    assert_eq!(
-        (p.source, p.id.as_str(), p.kind),
-        (SourceId::CurseForge, "238222", Kind::Mod)
-    );
-    assert_eq!(p.game_versions, ["1.21.1"]);
-    assert_eq!(p.loaders, ["neoforge"]);
-    assert_eq!(p.author, "mezz");
-    assert!(p.support().installable());
-    // Shader packs (class 6552) are not offered.
-    assert!(curseforge::parse_mod(&json!({"id": 1, "classId": 6552})).is_none());
-    assert_eq!(
-        curseforge::parse_mod(&json!({"id": 1, "classId": 6})).map(|p| p.kind),
-        Some(Kind::Mod)
-    );
-    assert!(curseforge::parse_mod(&json!({"id": 1, "classId": 17})).is_none());
-
-    let file = json!({
-        "id": 5000, "displayName": "JEI 19", "fileName": "jei-19.jar", "fileLength": 300,
-        "fileDate": "2026-01-01T00:00:00Z", "downloadUrl": "https://edge.forgecdn.net/files/5/0/jei-19.jar",
-        "gameVersions": ["1.21.1", "NeoForge"],
-        "hashes": [{"value": "D41D8CD9", "algo": 2}, {"value": "DA39A3EE", "algo": 1}],
-        "dependencies": [{"modId": 7, "relationType": 3}, {"modId": 8, "relationType": 2}]
-    });
-    let ver = curseforge::parse_file(&file).unwrap();
-    assert_eq!(ver.required, ["7"]);
-    assert_eq!(ver.loaders, ["neoforge"]);
-    assert_eq!(ver.file().unwrap().checksum(), Some(("SHA-1", "da39a3ee")));
-    assert!(ver.blocked.is_none());
-    let mut closed = file.clone();
-    closed["downloadUrl"] = serde_json::Value::Null;
-    let ver = curseforge::parse_file(&closed).unwrap();
-    assert!(ver.files.is_empty() && ver.blocked.is_some());
 }
 
 fn scratch(name: &str) -> std::path::PathBuf {
@@ -584,31 +531,8 @@ fn live_modrinth_search_pick_and_download() {
 }
 
 #[test]
-fn curseforge_is_coming_soon_and_never_searched() {
+fn curseforge_is_unavailable_and_never_searched() {
     let ids: Vec<SourceId> = sources().iter().map(|s| s.id()).collect();
     assert_eq!(ids, [SourceId::Modrinth, SourceId::Horizon]);
     assert!(source(SourceId::CurseForge).is_none());
-}
-
-#[test]
-fn a_curseforge_page_that_is_not_https_is_dropped() {
-    let page = |url: &str| {
-        curseforge::parse_mod(&json!({
-            "id": 1, "classId": 6, "links": {"websiteUrl": url}
-        }))
-        .unwrap()
-        .page
-    };
-    assert_eq!(
-        page("https://www.curseforge.com/x"),
-        "https://www.curseforge.com/x"
-    );
-    for bad in [
-        "file:///etc/hosts",
-        "smb://host/share",
-        "http://x.y",
-        "custom://run",
-    ] {
-        assert_eq!(page(bad), "", "{bad}");
-    }
 }

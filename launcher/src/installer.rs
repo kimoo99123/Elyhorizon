@@ -1,13 +1,13 @@
 //! Per-user setup on Windows, no administrator needed.
 //!
-//! `horizon-launcher-setup.exe` (the launcher's own binary under another name, made by the
-//! release workflow) copies itself to `%LOCALAPPDATA%\Programs\Horizon Launcher\horizon-launcher.exe`,
+//! `KNG-Client-setup.exe` (the launcher's own binary under another name, made by the
+//! release workflow) copies itself to `%LOCALAPPDATA%\Programs\KNG Client\horizon-launcher.exe`,
 //! makes the Start menu shortcut (and the desktop one if asked) and the Uninstall entry under HKCU,
 //! and starts the installed copy. `horizon-launcher.exe uninstall` takes it all away again: the
 //! launcher's data folder only when asked, the game's folder never.
 //!
 //! Nothing here deletes a folder it didn't make: the install folder is always called
-//! "Horizon Launcher" ([`folder_for`]) and is removed with `remove_dir`, which only takes an empty one.
+//! "KNG Client" ([`folder_for`]) and is removed with `remove_dir`, which only takes an empty one.
 //!
 //! Command lines (handled in `main` before the CLI parser, so MCP never sees them):
 //! `horizon-launcher-setup.exe` (window), `... setup --quiet [--dir <folder>] [--desktop-shortcut]`,
@@ -21,10 +21,10 @@ use std::path::{Path, PathBuf};
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
 
-pub const APP_NAME: &str = "ELYHorizon";
+pub const APP_NAME: &str = "KNG Client";
 const BINARY: &str = "horizon-launcher.exe";
-const PUBLISHER: &str = "ELYHorizon";
-const ABOUT_URL: &str = horizon_addresses::ELYHORIZON_ABOUT;
+const PUBLISHER: &str = "KNG Client";
+const ABOUT_URL: &str = "https://github.com/kiadkiad676767-lgtm/Elyhorizon";
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Elyhorizon";
 const OWN_KEY: &str = r"Software\Elyhorizon\Launcher";
 const ASIDE_PREFIX: &str = "horizon-launcher-uninstall-";
@@ -46,7 +46,7 @@ pub enum Step {
 
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// Where the launcher goes (always a folder called "Horizon Launcher").
+    /// Where the launcher goes (always a folder called "KNG Client").
     pub dir: PathBuf,
     pub desktop: bool,
     /// Uninstall only: also delete the launcher's data folder.
@@ -79,8 +79,8 @@ fn args() -> Vec<String> {
     std::env::args().skip(1).collect()
 }
 
-/// Whether this binary is the setup: its file name starts with `horizon-launcher-setup` (the
-/// release workflow copies the launcher under that name). `HORIZON_LAUNCHER_SETUP=1` forces it,
+/// Whether this binary is the setup: its file name has a known setup prefix (the release workflow
+/// copies the launcher under that name). `HORIZON_LAUNCHER_SETUP=1` forces it,
 /// for screenshots and tests.
 pub fn is_setup_exe() -> bool {
     if std::env::var_os("HORIZON_LAUNCHER_SETUP").is_some_and(|v| v.to_string_lossy() == "1") {
@@ -89,10 +89,17 @@ pub fn is_setup_exe() -> bool {
     backend::exe_path()
         .file_stem()
         .and_then(|s| s.to_str())
-        .is_some_and(|s| {
-            let name = s.to_ascii_lowercase();
-            name.starts_with("elyhorizon-setup") || name.starts_with("horizon-launcher-setup")
-        })
+        .is_some_and(is_setup_name)
+}
+
+fn is_setup_name(stem: &str) -> bool {
+    let name = stem.to_ascii_lowercase();
+    (name.starts_with("kng-client-") && name.ends_with("-windows-x64-setup"))
+        || name.starts_with("kng-client-setup")
+        || name.starts_with("king-client-setup")
+        || name.starts_with("king client-setup")
+        || name.starts_with("elyhorizon-setup")
+        || name.starts_with("horizon-launcher-setup")
 }
 
 /// The window to open instead of the launcher: the wizard for the setup exe started without
@@ -108,7 +115,7 @@ fn invocation() -> Invocation {
     classify(&args(), is_setup_exe())
 }
 
-/// `%LOCALAPPDATA%\Programs\Horizon Launcher`; `HORIZON_LAUNCHER_SETUP_DIR` replaces it (tests).
+/// `%LOCALAPPDATA%\Programs\KNG Client`; `HORIZON_LAUNCHER_SETUP_DIR` replaces it (tests).
 pub fn default_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("HORIZON_LAUNCHER_SETUP_DIR").filter(|d| !d.is_empty()) {
         return folder_for(Path::new(&dir));
@@ -119,16 +126,22 @@ pub fn default_dir() -> PathBuf {
         .join(APP_NAME)
 }
 
-/// The install folder for a folder the player picked: always one called "Horizon Launcher", so
+/// The install folder for a folder the player picked: always one called "KNG Client", so
 /// uninstalling never has to guess what is ours.
 pub fn folder_for(chosen: &Path) -> PathBuf {
-    if chosen
-        .file_name()
-        .is_some_and(|n| n.eq_ignore_ascii_case(APP_NAME))
-    {
+    if named(chosen, APP_NAME) {
         chosen.to_path_buf()
     } else {
         chosen.join(APP_NAME)
+    }
+}
+
+/// The folder for a scripted `--dir`: the registered install's (the wizard allows any name) is
+/// used as it is, even when its launcher is gone, else [`folder_for`].
+fn scripted_dir(registered: Option<&Path>, chosen: &Path) -> PathBuf {
+    match registered {
+        Some(dir) if same_path(dir, chosen) => dir.to_path_buf(),
+        _ => folder_for(chosen),
     }
 }
 
@@ -168,6 +181,23 @@ fn desktop_link() -> Option<PathBuf> {
     shortcut::desktop_dir().map(|d| d.join(format!("{APP_NAME}.lnk")))
 }
 
+fn legacy_shortcut_links() -> Vec<PathBuf> {
+    let names = ["King Client", "Elyhorizon", "Horizon Launcher"];
+    let mut links = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let menu = PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs");
+        links.extend(
+            names
+                .iter()
+                .map(|name| menu.join(format!("{name}.lnk"))),
+        );
+    }
+    if let Some(desktop) = shortcut::desktop_dir() {
+        links.extend(names.iter().map(|name| desktop.join(format!("{name}.lnk"))));
+    }
+    links
+}
+
 fn write_link(path: &Path, exe: &Path) -> io::Result<()> {
     shortcut::write_windows_link(path, exe, "", APP_NAME).map_err(io::Error::other)
 }
@@ -183,10 +213,17 @@ fn points_to(link: &Path, exe: &Path) -> bool {
         .is_ok_and(|b| !want.is_empty() && b.windows(want.len()).any(|w| w == want.as_slice()))
 }
 
+/// Whether both name one file or folder, however they are spelled: case, `/`, `.` and `..`, a
+/// relative path, a trailing separator and, for what exists, a short (8.3) name.
 fn same_path(a: &Path, b: &Path) -> bool {
-    a.to_string_lossy()
-        .trim_end_matches('\\')
-        .eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches('\\'))
+    let full = |path: &Path| {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        path.to_string_lossy()
+            .trim_end_matches('\\')
+            .to_ascii_lowercase()
+    };
+    full(a) == full(b)
+        || matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Puts `src` at `dest`, as a self-update does (`backend::replace_binary`): a running `dest` can't
@@ -262,17 +299,31 @@ fn register(dir: &Path, exe: &Path, version: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Uninstall copies that stepped aside in earlier runs and are no longer in use: in %TEMP%, and
-/// beside `install` (the install folder) when %TEMP% was on another drive.
+/// The folders the running launcher in `install` may step aside to, in order. All but the standard
+/// folder stay after an uninstall ([`remove_install_files`]).
+fn aside_places(install: &Path, temp: &Path) -> impl Iterator<Item = PathBuf> {
+    crate::uninstall_aside::aside_dirs(
+        &install.to_string_lossy(),
+        &temp.to_string_lossy(),
+        !named(install, APP_NAME),
+    )
+    .into_iter()
+    .map(PathBuf::from)
+}
+
+/// Removes unused uninstall copies from %TEMP% and the install volume's fallback folders.
 fn clean_aside(install: &Path) {
     let own = format!("{ASIDE_PREFIX}{}.exe", std::process::id());
     let temp = std::env::temp_dir();
-    let places =
-        crate::uninstall_aside::aside_dirs(&install.to_string_lossy(), &temp.to_string_lossy());
-    for place in std::iter::once(temp).chain(places.into_iter().map(PathBuf::from)) {
+    for place in std::iter::once(temp.clone()).chain(aside_places(install, &temp)) {
         for entry in fs::read_dir(&place).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with(ASIDE_PREFIX) && name.ends_with(".exe") && name != own {
+            let pid = name
+                .strip_prefix(ASIDE_PREFIX)
+                .and_then(|s| s.strip_suffix(".exe"));
+            if name != own
+                && pid.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -280,19 +331,18 @@ fn clean_aside(install: &Path) {
 }
 
 /// Moves the running launcher out of `dir` so the folder can go: into %TEMP% when it is on the
-/// same drive, else beside `dir` as a hidden file (a rename never crosses volumes: os error 17).
+/// same drive, else beside `dir`, else inside it when it stays, as a hidden file.
 /// Windows deletes it at the next restart when the account may ask that (administrators), and
 /// the next setup or uninstall clears it anyway ([`clean_aside`]).
 fn step_aside(own: &Path, dir: &Path) -> io::Result<()> {
     let name = format!("{ASIDE_PREFIX}{}.exe", std::process::id());
     let temp = std::env::temp_dir();
     let mut last = io::Error::new(io::ErrorKind::NotFound, "no folder to step aside to");
-    for place in crate::uninstall_aside::aside_dirs(&dir.to_string_lossy(), &temp.to_string_lossy())
-    {
-        let aside = Path::new(&place).join(&name);
+    for place in aside_places(dir, &temp) {
+        let aside = place.join(&name);
         match fs::rename(own, &aside) {
             Ok(()) => {
-                if !same_path(Path::new(&place), &temp) {
+                if !same_path(&place, &temp) {
                     hide(&aside);
                 }
                 delete_at_restart(&aside);
@@ -324,15 +374,20 @@ fn delete_at_restart(path: &Path) {
     unsafe { MoveFileExW(path.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
 }
 
+fn install_exe(dir: &Path) -> Result<PathBuf, String> {
+    let volume_root = dir.is_absolute() && dir.parent().is_none() && dir.is_dir();
+    if dir.file_name().is_none() && !volume_root {
+        return Err(format!("{} is not a folder to install in.", dir.display()));
+    }
+    Ok(dir.join(BINARY))
+}
+
 /// Installs the launcher this process is into `options.dir`. Returns the installed `.exe`.
 pub fn install(options: &Options, progress: impl Fn(Step, f32)) -> Result<PathBuf, String> {
     let source = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = options.dir.clone();
+    let exe = install_exe(&dir)?;
     clean_aside(&dir);
-    if dir.file_name().is_none() {
-        return Err(format!("{} is not a folder to install in.", dir.display()));
-    }
-    let exe = dir.join(BINARY);
     progress(Step::Files, 0.05);
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     // Running the installed copy as the setup (`HORIZON_LAUNCHER_SETUP=1`) rewrites the shortcuts
@@ -356,6 +411,11 @@ pub fn install(options: &Options, progress: impl Fn(Step, f32)) -> Result<PathBu
     if let Some(link) = desktop_link().filter(|_| options.desktop) {
         write_link(&link, &exe).map_err(|e| format!("{}: {e}", link.display()))?;
     }
+    for link in legacy_shortcut_links() {
+        if points_to(&link, &exe) {
+            fs::remove_file(&link).map_err(|e| format!("{}: {e}", link.display()))?;
+        }
+    }
     progress(Step::Registry, 0.85);
     register(&dir, &exe, backend::VERSION).map_err(|e| format!("The registry: {e}"))?;
     progress(Step::Registry, 1.0);
@@ -367,6 +427,35 @@ fn remove_file(path: &Path, left: &mut Vec<String>) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => left.push(format!("{}: {e}", path.display())),
+    }
+}
+
+fn remove_install_files(dir: &Path, left: &mut Vec<String>) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(e) => {
+            left.push(format!("{}: {e}", dir.display()));
+            return;
+        }
+    };
+    let before = left.len();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.strip_prefix(BINARY).is_some_and(|suffix| {
+            matches!(suffix, "" | ".lock") || backend::is_windows_update_copy(suffix)
+        }) {
+            remove_file(&entry.path(), left);
+        }
+    }
+    if named(dir, APP_NAME) {
+        if let Err(e) = fs::remove_dir(dir) {
+            // Something else lives there now (a file the launcher didn't make): say so, unless
+            // a file that stayed in it is listed above.
+            if e.kind() != io::ErrorKind::NotFound && left.len() == before {
+                left.push(format!("{}: {e}", dir.display()));
+            }
+        }
     }
 }
 
@@ -497,7 +586,7 @@ fn remove_data_and_builds(
 pub fn uninstall(remove_data: bool, progress: impl Fn(Step, f32)) -> Result<Vec<String>, String> {
     let dir = registered()
         .ok_or(crate::i18n::tr(
-            "ELYHorizon is not installed for this account.",
+            "KNG Client is not installed for this account.",
         ))?
         .dir;
     close_running_launchers(&progress);
@@ -509,6 +598,11 @@ pub fn uninstall(remove_data: bool, progress: impl Fn(Step, f32)) -> Result<Vec<
     progress(Step::Shortcuts, 0.15);
     if let Some(link) = start_menu_link().filter(|l| points_to(l, &exe)) {
         remove_file(&link, &mut left);
+    }
+    for link in legacy_shortcut_links() {
+        if points_to(&link, &exe) {
+            remove_file(&link, &mut left);
+        }
     }
     // The desktop's shortcuts to this launcher: its own and the ones that play one instance.
     if let Some(desktop) = shortcut::desktop_dir() {
@@ -533,7 +627,7 @@ pub fn uninstall(remove_data: bool, progress: impl Fn(Step, f32)) -> Result<Vec<
             Err(e) => left.push(format!(r"HKCU\{key}: {e}")),
         }
     }
-    // `Software\Horizon` goes only when nothing else (the game) keeps anything in it.
+    // Keep the shared Horizon registry parent while the game still has values beneath it.
     if let Ok(parent) = hkcu.open_subkey_with_flags(r"Software\Elyhorizon", KEY_READ) {
         let empty = parent
             .query_info()
@@ -546,7 +640,7 @@ pub fn uninstall(remove_data: bool, progress: impl Fn(Step, f32)) -> Result<Vec<
 
     progress(Step::Removing, 0.55);
     // The running file can be renamed but not deleted: it steps out of the folder ([`step_aside`]).
-    if own.starts_with(&dir) {
+    if own == exe || same_path(&own, &exe) {
         if let Err(e) = step_aside(&own, &dir) {
             left.push(format!("{}: {e}", own.display()));
         }
@@ -579,6 +673,29 @@ pub fn uninstall(remove_data: bool, progress: impl Fn(Step, f32)) -> Result<Vec<
     }
     progress(Step::Data, 1.0);
     Ok(left)
+}
+
+/// The Cargo home a build folder on FAT32 or exFAT keeps in this account's local app data
+/// (`rust_toolchain::moved_cargo_home`, #16702), wherever the data folder is now, with its lock and
+/// its folder there when nothing else is in it. It is the launcher's own, made for no other data.
+/// While a native build of another data folder holds it, it stays, and `left` says so; the claim
+/// is held until its lock file is gone (`rust_toolchain::remove_moved_cargo_home_lock`).
+fn remove_moved_cargo_home(home: Option<&Path>, left: &mut Vec<String>) {
+    let Some(home) = home else {
+        return;
+    };
+    match crate::rust_toolchain::claim_moved_cargo_home_to_remove(home) {
+        Ok(Some(claim)) => {
+            remove_all(home, left);
+            crate::rust_toolchain::remove_moved_cargo_home_lock(home, claim);
+        }
+        Ok(None) => {}
+        Err(error) => left.push(format!(
+            "{} ({})",
+            home.display(),
+            crate::native_mods::cache_error(error)
+        )),
+    }
 }
 
 /// After a self-update put `version` at `exe`: the Uninstall entry names the new version and size.
@@ -629,7 +746,10 @@ pub fn run_quiet() -> Option<i32> {
                 .position(|a| a == "--dir")
                 .and_then(|i| args.get(i + 1))
             {
-                options.dir = folder_for(Path::new(dir));
+                options.dir = scripted_dir(
+                    registered().as_ref().map(|i| i.dir.as_path()),
+                    Path::new(dir),
+                );
             }
             options.desktop = flag("--desktop-shortcut");
             Some(match install(&options, |_, _| {}) {
@@ -652,15 +772,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_install_folder_is_always_ours() {
+    fn setup_accepts_a_volume_root_as_the_exact_destination() {
+        let cwd = std::env::current_dir().unwrap();
+        let root = cwd.ancestors().last().unwrap();
+        assert_eq!(
+            install_exe(root).unwrap(),
+            root.join("horizon-launcher.exe")
+        );
+        for incomplete in ["", ".", "..", "C:", r"\"] {
+            assert!(install_exe(Path::new(incomplete)).is_err(), "{incomplete}");
+        }
+    }
+
+    #[test]
+    fn scripted_setup_accepts_the_standard_folder_or_its_parent() {
         assert_eq!(
             folder_for(Path::new(r"C:\Games")),
-            PathBuf::from(r"C:\Games\ELYHorizon")
+            PathBuf::from(r"C:\Games\KNG Client")
         );
         assert_eq!(
-            folder_for(Path::new(r"C:\Games\elyhorizon")),
-            PathBuf::from(r"C:\Games\elyhorizon")
+            folder_for(Path::new(r"C:\Games\KNG Client")),
+            PathBuf::from(r"C:\Games\KNG Client")
         );
+    }
+
+    #[test]
+    fn setup_name_recognizes_kng_and_legacy_installers() {
+        assert!(is_setup_name("KNG-Client-setup"));
+        assert!(is_setup_name("KNG-Client-0.2.1-windows-x64-setup"));
+        assert!(is_setup_name("King-Client-setup"));
+        assert!(is_setup_name("King Client-setup"));
+        assert!(is_setup_name("elyhorizon-setup"));
+        assert!(is_setup_name("horizon-launcher-setup"));
+        assert!(!is_setup_name("horizon-launcher"));
     }
 
     fn moved_to(folder: &str) -> Roots {
@@ -774,10 +918,10 @@ mod tests {
             .map_or(temp.clone(), PathBuf::from);
         let dir = temp.join(format!("horizon-link-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let exe = dir.join("Horizon Launcher").join("horizon-launcher.exe");
+        let exe = dir.join("KNG Client").join("horizon-launcher.exe");
         fs::create_dir_all(exe.parent().unwrap()).unwrap();
         fs::write(&exe, b"x").unwrap();
-        let link = dir.join("Horizon Launcher.lnk");
+        let link = dir.join("KNG Client.lnk");
         write_link(&link, &exe).unwrap();
         // The bug this guards: a link whose target the shell read as empty, so a double click did nothing.
         // Explorer can expand an 8.3 path from TEMP (RUNNER~1) to its long name.

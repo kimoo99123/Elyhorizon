@@ -20,68 +20,73 @@ impl BlockEntities {
     /// at `to`. Its slot is freed and the attachment index sees the holder
     /// leave, but it is not removed: no side effects run, so nothing it holds
     /// drops. False when there is none, or it is out for its own tick.
+    /// Both are kept by stored position ([`Self::stored`]), where the moving piston's ticker is.
     pub fn carry(&mut self, from: Pos, to: Pos) -> bool {
-        if !self.map.contains_key(&from) {
+        let Some(payload) = self.take_for_transfer(from) else {
             return false;
-        }
+        };
+        self.hold_carried(to, payload);
+        true
+    }
+    /// Detach one holder without spilling its contents. A piston and an
+    /// exchange between loaded levels use the same ownership transition.
+    pub fn take_for_transfer(&mut self, from: Pos) -> Option<Carried> {
+        let from = self.stored(from);
+        self.map.get(&from)?;
         let attachments = self.attachments.remove(&from);
         if attachments.is_some()
             && let Some(observer) = &self.attachment_observer
         {
             observer.unload(identity(from, &self.generations));
         }
-        let Some(entity) = self.remove(&from) else {
-            return false;
-        };
-        self.carried.insert(
-            to,
-            Carried {
-                entity,
-                position_data: Default::default(),
-                attachments,
-            },
-        );
-        true
+        Some(Carried {
+            entity: self.remove(&from)?,
+            position_data: Default::default(),
+            attachments,
+        })
     }
     /// Installs the block entity carried to `at` there as a new holder: a new
     /// ticker slot at the end of the list, and its attachments bound again.
     /// False when none was carried there.
     pub fn land(&mut self, at: Pos) -> bool {
-        let Some(Carried {
-            entity,
-            attachments,
-            ..
-        }) = self.carried.remove(&at)
-        else {
+        let at = self.stored(at);
+        let Some(payload) = self.carried.remove(&at) else {
             return false;
         };
+        self.install_transfer(at, payload);
+        true
+    }
+    /// Install a detached holder with fresh position identity and ticker.
+    pub fn install_transfer(&mut self, at: Pos, payload: Carried) {
         self.remove(&at);
-        self.insert(at, entity);
-        if let Some(attachments) = attachments {
+        self.insert(at, payload.entity);
+        if let Some(attachments) = payload.attachments {
             self.restore_attachments(at, attachments);
         }
-        true
     }
     /// The block entity carried to `at`, for its moving piston's save.
     pub fn carried(&self, at: &Pos) -> Option<&Carried> {
-        self.carried.get(at)
+        self.carried.get(&self.stored(*at))
     }
     /// An in-flight tick owns the payload: a piston must refuse rather than replace its lease.
     pub fn is_taken(&self, at: &Pos) -> bool {
-        self.out.contains_key(at)
+        self.out.contains_key(&self.stored(*at))
     }
     /// The owning adapter updates position-owned state before a save or landing.
     pub fn carried_mut(&mut self, at: &Pos) -> Option<&mut Carried> {
-        self.carried.get_mut(at)
+        let at = self.stored(*at);
+        self.carried.get_mut(&at)
     }
     /// Holds `carried` for the moving piston at `at`, loaded with it.
     pub fn hold_carried(&mut self, at: Pos, carried: Carried) {
+        let at = self.stored(at);
         self.carried.insert(at, carried);
     }
     /// Drops the block entity carried to `at` without installing it: a
     /// client's copy once the server's block took the moving piston's place.
     pub fn discard_carried(&mut self, at: &Pos) -> bool {
-        self.carried.remove(at).is_some()
+        let at = self.stored(*at);
+        self.carried.remove(&at).is_some()
     }
 }
 
@@ -102,6 +107,23 @@ mod tests {
         copy_on_death: false,
         sync: false,
     };
+
+    /// On an aliased level a piston may push across the seam: the carried block entity is held
+    /// at the stored position of its destination, where the moving piston's ticker lands it.
+    #[test]
+    fn a_block_entity_carried_across_an_aliased_seam_lands() {
+        let mut entities = BlockEntities::default();
+        entities.set_states(vec![Ticking::Yes]);
+        // X repeats every four chunks, 64 blocks.
+        entities.set_alias(crate::chunk_map::tests::repeat_x(4));
+        entities.insert((63, 70, 4), BlockEntity::Chest(vec![None, None, None]));
+        assert!(entities.carry((63, 70, 4), (64, 70, 4)));
+        assert!(entities.carried(&(0, 70, 4)).is_some());
+        assert!(entities.land((0, 70, 4)));
+        for at in [(0, 70, 4), (64, 70, 4), (-64, 70, 4)] {
+            assert!(entities.get(&at).is_some(), "{at:?}");
+        }
+    }
 
     #[test]
     fn a_carried_block_entity_leaves_its_holder_and_lands_as_a_new_one() {

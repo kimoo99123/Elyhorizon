@@ -159,6 +159,8 @@ class GameCoverageTests(unittest.TestCase):
             ("number.json", '{\n  "a": 1\n}\n', "flat map"),
             ("mark.json", '\ufeff{\n  "a": "Apple"\n}\n', "byte order mark"),
             ("broken.json", '{\n  "a": "Apple"\n', "not JSON"),
+            ("half.json", '{\n  "a": "\\ud800"\n}\n', "lone surrogate"),
+            ("half_key.json", '{\n  "\\udfff": "Apple"\n}\n', "lone surrogate"),
         ]:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
                 folder = Path(tmp)
@@ -166,6 +168,9 @@ class GameCoverageTests(unittest.TestCase):
                 write(folder, name, body)
                 _, rows = lang_coverage.game_rows(folder, set())
                 self.assertIn(wanted, by_code(rows, Path(name).stem)["problem"])
+        with tempfile.TemporaryDirectory() as tmp:  # an escaped pair is one character
+            write(Path(tmp), "pair.json", '{\n  "a": "\\ud83d\\ude00"\n}\n')
+            self.assertEqual(lang_coverage.LangFile(Path(tmp) / "pair.json").problem, "")
 
     def test_a_broken_reference_stops_the_report(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -211,9 +216,32 @@ class CommandLineTests(unittest.TestCase):
             self.assertIn("xx: 50.0% < 90%", err)
             code, _, _ = run("--game-dir", tmp, "--game-only", "--fail-under", "10")
             self.assertEqual(code, 0)
+            for percent in ("nan", "inf", "-5", "100.5"):  # each would pass or fail whatever is covered
+                code, _, err = run("--game-dir", tmp, "--game-only", f"--fail-under={percent}")
+                self.assertEqual(code, 2, percent)
+                self.assertIn("--fail-under is a percentage from 0 to 100", err)
             code, _, err = run("--game-dir", tmp, "--game-only", "--lang", "nosuch")
             self.assertEqual(code, 2)
             self.assertIn("no lang file is named nosuch", err)
+
+    def test_fail_under_rejects_a_launcher_only_selection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game, launcher = Path(tmp) / "game", Path(tmp) / "launcher"
+            game.mkdir()
+            launcher.mkdir()
+            write(game, "en_us.json", '{\n  "a": "Apple"\n}\n')
+            write(game, "xx_yy.json", '{\n  "a": "Manzana"\n}\n')
+            write(launcher, "xx.json", '{\n  "Apple": "Manzana"\n}\n')
+            selection = ("--game-dir", str(game), "--launcher-dir", str(launcher), "--lang", "xx", "--summary")
+
+            code, out, err = run(*selection, "--fail-under", "100")
+            self.assertEqual(code, 2)
+            self.assertEqual(out, "")
+            self.assertIn("--fail-under needs at least one game language", err)
+
+            code, out, _ = run(*selection)
+            self.assertEqual(code, 0)
+            self.assertIn("LAUNCHER xx ", out)
 
     def test_json_carries_the_counts_a_pull_request_quotes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -301,6 +329,43 @@ class ReviewTests(unittest.TestCase):
             code, _, err = run(*common, "--lang", "xx_yy", "--mark-reviewed", "nosuch")
             self.assertEqual(code, 1)
             self.assertIn("no key 'nosuch'", err)
+
+    def test_bad_language_file_leaves_existing_reviews_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            game, review = Path(tmp) / "game", Path(tmp) / "review"
+            game.mkdir()
+            (review / "game").mkdir(parents=True)
+            record = review / "game" / "xx.json"
+            original = b'{\n  "a": "Manzana"\n}\n'
+            for body in ('{"a":', '{\n  "a": "Uno",\n  "a": "Dos"\n}\n'):
+                with self.subTest(body=body):
+                    record.write_bytes(original)
+                    write(game, "xx.json", body)
+                    code, out, err = run("--game-only", "--game-dir", str(game), "--review-dir", str(review),
+                                         "--lang", "xx", "--mark-reviewed", "a")
+                    self.assertEqual(record.read_bytes(), original)
+                    self.assertEqual(code, 2)
+                    self.assertIn("xx.json", err)
+                    self.assertEqual(out, "")
+
+    def test_bad_crate_input_stops_the_game_review_before_any_write(self):
+        for broken in ("language", "record"):
+            with self.subTest(broken=broken), tempfile.TemporaryDirectory() as tmp:
+                game, crates, review = Path(tmp) / "game", Path(tmp) / "crates", Path(tmp) / "review"
+                friends = crates / "horizon-friends" / "assets" / "lang"
+                game.mkdir()
+                friends.mkdir(parents=True)
+                write(game, "xx.json", '{\n  "a": "Manzana"\n}\n')
+                write(friends, "en_us.json", '{\n  "f.one": "One"\n}\n')
+                write(friends, "xx.json", '{\n  "f.one": "Uno"\n}\n')
+                (review / "horizon-friends").mkdir(parents=True)
+                write(friends if broken == "language" else review / "horizon-friends", "xx.json", '{"f.one":')
+                code, out, err = run("--game-only", "--game-dir", str(game), "--crates-dir", str(crates),
+                                     "--review-dir", str(review), "--lang", "xx", "--mark-reviewed", "a", "f.one")
+                self.assertFalse((review / "game" / "xx.json").exists())
+                self.assertEqual(code, 2)
+                self.assertIn("horizon-friends", err)
+                self.assertEqual(out, "")
 
     def test_mark_reviewed_refuses_what_it_cannot_tell_apart(self):
         with tempfile.TemporaryDirectory() as tmp:

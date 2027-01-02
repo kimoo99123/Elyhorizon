@@ -3,6 +3,7 @@
 //! or off. Add pack… and Open folder head the list; packs dropped on it are added; Remove
 //! (clicked twice) shows under the pointer. Dark appearance only.
 use super::*;
+use crate::a11y::A11yName;
 use crate::glass_ui::{self as ui, white};
 use glass_home_lists::{danger_button, danger_line, picture};
 use gpui::ExternalPaths;
@@ -96,20 +97,19 @@ impl Launcher {
             Some(Err(e)) => body = body.child(danger_line(e)),
             None => {}
         }
-        if self.client.is_some() {
+        if self.game_running() {
             body = body.child(ui::list_head(tr(
                 "The game is running: change packs in its own menus, or here once it is closed.",
             )));
         }
+        let mut rows = div().id("packs-list").flex().flex_col().w_full();
         for (pack, icon) in resource {
-            let row = self.glass_pack_row(pack, icon.map(gpui::ImageSource::from), cx);
-            body = body.child(row);
+            rows = rows.child(self.glass_pack_row(pack, icon.map(gpui::ImageSource::from), cx));
         }
         for pack in shader {
-            let row = self.glass_pack_row(pack, None, cx);
-            body = body.child(row);
+            rows = rows.child(self.glass_pack_row(pack, None, cx));
         }
-        Some(body)
+        Some(body.child(crate::a11y::list("packs-list", rows, tr("Packs"))))
     }
 
     fn glass_pack_row(
@@ -127,7 +127,7 @@ impl Launcher {
         let hovered = self.list_hover.as_ref() == Some(&key);
         let confirm = (pack.kind, pack.file.clone());
         let confirming = self.game_packs.confirm_remove.as_ref() == Some(&confirm);
-        let running = self.client.is_some();
+        let running = self.game_running();
         let hover = self.list_hover_listener(key.clone(), cx);
         let mut note = vec![match (pack.kind, pack.enabled) {
             (PackKind::Resource, true) => tr("Resource pack · on"),
@@ -145,6 +145,7 @@ impl Launcher {
                 danger_button(
                     format!("{key}-trash").into(),
                     tr("Click again to remove").into(),
+                    &t,
                 )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let gone = gone.clone();
@@ -157,6 +158,7 @@ impl Launcher {
             } else {
                 ui::icon_button(
                     SharedString::from(format!("{key}-remove")),
+                    tr("Remove this pack"),
                     "delete-02",
                     36.,
                     17.,
@@ -173,6 +175,7 @@ impl Launcher {
         });
         let toggle = ui::toggle(
             SharedString::from(format!("{key}-toggle")),
+            pack.title.clone(),
             pack.enabled,
             self.look.accent,
             self.look.on_accent,
@@ -193,7 +196,8 @@ impl Launcher {
                 cx.notify();
             }))
         };
-        ui::list_row(key, hovered || confirming, hover, &t)
+        ui::list_row_static(key, hovered || confirming, hover, &t)
+            .a11y_name(pack.title.clone())
             .child(picture(icon, "package-01"))
             .child(ui::list_text(pack.title.clone(), note.join(" · ")))
             .children(remove.map(|r| div().relative().child(r)))
@@ -238,6 +242,7 @@ impl Launcher {
                     .child(
                         ui::icon_button(
                             "screenshots-folder",
+                            tr("Open the screenshots folder"),
                             "folder-01",
                             32.,
                             17.,
@@ -281,7 +286,6 @@ impl Launcher {
                             .w_full()
                             .aspect_ratio(16. / 9.)
                             .rounded(px(radius::ROW))
-                            .overflow_hidden()
                             .bg(white(fill::HOVER))
                             .children(picture),
                     )

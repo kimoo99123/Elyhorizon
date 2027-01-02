@@ -42,15 +42,12 @@ def plain(item, count=1):
 
 WOODS = ['oak', 'spruce', 'birch', 'jungle', 'acacia', 'cherry', 'dark_oak', 'mangrove', 'pale_oak', 'poplar']
 
-# Items with the blocks and entities in front that exercise their behaviour:
-# one entry per DispenseItemBehavior.bootStrap registration family, plus the
-# defaults of DispenserBlock.getDefaultDispenseMethod (equippables, sulfur
-# cube swallowables, spawn eggs, a plain drop).
+# Items grouped by the blocks and entities that exercise their built-in dispense behaviors.
 ITEMS = {
     'drop': [plain('stone', 5), plain('diamond'), plain('stick', 64), plain('oak_sapling', 3), plain('redstone', 2), plain('lead'),
              plain('wheat_seeds', 7)],
     'projectile': [plain('arrow', 3), potion('tipped_arrow', 'poison'), plain('spectral_arrow'), plain('egg', 2), plain('blue_egg'),
-                   plain('brown_egg'), plain('snowball', 4), plain('experience_bottle'), potion('splash_potion', 'healing'),
+                   plain('brown_egg'), plain('snowball', 4), plain('ice_ball', 4), plain('experience_bottle'), potion('splash_potion', 'healing'),
                    potion('lingering_potion', 'swiftness'), plain('firework_rocket', 2), plain('fire_charge', 2), plain('wind_charge', 3)],
     'bucket': [plain('water_bucket'), plain('lava_bucket'), plain('powder_snow_bucket'), plain('salmon_bucket'), plain('cod_bucket'),
                plain('pufferfish_bucket'), plain('tropical_fish_bucket'), plain('axolotl_bucket'), plain('tadpole_bucket'),
@@ -279,6 +276,81 @@ def vehicle_cases(states, seed, only):
         yield case
 
 
+def vehicle_item_cases(states, only):
+    """Boat and minecart items whose `entity_data` names another vehicle of their kind, one of the other kind, or was
+    removed (#28183): `TypedEntityData.getType` is what `PlaceBoatDispenseBehavior` and
+    `AbstractMinecart.createMinecart` make, and `drop_item` follows when that is nothing of theirs."""
+    for item, front, kinds in [('oak_boat', 'water', ['oak_boat', 'cherry_boat', 'oak_chest_boat', 'bamboo_raft', 'minecart', '']),
+                               ('minecart', 'rail', ['minecart', 'tnt_minecart', 'chest_minecart', 'spawner_minecart', 'oak_boat', ''])]:
+        if only and only not in 'minecraft:' + item:
+            continue
+        for facing in DIRECTIONS:
+            for kind in kinds:
+                patch = '"minecraft:entity_data":{id:"minecraft:%s"}' % kind if kind else '"!minecraft:entity_data":{}'
+                yield dict(seed=1, time=0, mode='dispense', pos=[0, 0, 0],
+                           cells=[[0, 0, 0, states.get('dispenser', facing=facing, triggered='false')],
+                                  [*STEP[facing], states.get(front)]],
+                           items=[[0, 0, 0, 0, '{id:"minecraft:%s",count:1,components:{%s}}' % (item, patch)]])
+
+
+def dispense_behavior_cases(states, only):
+    """DispenserBlock.getDispenseMethods and DispenseBehavior.dispense on patched stacks."""
+    def case(item, behavior, *, count=1, front=None, full=False, block='dispenser', stand=False, entity=None):
+        patch = {'!minecraft:dispense_behavior': {}} if behavior is None else {'minecraft:dispense_behavior': behavior}
+        if entity:
+            patch['minecraft:entity_data'] = {'id': 'minecraft:' + entity}
+        if stand:
+            patch['minecraft:equippable'] = {'slot': 'head', 'equip_sound': 'minecraft:item.armor.equip_generic'}
+        stack = '{id:"minecraft:%s",count:%d,components:%s}' % (item, count, json.dumps(patch))
+        if only and only not in stack:
+            return
+        cells = [[0, 0, 0, states.get(block, facing='east', triggered='false')]]
+        if front is not None:
+            cells.append([1, 0, 0, front])
+        items = [[0, 0, 0, 0, stack]]
+        if full:
+            items.extend([1, 0, 0, slot, plain('stone', 64)] for slot in range(5))
+        scene = dict(seed=1, time=0, mode='dispense', pos=[0, 0, 0], cells=cells, items=items)
+        if entity == 'pig':
+            scene['expected_spawn'] = ['minecraft:pig']
+        if stand:
+            scene['entities'] = [{'type': 'minecraft:armor_stand', 'pos': [1.5, 0.0, 0.5], 'yaw': 0.0}]
+        yield scene
+
+    yield from case('tnt', None)
+    yield from case('arrow', [])
+    yield from case('apple', 'minecraft:tnt', count=2)
+    yield from case('apple', 'minecraft:tnt', block='dropper')
+    # The stack can be equipped, but only its chosen list can ask the dispenser to do it.
+    yield from case('stick', 'minecraft:equipment', stand=True)
+    yield from case('stick', [{'type': 'minecraft:drop_item'}], stand=True)
+
+    # Place and spawn methods use the stack's typed entity data even on an ordinary item.
+    yield from case('apple', [{'type': 'minecraft:place_boat'}], entity='cherry_boat', front=states.get('water'))
+    yield from case('apple', [{'type': 'minecraft:place_minecart'}], entity='chest_minecart', front=states.get('rail'))
+    yield from case('apple', [{'type': 'minecraft:spawn_mob'}], entity='pig')
+    # No target passes to the next behavior. An available target succeeds and a full one stops.
+    spawn = {'type': 'minecraft:spawn_tnt'}
+    insert = [{'type': 'minecraft:insert_into_container'}, spawn]
+    yield from case('arrow', insert)
+    for full in (False, True):
+        yield from case('arrow', insert, front=states.get('hopper'), full=full)
+    for charges in ('3', '4'):
+        yield from case('apple', [{'type': 'minecraft:charge_respawn_anchor'}, spawn],
+                        front=states.get('respawn_anchor', charges=charges))
+
+    sound = {'sound': 'minecraft:block.note_block.bell', 'volume': 0.75,
+             'pitch': {'type': 'minecraft:uniform', 'min_inclusive': 0.5, 'max_exclusive': 1.0}}
+    projectile = {'type': 'minecraft:shoot_projectile', 'offset': [0.25, 0.125, -0.5], 'scale': 1.0,
+                  'power': 2.0, 'uncertainty': 0.0, 'sound': sound}
+    yield from case('snowball', [projectile])
+    yield from case('apple', [projectile, spawn])
+    yield from case('stick', [{'type': 'minecraft:transform_block', 'transformer': 'minecraft:honeycomb'}],
+                    front=states.get('copper_block'))
+    yield from case('stone', [{'type': 'minecraft:place_block'}])
+    yield from case('apple', [{'type': 'minecraft:place_block'}])
+
+
 def egg_and_pickup_cases(states, only):
     if not only or only in 'minecraft:pig_spawn_egg':
         for facing in DIRECTIONS:
@@ -286,7 +358,7 @@ def egg_and_pickup_cases(states, only):
             for patch, spawned, count in [(None, 'pig', 2), ('"minecraft:entity_data":{id:"minecraft:cow"}', 'cow', 2),
                                           ('"minecraft:entity_data":{id:"minecraft:sheep"}', 'sheep', 2),
                                           ('"minecraft:entity_data":{id:"cow"}', 'cow', 1),
-                                          ('"!minecraft:entity_data":{}', None, 2)]:
+                                          ('"!minecraft:entity_data":{}', '', 2)]:
                 item = plain('pig_spawn_egg', count) if patch is None else (
                     '{id:"minecraft:pig_spawn_egg",count:%d,components:{%s}}' % (count, patch))
                 cells = [[0, 0, 0, states.get('dispenser', facing=facing, triggered='false')]]
@@ -294,7 +366,18 @@ def egg_and_pickup_cases(states, only):
                     cells.append([dx, dy - 1, dz, states.get('stone')])
                 yield dict(seed=1, time=0, mode='dispense', pos=[0, 0, 0], cells=cells,
                            items=[[0, 0, 0, 0, item]],
-                           expected_spawn=['minecraft:' + spawned] if spawned else ['minecraft:item'])
+                           # 26.4: spawn_mob fails on a null type; nothing spawns or drops.
+                           expected_spawn=['minecraft:' + spawned] if spawned else [])
+    if not only or only in 'minecraft:villager_spawn_egg minecraft:zombie_villager_spawn_egg':
+        # Villager.applyImplicitComponent(VILLAGER_VARIANT): the egg's type
+        # replaces the plains biome's, printed as `type=` on the `N` line.
+        for egg, variant in [('villager', 'snow'), ('zombie_villager', 'desert')]:
+            item = '{id:"minecraft:%s_spawn_egg",count:1,components:{"minecraft:villager/variant":"minecraft:%s"}}' % (
+                egg, variant)
+            yield dict(seed=1, time=0, mode='dispense', pos=[0, 0, 0],
+                       cells=[[0, 0, 0, states.get('dispenser', facing='north', triggered='false')],
+                              [0, -1, -1, states.get('stone')]],
+                       items=[[0, 0, 0, 0, item]])
     if not only or only in 'minecraft:shears mooshroom_pickup':
         for kind, brown in [('mooshroom', False), ('mooshroom', True), ('sheep', False)]:
             for baby in (False, True):
@@ -309,6 +392,21 @@ def egg_and_pickup_cases(states, only):
                            expected_pickups=0 if baby else (5 if kind == 'mooshroom' else -1),
                            expected_pickup_delay=0 if kind == 'mooshroom' else 10,
                            entities=[entity])
+
+
+def sulfur_swallow_cases(states, only):
+    """Every sulfur-cube swallow posts one `minecraft:unequip` game event
+    (recorded as a `G` line on both sides and compared): an empty-bodied
+    cube's first swallow and a swallow replacing a body it already held."""
+    if only and only not in 'minecraft:stone minecraft:slime_block sulfur_cube':
+        return
+    for body in (None, plain('slime_block')):
+        entity = {'type': 'minecraft:sulfur_cube', 'pos': [0.5, 0.0, -0.5], 'yaw': 0.0}
+        if body is not None:
+            entity['equip'] = {'body': body}
+        yield dict(seed=1, time=0, mode='dispense', pos=[0, 0, 0],
+                   cells=[[0, 0, 0, states.get('dispenser', facing='north', triggered='false')]],
+                   items=[[0, 0, 0, 0, plain('stone')]], entities=[entity])
 
 
 def cases(facts, count, seed, only):
@@ -361,7 +459,10 @@ def cases(facts, count, seed, only):
             case.pop('thundering', None)
             yield case
     yield from vehicle_cases(states, seed, only)
+    yield from vehicle_item_cases(states, only)
+    yield from dispense_behavior_cases(states, only)
     yield from egg_and_pickup_cases(states, only)
+    yield from sulfur_swallow_cases(states, only)
     kinds = list(ITEMS)
     if not only:
         yield {'seed': 42, 'mode': 'dispense', 'pos': [0, 0, 0],
@@ -537,6 +638,11 @@ def same(java, rust):
     return True
 
 
+def dispenser_events(lines):
+    # A terminal result animates before the click. Exhausting the list reverses that order.
+    return [line for line in lines if line.startswith(('L 1000 ', 'L 1001 ', 'L 2000 '))]
+
+
 def main():
     parser = h.argument_parser(__doc__)
     args = parser.parse_args()
@@ -597,7 +703,7 @@ def main():
             # own unseeded random, so only that a voice plays, and where, is compared.
             a = [voice(line) for line in a if not line.startswith('rng ')]
             b = [voice(line) for line in b if not line.startswith('rng ')]
-        if not same(a, b):
+        if dispenser_events(a) != dispenser_events(b) or not same(a, b):
             if 'blocking_wear' in case:
                 groups.setdefault('blocking wear', []).append((case, a, b))
                 continue
@@ -610,8 +716,8 @@ def main():
         print(f'{name}: {len(entries)} differing')
         for case, a, b in entries[:args.show]:
             print('  case ' + describe(case, facts))
-            print('   native ' + ' | '.join(sorted(a)))
-            print('   rust   ' + ' | '.join(sorted(b)))
+            print('   native ' + ' | '.join(a))
+            print('   rust   ' + ' | '.join(b))
     total = sum(len(v) for v in groups.values())
     skipped = sum(len(v) for v in errors.values())
     print(f'{len(all_cases) - total - skipped}/{len(all_cases) - skipped} cases match ({skipped} oracle errors; '

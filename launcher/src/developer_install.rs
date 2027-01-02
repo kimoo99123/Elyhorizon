@@ -17,6 +17,10 @@ pub fn uses_developer(version: &str) -> bool {
 }
 
 pub fn label(version: &str) -> Option<String> {
+    // The app's own game, not one of the player's making.
+    if cfg!(target_os = "android") {
+        return None;
+    }
     uses_developer(version).then(|| {
         let base = crate::native_mods::about(version)
             .map(|a| a.base)
@@ -59,6 +63,29 @@ pub(crate) fn revision_in(directory: &Path) -> Result<String, String> {
         return Err(tr("Invalid developer build revision.").into());
     }
     Ok(record.revision)
+}
+
+/// The committed-source snapshot (`developer-source.tar`) of an installed developer build made at
+/// `revision`: no releases list pins a developer commit, so a native build's mixins read this.
+pub(crate) fn source_snapshot(revision: &str) -> Option<std::path::PathBuf> {
+    // It comes with the mod kit.
+    #[cfg(target_os = "android")]
+    let _ = crate::android::kit();
+    source_snapshot_in(&backend::version_dir(""), revision)
+}
+
+fn source_snapshot_in(versions: &Path, revision: &str) -> Option<std::path::PathBuf> {
+    fs::read_dir(versions)
+        .ok()?
+        .flatten()
+        .filter(|entry| is_developer(&entry.file_name().to_string_lossy()))
+        .map(|entry| entry.path())
+        .find(|dir| {
+            dir.join(backend::COMPLETE).is_file()
+                && revision_in(dir).is_ok_and(|found| found == revision)
+        })
+        .map(|dir| dir.join("developer-source.tar"))
+        .filter(|tar| tar.is_file())
 }
 
 // Do not follow symlinks: only the regular files the packager produced are installable.
@@ -229,6 +256,34 @@ mod tests {
         hash.finalize().to_vec()
     }
     #[test]
+    fn a_developer_install_offers_the_snapshot_of_its_own_revision() {
+        let versions = tempfile::tempdir().unwrap();
+        let revision = "1c0926e9ff56000000000000000000000000abcd";
+        let install = |tag: &str, revision: &str, complete: bool| {
+            let dir = versions.path().join(tag);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("developer.json"),
+                serde_json::json!({ "revision": revision }).to_string(),
+            )
+            .unwrap();
+            fs::write(dir.join("developer-source.tar"), "tar").unwrap();
+            if complete {
+                fs::write(dir.join(backend::COMPLETE), "").unwrap();
+            }
+            dir
+        };
+        install("developer-other", &"b".repeat(40), true);
+        install("developer-unfinished", revision, false);
+        assert_eq!(source_snapshot_in(versions.path(), revision), None);
+        let ours = install("developer-ours", revision, true);
+        assert_eq!(
+            source_snapshot_in(versions.path(), revision),
+            Some(ours.join("developer-source.tar"))
+        );
+        assert_eq!(source_snapshot_in(versions.path(), &"c".repeat(40)), None);
+    }
+    #[test]
     fn dirty_tracked_checkout_is_refused_but_local_commit_is_snapshotted() {
         let folder = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| {
@@ -276,23 +331,8 @@ mod tests {
         fs::write(checkout.join("exporters/manifest.json"), "{}").unwrap();
         let bin = folder.path().join("bin");
         fs::create_dir(&bin).unwrap();
-        let magic: &[u8] = if cfg!(windows) {
-            b"MZ"
-        } else if cfg!(target_os = "macos") {
-            &[0xcf, 0xfa, 0xed, 0xfe]
-        } else {
-            b"ELF"
-        };
         let program = bin.join(backend::CLIENT);
-        fs::write(
-            &program,
-            [
-                magic,
-                &horizon_platform::mod_package::game_identity::MARK[..],
-            ]
-            .concat(),
-        )
-        .unwrap();
+        fs::write(&program, crate::test_support::game_program::program(b"")).unwrap();
         for name in companions {
             fs::write(
                 bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)),

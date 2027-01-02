@@ -1,16 +1,21 @@
 //! Effective mob armor and toughness at the damage boundary.
-use super::Mob;
+pub(super) mod absorption;
+mod maps;
 use super::finalize::{self, Attr};
+use super::{Mob, Species};
 use horizon_world::attribute_map::ValueKind;
 use horizon_world::attributes::entity::{Catalog, EntityAttributes};
 use horizon_world::attributes::{Instance, Observer};
+pub use maps::{
+    ATTRIBUTES, ensure_map, ensure_pending, equipment_changed, load, load_live, restore_operations,
+};
 use std::convert::Infallible;
 use std::sync::Arc;
 
 /// Restore saved shulker armor at admission and after invalidating writes,
 /// before damage can read it without an attribute query or equipment tick.
 pub fn prepare(mob: &Mob, catalog: &Arc<Catalog>) {
-    if mob.species() == super::Species::Shulker {
+    if mob.species() == Species::Shulker {
         mob.extra
             .live
             .read(
@@ -62,6 +67,13 @@ fn effective_live(
     base: f64,
     bonus: f64,
 ) -> Option<f64> {
+    // With nothing to add and nothing to recompute the answer is read in place: no key, no lookup by it and no
+    // copy of the instance. Every mob is asked for its waypoint range on every tick.
+    if bonus == 0.0
+        && let Some(value) = live.clean_value_of(name)
+    {
+        return Some(value);
+    }
     let key = live.key(name)?;
     if let Some(handle) = live.lookup(Some(&key))
         && let Ok(source) = live.instance(&handle)
@@ -105,8 +117,24 @@ pub fn values(mob: &Mob) -> (f32, f32) {
     let map = mob.extra.armor_attributes.as_deref();
     let armor_base =
         finalize::base_value_with(mob, Attr::Armor, || Some(f64::from(mob.kind.armor)));
-    let armor = effective(map, "minecraft:armor", armor_base, 0.0)
-        .unwrap_or_else(|| mob.kind.attribute_bounds.sanitize(Attr::Armor, armor_base));
+    // Whether the store took an armor entry (a base or a modifier): its
+    // base as loaded or written, with its modifiers
+    // (`AttributeInstance.value`). A mob whose store never took one answers
+    // from its map or the type's armor field, as before.
+    let modelled_armor = mob.extra.attributes.as_deref().is_some_and(|s| {
+        s.bases.iter().any(|(a, _)| *a == Attr::Armor)
+            || s.modifiers.iter().any(|x| x.attr == Attr::Armor)
+            || s.transient.iter().any(|x| x.attr == Attr::Armor)
+    });
+    // Construction and species-specific changes (a cube's size, a shulker's
+    // cover) also write the store directly. A sulfur cube's armor stays on
+    // its own map.
+    let armor = if modelled_armor && mob.species() != Species::SulfurCube {
+        finalize::value(mob, Attr::Armor)
+    } else {
+        effective(map, "minecraft:armor", armor_base, 0.0)
+            .unwrap_or_else(|| mob.kind.attribute_bounds.sanitize(Attr::Armor, armor_base))
+    };
     // Without a map, the type's own toughness: its row's value, which nothing
     // writes past the bounds.
     let toughness_base = f64::from(mob.kind.armor_toughness);
@@ -115,39 +143,9 @@ pub fn values(mob: &Mob) -> (f32, f32) {
     (armor.floor() as i32 as f32, toughness as f32)
 }
 
-/// Absorption's `max_absorption` modifier (`MobEffects.ABSORPTION`:
-/// +4 per level, `ADD_VALUE`) for the effects a mob has.
-pub fn absorption_bonus(effects: &[super::StoredEffect]) -> f64 {
-    effects
-        .iter()
-        .find(|e| e.id == "minecraft:absorption")
-        .map_or(0.0, |e| 4.0 * f64::from(e.amplifier + 1))
-}
-/// `getMaxAbsorption` from a mob's attribute map (its base and explicit
-/// modifiers, `/attribute` keeps them there) and the Absorption effect's
-/// `ADD_VALUE` modifier. `AttributeInstance.calculateValue` sums `ADD_VALUE`
-/// into the base before the multiplying operations, so the effect counts in
-/// that phase; the stored base and modifiers are not changed.
-/// None for a catalog without the attribute.
-pub fn max_absorption_of(map: &EntityAttributes, default: f64, bonus: f64) -> Option<f64> {
-    effective(Some(map), "minecraft:max_absorption", default, bonus)
-}
-/// A mob's `getMaxAbsorption` (see [`max_absorption_of`]).
+/// A mob's effective maximum absorption, including active modifiers.
 pub fn max_absorption(mob: &Mob) -> f32 {
-    let default = mob
-        .kind
-        .attributes
-        .get("minecraft:max_absorption")
-        .copied()
-        .unwrap_or(0.0);
-    let bonus = absorption_bonus(&mob.extra.effects);
-    let map = mob.extra.armor_attributes.as_deref();
-    map.and_then(|map| max_absorption_of(map, default, bonus))
-        .unwrap_or_else(|| {
-            mob.kind
-                .attribute_bounds
-                .sanitize_max_absorption(default + bonus)
-        }) as f32
+    absorption::maximum(mob)
 }
 
 /// Jump Boost's `safe_fall_distance` modifier (`MobEffects.JUMP_BOOST`:
@@ -197,6 +195,59 @@ pub fn safe_fall_distance(mob: &Mob) -> f64 {
     (default + bonus).clamp(-1024.0, 1024.0)
 }
 
+/// A mob's effective `minecraft:waypoint_transmit_range`
+/// (`LivingEntity.getAttributeValue`): its live attribute map first when
+/// built (or built by this read when its loaded entries name the attribute),
+/// then a save's or spawn-time `armor_attributes` map, then the type
+/// default (0 for every kind but players). Effect modifiers are not read
+/// here (mobs keep few); the locator bar skips an invisible mob itself.
+pub fn waypoint_transmit_range(mob: &Mob, catalog: &Arc<Catalog>) -> f64 {
+    let default = mob
+        .kind
+        .attributes
+        .get("minecraft:waypoint_transmit_range")
+        .copied()
+        .unwrap_or(0.0);
+    // A loaded entry naming this attribute that no read has built yet: the
+    // read builds the map it keeps (as `Mob::live_attribute` does), instead
+    // of falling back to the type default.
+    if mob.extra.live.built().is_none()
+        && mob
+            .extra
+            .live
+            .unbuilt_names("minecraft:waypoint_transmit_range")
+    {
+        let _ = mob.extra.live.read(
+            catalog,
+            &mob.kind.id,
+            "minecraft:waypoint_transmit_range",
+            ValueKind::Computed,
+            || {
+                crate::entity_nbt::attribute_entries(mob)
+                    .into_iter()
+                    .map(|(_, entry)| entry)
+                    .collect()
+            },
+        );
+    }
+    if let Some(value) =
+        mob.extra.live.built().and_then(|live| {
+            effective_live(live, "minecraft:waypoint_transmit_range", default, 0.0)
+        })
+    {
+        return value;
+    }
+    if let Some(value) = mob
+        .extra
+        .armor_attributes
+        .as_deref()
+        .and_then(|map| effective(Some(map), "minecraft:waypoint_transmit_range", default, 0.0))
+    {
+        return value;
+    }
+    default
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +292,26 @@ mod tests {
         mob.attrs.max_health = 1000.0;
         mob.health = 1000.0;
         (mob, catalog)
+    }
+
+    #[test]
+    fn only_a_world_load_clamps_a_base_before_applying_modifiers() {
+        let mut tag = horizon_core::nbt::parse_snbt(
+            r#"{attributes:[{id:"minecraft:armor_toughness",base:-2d,modifiers:[
+                {id:"test:bonus",amount:4d,operation:"add_value"}]}]}"#,
+        )
+        .unwrap()
+        .0;
+        let (mut mob, catalog) = pig(0.0, 0.0);
+        load_live(&mut mob, &catalog, &mut tag.clone());
+        assert_eq!(values(&mob), (0.0, 2.0));
+        mob.extra.live.invalidate();
+        restore_operations(&mut mob);
+        assert_eq!(values(&mob), (0.0, 2.0));
+
+        let (mut from_disk, catalog) = pig(0.0, 0.0);
+        load(&mut from_disk, &catalog, &mut tag);
+        assert_eq!(values(&from_disk), (0.0, 4.0));
     }
 
     #[test]
@@ -304,6 +375,32 @@ mod tests {
         assert_eq!(values(&mob), (7.0, 2.0));
         assert!(mob.extra.live.built().is_none());
     }
+    /// A mob whose store holds armor (a written base and a permanent
+    /// modifier) answers the store even when its command map holds the
+    /// written base alone: a base write mirrors to the store and
+    /// invalidates the live map, and until a read rebuilds it a hit must
+    /// still meet base + modifier, with nothing worn.
+    #[test]
+    fn stored_armor_answers_over_the_command_map_without_a_live_map() {
+        let (mut mob, catalog) = pig(0.0, 8.0);
+        mob.extra.live.invalidate();
+        finalize::set_base(&mut mob, Attr::Armor, 10.0);
+        finalize::add_modifier(
+            &mut mob,
+            Attr::Armor,
+            "test:plate",
+            2.0,
+            finalize::Op::AddValue,
+        );
+        let mut attrs = catalog.create("minecraft:pig").unwrap();
+        let key = catalog.id("minecraft:armor").unwrap();
+        attrs.edit(key, |value, observer| {
+            value.set_base_value(10.0, observer).unwrap();
+        });
+        mob.extra.armor_attributes = Some(Box::new(attrs));
+        assert!(mob.extra.live.built().is_none());
+        assert_eq!(values(&mob).0, 12.0);
+    }
     /// The effect bonus counted in the `ADD_VALUE` phase gives what an
     /// `Instance` carrying it as one more `ADD_VALUE` modifier gives, under
     /// the multiplying operations and the range clamp (the cases the pinned
@@ -354,18 +451,26 @@ mod tests {
                     &mut Calculation,
                 )
                 .unwrap();
-            let got = max_absorption_of(&map, 0.0, bonus).unwrap();
+            let (mut mob, _) = pig(0.0, 0.0);
+            mob.extra.live.invalidate();
+            let before = map.value(key).unwrap();
+            mob.extra.armor_attributes = Some(Box::new(map));
+            mob.add_effect("absorption", 600, (bonus / 4.0) as i32 - 1);
+            let got = f64::from(max_absorption(&mob));
             assert_eq!(got, with_effect.value(), "base {base}");
             assert_eq!(got, java, "base {base}: the pinned Java value");
             assert_eq!(
-                map.base_value(key).unwrap(),
+                mob.extra
+                    .armor_attributes
+                    .as_ref()
+                    .unwrap()
+                    .base_value(key)
+                    .unwrap(),
                 base,
                 "the stored base is unchanged"
             );
-            assert_eq!(
-                max_absorption_of(&map, 0.0, 0.0).unwrap(),
-                map.value(key).unwrap()
-            );
+            mob.retain_effects(|_| false);
+            assert_eq!(f64::from(max_absorption(&mob)), before);
         }
         // No map yet: the type default with the bonus, in the bounds its
         // type took from the catalog.

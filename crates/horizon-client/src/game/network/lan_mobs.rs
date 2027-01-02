@@ -1,8 +1,11 @@
-//! Mobs and the guests of an open world. The mob code sees one player
-//! (`MobWorld.player`, `Who::Player`); with guests on, each mob sees the
-//! player vanilla's `Level.getNearestPlayer` would give it, and keeps the
-//! guest it targets until it lets go. What it then does to `Who::Player`
-//! (hits, pushes, fire, its projectiles) runs with that guest swapped in.
+//! Mobs and the guests of an open world. A mob's tick starts with one player
+//! as its own (`MobWorld.player`, `Who::Player`): the player it is bound to,
+//! or the nearest. With guests on, the tick also sees every player of the
+//! level (`mobs/level_players.rs`), as vanilla's goals scan `Level.players()`,
+//! and a goal that picks another one makes them the tick's player; the mob
+//! keeps the guest it targets until it lets go. What it then does to
+//! `Who::Player` (hits, pushes, fire, its projectiles) runs with that guest
+//! swapped in.
 use super::Game;
 use horizon_client::{
     mobs::{Mob, MobEvent, PlayerView, Species, Who},
@@ -23,13 +26,29 @@ pub(super) type GuestViews = Vec<(u32, PlayerView)>;
 /// (`LivingEntity.getLastHurtByMob`), or an angry golem, keeps that guest while
 /// they are still a valid target; otherwise it sees the nearest player
 /// (`TargetingConditions`: alive, neither creative nor spectator), or the
-/// nearest one that is not a spectator if none qualifies.
+/// nearest one that is not a spectator if none qualifies. A player a goal
+/// picked (`MobWorld::see_player`) stays while its hold lasts.
+///
+/// The second value: the mob is bound to that player (an owner, a holder, an
+/// attacker), so its goals don't pick another one.
 pub(super) fn player_for(
     m: &Mob,
     host: Option<&PlayerView>,
     guests: &GuestViews,
     bound: Option<u32>,
-) -> Option<u32> {
+) -> (Option<u32>, bool) {
+    // Warden.hurtServer reacts even to a hit refused by the cooldown.
+    // Bind its actual player before the queued reaction reads Who::Player.
+    if let Some(warden) = &m.extra.warden {
+        for uuid in warden.hurt_players() {
+            if host.is_some_and(|v| v.uuid == uuid) {
+                return (None, true);
+            }
+            if let Some((conn, _)) = guests.iter().find(|(_, v)| v.uuid == uuid) {
+                return (Some(*conn), true);
+            }
+        }
+    }
     // A tame cat reads its owner wherever they are while they sleep, or just
     // woke up (`CatRelaxOnOwnerGoal` uses `getOwner`, not the nearest player).
     if m.species() == Species::Cat
@@ -38,19 +57,41 @@ pub(super) fn player_for(
     {
         let asleep = |v: &PlayerView| v.uuid == owner && (v.sleeping || v.sleep_timer > 0);
         if host.is_some_and(asleep) {
-            return None;
+            return (None, true);
         }
         if let Some((conn, _)) = guests.iter().find(|(_, v)| asleep(v)) {
-            return Some(*conn);
+            return (Some(*conn), true);
         }
     }
-    // An iron golem's anger is for the player who hit it (`NeutralMob` keeps
-    // the angry-at UUID), and outlasts the 100 ticks of `getLastHurtByMob`:
-    // while it lasts, the golem keeps that player, not whoever is nearest.
-    let angry = m.species() == Species::IronGolem && m.extra.angry_at == Some(Who::Player);
-    let targeting = m.ai.target == Some(Who::Player)
-        || angry
-        || m.ai.last_hurt_by == Some(Who::Player) && m.age as i32 - m.ai.last_hurt_by_time <= 100;
+    // Neutral mob anger (`NeutralMob` keeps the angry-at UUID) outlasts the
+    // 100 ticks of `getLastHurtByMob`: while it lasts, the mob keeps that
+    // player, not whoever is nearest.
+    let fighting = fights_player(m);
+    let hurt = m.ai.last_hurt_by == Some(Who::Player)
+        && (m.age as i32).wrapping_sub(m.ai.last_hurt_by_time) <= 100;
+    // The player who hit it last may not be the one it fought until now
+    // (`HurtByTargetGoal` keeps its target): with that one gone, it is theirs.
+    if hurt
+        && !fighting
+        && let Some(uuid) = m.ai.last_hurt_by_uuid
+        && let Some((conn, _)) = guests.iter().find(|(_, v)| v.uuid == uuid)
+    {
+        return (Some(*conn), true);
+    }
+    let targeting = fighting || hurt;
+    // Keep an absent guest's slot empty until the goals release it. A new
+    // connection can take that slot only for the same UUID. An explicit
+    // rebind (e.g. another player hitting the mob) supersedes this memory.
+    if targeting && let Some(conn) = bound {
+        if let Some((old, uuid)) = m.ai.guest_identity
+            && old == conn
+            && !guests.iter().any(|(id, _)| *id == conn)
+            && let Some((new, _)) = guests.iter().find(|(_, v)| v.uuid == uuid)
+        {
+            return (Some(*new), true);
+        }
+        return (Some(conn), true);
+    }
     // A tame wolf, cat or parrot sees its owner (`TamableAnimal.getOwner`), while they
     // are in play, whoever is nearer. Not while it targets or was just hurt by
     // a player: then `Who::Player` is that attacker, whoever it is, and the
@@ -61,10 +102,10 @@ pub(super) fn player_for(
         && let Some(owner) = m.extra.owner
     {
         if host.is_some_and(|v| v.alive && v.uuid == owner) {
-            return None;
+            return (None, true);
         }
         if let Some((conn, _)) = guests.iter().find(|(_, v)| v.alive && v.uuid == owner) {
-            return Some(*conn);
+            return (Some(*conn), true);
         }
     }
     // A mob on a player's lead follows and measures its rope against the
@@ -73,37 +114,126 @@ pub(super) fn player_for(
         && let Some(holder) = m.extra.leash_player
     {
         if host.is_some_and(|v| v.uuid == holder) {
-            return None;
+            return (None, true);
         }
         if let Some((conn, _)) = guests.iter().find(|(_, v)| v.uuid == holder) {
-            return Some(*conn);
+            return (Some(*conn), true);
+        }
+    }
+    // A warden or allay with a vibration on its way sees the player it came
+    // from, not the nearest: the info names that one player by UUID
+    // (`source_uuid`, a guest boat driver's splash included, or the
+    // projectile owner's), and what it does when the vibration arrives —
+    // the warden's anger above all — reads the player this tick sees. Seeing
+    // a nearer guest would put that anger on the wrong player. A player
+    // vibration with no UUID is the window player's own (a guest's context
+    // always names its guest), so the host is seen, not the nearest guest.
+    if let Some(player) = vibration_player(m) {
+        match player {
+            VibrationPlayer::Host => return (None, true),
+            VibrationPlayer::Named(uuid) => {
+                if host.is_some_and(|v| v.uuid == uuid) {
+                    return (None, true);
+                }
+                if let Some((conn, _)) = guests.iter().find(|(_, v)| v.uuid == uuid) {
+                    return (Some(*conn), true);
+                }
+            }
         }
     }
     let aimed = m.ai.target == Some(Who::Player);
-    choose(m.position, targeting, aimed, host, guests, bound)
+    let held = m.ai.player_hold > m.age as i32;
+    choose(m.position, targeting, aimed, held, host, guests, bound)
+}
+
+/// Whether `Who::Player` is in the mob's target or its anger.
+fn fights_player(m: &Mob) -> bool {
+    m.ai.target == Some(Who::Player)
+        || m.extra.angry_at == Some(Who::Player)
+        || (m.extra.anger > 0 && m.extra.piglin.angry_at == Some(Who::Player))
+        || (m.species() == Species::Bee
+            && horizon_client::mobs::bee::get(m).and_then(|b| b.angry_at) == Some(Who::Player))
+}
+
+/// The player a mob's pending vibration names: the source player, or the
+/// player who shot the projectile (`owner`) — by the UUID its info saved
+/// when the event was posted, or the window player when it saved none (a
+/// guest's context always carries its UUID, the window player's never
+/// does). A loaded vibration's info has no live source or owner, so a
+/// `None` source or owner with a UUID counts too (a mob's UUID names no
+/// player view and falls through). `None` when no vibration is travelling
+/// or waiting, or it names no player.
+fn vibration_player(m: &Mob) -> Option<VibrationPlayer> {
+    let data = match (&m.extra.warden, &m.extra.allay) {
+        (Some(w), _) => Some(&w.vibration),
+        (_, Some(a)) => Some(&a.vibration),
+        _ => None,
+    }?;
+    let pending = [data.current, data.selector.current.map(|(info, _)| info)];
+    for info in pending.into_iter().flatten() {
+        if (info.source == Some(Who::Player.into()) || info.source.is_none())
+            && let Some(uuid) = info.source_uuid
+        {
+            return Some(VibrationPlayer::Named(uuid));
+        }
+        if (info.owner == Some(Who::Player) || info.owner.is_none())
+            && let Some(uuid) = info.owner_uuid
+        {
+            return Some(VibrationPlayer::Named(uuid));
+        }
+        if info.source == Some(Who::Player.into()) || info.owner == Some(Who::Player) {
+            return Some(VibrationPlayer::Host);
+        }
+    }
+    None
+}
+
+/// [`vibration_player`]'s answer: the window player, or the named player by
+/// the UUID its info saved.
+enum VibrationPlayer {
+    Host,
+    Named([i32; 4]),
 }
 
 fn choose(
     at: Vec3,
     targeting: bool,
     aimed: bool,
+    held: bool,
     host: Option<&PlayerView>,
     guests: &GuestViews,
     bound: Option<u32>,
-) -> Option<u32> {
-    let targetable = |v: &PlayerView| v.alive && !v.creative && !v.spectator;
+) -> (Option<u32>, bool) {
+    let targetable = |v: &PlayerView| v.alive && !v.creative && !v.spectator && !v.hidden;
     if aimed {
         match bound {
-            Some(conn) if guests.iter().any(|(c, _)| *c == conn) => return Some(conn),
-            None if host.is_some() => return None,
+            Some(conn) if guests.iter().any(|(c, _)| *c == conn) => return (Some(conn), true),
+            None if host.is_some() => return (None, true),
             _ => {}
         }
     }
-    if targeting
-        && let Some(conn) = bound
-        && guests.iter().any(|(c, v)| *c == conn && targetable(v))
-    {
-        return Some(conn);
+    if targeting {
+        // Keep a hidden bound player while pending retaliation/anger state
+        // remains so `Who::Player` does not rebind to an innocent bystander.
+        let keep = |v: &PlayerView| targetable(v) || v.hidden;
+        match bound {
+            Some(conn) if guests.iter().any(|(c, v)| *c == conn && keep(v)) => {
+                return (Some(conn), true);
+            }
+            None if host.is_some_and(keep) => return (None, true),
+            _ => {}
+        }
+    }
+    // A goal's or sensor's pick, while its hold lasts and the player is in play.
+    if held {
+        let in_play = |v: &PlayerView| v.alive && !v.spectator;
+        match bound {
+            Some(conn) if guests.iter().any(|(c, v)| *c == conn && in_play(v)) => {
+                return (Some(conn), false);
+            }
+            None if host.is_some_and(in_play) => return (None, false),
+            _ => {}
+        }
     }
     let d = |v: &PlayerView| at.distance_squared(v.position);
     let nearest = |ok: &dyn Fn(&PlayerView) -> bool| {
@@ -115,9 +245,10 @@ fn choose(
         }
         best
     };
-    nearest(&targetable)
-        .or_else(|| nearest(&|v: &PlayerView| v.alive && !v.spectator))
-        .and_then(|(conn, _)| conn)
+    let conn = nearest(&targetable)
+        .or_else(|| nearest(&|v: &PlayerView| v.alive && !v.spectator && !v.hidden))
+        .and_then(|(conn, _)| conn);
+    (conn, false)
 }
 
 /// The events of a mob's tick that act on the player it sees.
@@ -148,11 +279,23 @@ pub(super) fn acts_on_player(e: &MobEvent) -> bool {
                 target: Who::Player,
                 ..
             }
+            | MobEvent::RememberHurtTarget {
+                target: Who::Player,
+                ..
+            }
             | MobEvent::StabDismount {
                 target: Who::Player,
             }
             | MobEvent::Ignite(Who::Player, _)
             | MobEvent::IgniteIfHit(Who::Player, _)
+            | MobEvent::MaceHurtEnemyIfHit {
+                target: Who::Player,
+                ..
+            }
+            | MobEvent::PostPiercingAttack {
+                player_target: true,
+                ..
+            }
             | MobEvent::IronGolemHit {
                 target: Who::Player,
                 ..
@@ -167,12 +310,12 @@ pub(super) fn acts_on_player(e: &MobEvent) -> bool {
 /// them. Their last attacker and last victim stay: a tamed wolf defends and
 /// helps whoever owns it (`OwnerHurtByTargetGoal`, `OwnerHurtTargetGoal`), and
 /// the window's own player is a guest of its server thread.
-fn guest_view(mut v: PlayerView, uuid: u128, moved: [f64; 3]) -> PlayerView {
-    v.hero = false;
+fn guest_view(mut v: PlayerView, uuid: u128, moved: [f64; 3], hidden: bool) -> PlayerView {
     v.velocity = Vec3::new(moved[0], moved[1], moved[2]);
     v.uuid = horizon_client::lan::playerdata::uuid_ints(uuid);
     v.allies = Default::default();
     v.remote = true;
+    v.hidden = hidden;
     v
 }
 
@@ -183,20 +326,52 @@ impl Game<'_> {
         let Some(host) = self.lan.as_ref() else {
             return Vec::new();
         };
-        let conns: Vec<(u32, u128, [f64; 3])> = host
+        let conns: Vec<(u32, u128, [f64; 3], bool)> = host
             .hub
             .guests
             .iter()
             .filter(|g| host.hub.here(g) && g.loaded && !g.dead && !g.is_fake())
             .map(|g| {
                 let moved = [0, 1, 2].map(|k| g.position[k] - g.previous_position[k]);
-                (g.conn, g.uuid, moved)
+                let hidden = host.hub.hidden.contains_key(&g.uuid);
+                (g.conn, g.uuid, moved, hidden)
             })
             .collect();
+        // The host's identity, for the views below: while a guest is swapped
+        // in, the host is in neither the body in place nor the guest list,
+        // so a hurt record naming the host by entity id resolves through
+        // `guest_view_host` (`hurt_mob_who`).
+        let host_identity = if self.lan_acting_uuid.is_none() && !self.lan_acting_fake {
+            match (self.level.player_uuid, self.player.as_ref()) {
+                (Some(uuid), Some(p)) => u32::try_from(p.entity_id).ok().map(|id| (uuid, id)),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let mut views = Vec::new();
-        for (conn, uuid, moved) in conns {
-            if let Some(Some(v)) = self.guest_player_view(conn, Self::player_view) {
-                views.push((conn, guest_view(v, uuid, moved)));
+        for (conn, uuid, moved, hidden) in conns {
+            let previous_host = self.guest_view_host;
+            self.guest_view_host = host_identity;
+            let view = self.guest_player_view(conn, Self::player_view);
+            self.guest_view_host = previous_host;
+            if let Some(Some(v)) = view {
+                let mut v = guest_view(v, uuid, moved, hidden);
+                // The light guest view reads the acting player's team; name
+                // the guest's own, as `player_may_harm` asks it, so a pet's
+                // `canHarmPlayer` sees the guest owner's team.
+                if let Some(name) = self
+                    .lan
+                    .as_ref()
+                    .and_then(|host| host.hub.guest(conn))
+                    .map(|g| g.name.clone())
+                {
+                    v.team =
+                        self.score.board.players_team(&name).map(|t| {
+                            (std::sync::Arc::from(t.name.as_str()), t.allow_friendly_fire)
+                        });
+                }
+                views.push((conn, v));
             }
         }
         views
@@ -249,6 +424,7 @@ impl Game<'_> {
             std::mem::swap(&mut self.inventory, &mut g.inventory);
             std::mem::swap(&mut self.armor, &mut g.armor);
             std::mem::swap(&mut self.offhand, &mut g.offhand);
+            std::mem::swap(&mut self.equipment, &mut g.equipment);
             std::mem::swap(&mut self.potions.effects, &mut g.effects);
             (Some(*motion), g.name.clone(), g.uuid)
         });
@@ -269,7 +445,7 @@ impl Game<'_> {
             m.flying = g.abilities.flying;
             m.flying_speed = g.abilities.flying_speed;
             m.fall_flying = g.fall_flying;
-            m.client_loaded = g.client_loaded();
+            m.client_loaded = g.client_loaded() && !g.restart_protected();
             m.collision_exclusions.clone_from(&g.collision_exclusions);
         }
         let (position_yaw, selected) = ((g.yaw, g.pitch), g.selected);
@@ -296,6 +472,7 @@ impl Game<'_> {
             self.lan_acting_name.replace(name),
             self.lan_acting_uuid.replace(uuid),
             std::mem::replace(&mut self.lan_acting_fake, false),
+            std::mem::replace(&mut self.lan_acting_virtual_operator, false),
         );
         // The view can call a native armor hook. Restore both players before unwinding.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| view(self)));
@@ -304,6 +481,7 @@ impl Game<'_> {
             self.lan_acting_name,
             self.lan_acting_uuid,
             self.lan_acting_fake,
+            self.lan_acting_virtual_operator,
         ) = acting;
         self.sleep_timer = sleep_timer;
         self.sleeping = sleeping;
@@ -320,6 +498,7 @@ impl Game<'_> {
             std::mem::swap(&mut self.inventory, &mut g.inventory);
             std::mem::swap(&mut self.armor, &mut g.armor);
             std::mem::swap(&mut self.offhand, &mut g.offhand);
+            std::mem::swap(&mut self.equipment, &mut g.equipment);
             std::mem::swap(&mut self.potions.effects, &mut g.effects);
             let mut m = body.take().expect("the guest's body");
             // What a turn's leave leaves in the stored body: the sprint is the record's.
@@ -362,6 +541,23 @@ impl Game<'_> {
         Some((uuid, id))
     }
 
+    /// The entity id of the guest whose saved UUID `uuid` is: the concrete
+    /// player a game event names by UUID (`GameEvent.Context`'s source for a
+    /// guest driver) while nobody is acting, so a `VanillaGameEvent` hook
+    /// still hears who caused it. A fake guest names none, as
+    /// [`Self::guest_identity`] does.
+    pub(in crate::game) fn guest_entity_by_uuid(&self, uuid: [i32; 4]) -> Option<u32> {
+        let host = self.lan.as_ref()?;
+        for g in host.hub.guests.iter() {
+            if let Some((u, id)) = self.guest_identity(g.conn)
+                && u == uuid
+            {
+                return Some(id);
+            }
+        }
+        None
+    }
+
     /// Runs `f` as each guest in play here, for what strikes every player in
     /// an area (`Level.getEntities`), not only the window's own.
     pub(super) fn each_guest_hit(&mut self, f: impl FnMut(&mut Self)) {
@@ -388,6 +584,84 @@ impl Game<'_> {
         for conn in conns {
             self.guest_hit_by(conn, &mut f);
         }
+    }
+
+    /// The mob now answers to the player who hit it (`None`: the host). One
+    /// whose target goals choose (`HurtByTargetGoal`) keeps the guest it fights:
+    /// that goal turns it to its attacker, or not. A brain reacts to the hit
+    /// itself.
+    pub(super) fn bind_mob_attacker(&mut self, id: u32, conn: Option<u32>) {
+        let Some(host) = self.lan.as_ref() else {
+            return;
+        };
+        if let Some(bound) = host.mob_players.get(&id).copied()
+            && Some(bound) != conn
+            && self.mobs.iter().any(|m| {
+                m.id == id
+                    && horizon_client::mobs::ai::brain_target(m).is_none()
+                    && fights_player(m)
+            })
+        {
+            if host.hub.guest(bound).is_some_and(|g| host.hub.here(g)) {
+                return;
+            }
+            // Gone since the last mob pass: the anger is theirs, not the hitter's.
+            self.release_absent_anger();
+        }
+        if let Some(host) = self.lan.as_mut() {
+            match conn {
+                Some(conn) => host.mob_players.insert(id, conn),
+                None => host.mob_players.remove(&id),
+            };
+        }
+    }
+
+    /// Run a hit as each potential victim when no attacker-side veto is needed.
+    pub(super) fn each_guest_hit_meeting_except(
+        &mut self,
+        area: Aabb,
+        except: Option<u32>,
+        mut f: impl FnMut(&mut Self),
+    ) {
+        for conn in self.guests_meeting_except(area, except) {
+            self.guest_hit_by(conn, &mut f);
+        }
+    }
+
+    /// Guests in hub order whose boxes may meet the area. Always include
+    /// the acting guest, whose current body can differ from its indexed box.
+    pub(super) fn guests_meeting_except(&self, area: Aabb, except: Option<u32>) -> Vec<u32> {
+        let acting = self.lan_acting;
+        let Some(host) = self.lan.as_ref() else {
+            return Vec::new();
+        };
+        let guests = &host.hub.guests;
+        let mut rows: Vec<usize> = Vec::new();
+        guests.each_meeting(area, |i, _| rows.push(i));
+        let acting_row = acting.and_then(|conn| guests.connection_index(conn));
+        if let Some(i) = acting_row {
+            rows.push(i);
+        }
+        rows.sort_unstable();
+        rows.dedup();
+        let enters = |g: &horizon_client::lan::guest::Guest| {
+            host.hub.here(g) && g.loaded && !g.dead && Some(g.conn) != except
+        };
+        let conns: Vec<u32> = rows
+            .into_iter()
+            .map(|i| &guests[i])
+            .filter(|g| enters(g))
+            .map(|g| g.conn)
+            .collect();
+        // A guest left out is one whose box does not meet the area (the acting guest is always in).
+        debug_assert!(
+            guests
+                .iter()
+                .filter(|g| enters(g) && !conns.contains(&g.conn))
+                .all(|g| !g.bounds().intersects(area)),
+            "a guest left out of the area's loop meets it"
+        );
+        conns
     }
 
     /// Mob events aimed at a guest, run as that guest (`guest_hit_by`).
@@ -422,63 +696,144 @@ impl Game<'_> {
     }
 
     /// The guests' boxes for the blocks entities trigger (pressure plates,
-    /// tripwires, detector rails): `Entity.checkInsideBlocks` and
-    /// `Level.getEntities` see every player in the level, but not spectators
-    /// (`Entity.isIgnoringBlockTriggers`).
+    /// tripwires, detector rails) and block-placement obstruction:
+    /// `Entity.checkInsideBlocks`, `Level.getEntities`, and
+    /// `EntityGetter.isUnobstructed` see every non-removed player in the level
+    /// except spectators (`Entity.isIgnoringBlockTriggers`,
+    /// `EntitySelector.NO_SPECTATORS`), including dead players during their 20
+    /// death ticks until `LivingEntity.tickDeath` removes their body.
     pub(super) fn lan_block_trigger_boxes(&self) -> Vec<([f64; 3], [f64; 3])> {
         let Some(host) = self.lan.as_ref() else {
             return Vec::new();
         };
-        host.hub
-            .guests
-            .simulation_iter()
-            .filter(|g| host.hub.here(g) && g.loaded && !g.dead && !g.spectator())
-            .map(|g| {
-                let b = g.bounds();
-                let (lo, hi) = (b.min_position(), b.max_position());
-                ([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z])
-            })
-            .collect()
+        guest_block_trigger_boxes(&host.hub.guests, &host.hub.config.dimension, |uuid| {
+            self.staff_vanished(uuid)
+        })
     }
-    /// The same guests' cast fishing hooks, for `GameLevel::trigger_projectiles`.
-    pub(super) fn lan_hook_triggers(&self, out: &mut Vec<(Aabb, bool)>) {
+    /// Everything `with_level_players` lists from the guests, in one pass over the
+    /// simulation guests instead of one scan per list (a level call's guest lists
+    /// otherwise cost four walks of every guest): the block-trigger boxes, the fire
+    /// feet, the cast hooks and the container-menu positions, each in the guest
+    /// order its own scan produced, with the same filters per list.
+    pub(super) fn lan_level_guests(
+        &self,
+    ) -> (
+        Vec<([f64; 3], [f64; 3])>,
+        Vec<[f64; 3]>,
+        Vec<(Aabb, bool)>,
+        Vec<(i32, i32, i32)>,
+    ) {
         let Some(host) = self.lan.as_ref() else {
-            return;
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         };
-        out.extend(
-            host.hub
-                .guests
-                .simulation_iter()
-                .filter(|g| host.hub.here(g) && g.loaded && !g.dead && !g.spectator())
-                .filter_map(|g| host.play.get(&g.conn)?.hook.as_ref())
-                .map(|hook| (hook.bounds(), hook.applies_block_effects())),
-        );
+        let capacity = host.hub.guests.len();
+        let mut boxes = Vec::with_capacity(capacity);
+        let mut fire = Vec::with_capacity(capacity);
+        let mut hooks = Vec::new();
+        let mut containers = Vec::new();
+        for g in host.hub.guests.simulation_iter() {
+            if self.staff_vanished(g.uuid) {
+                continue;
+            }
+            if !g.dead
+                && !self.lan_guest_swaps.contains(&g.conn)
+                && let Some(hook) = host
+                    .play
+                    .get(&g.conn)
+                    .and_then(|play| super::fishing::hook_in(&play.hook, self.dim))
+            {
+                hooks.push((hook.bounds(), hook.applies_block_effects()));
+            }
+            if !host.hub.here(g) || g.spectator() {
+                continue;
+            }
+            fire.push(g.position);
+            if g.loaded && g.body_present() {
+                let b = guest_bounds(g);
+                let (lo, hi) = (b.min_position(), b.max_position());
+                boxes.push(([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z]));
+            }
+            if let Some(pos) = g.menu.as_ref().and_then(|m| m.pos) {
+                containers.push(pos);
+            }
+        }
+        (boxes, fire, hooks, containers)
     }
-    /// The same guests' feet and whether they stand on the ground, for the
+    /// The same guests' feet, whether they stand on the ground and their ids, for the
     /// blocks that also ask that (`BigDripleafBlock.canEntityTilt`).
-    pub(super) fn lan_guest_feet(&self) -> Vec<([f64; 3], bool)> {
+    pub(super) fn lan_guest_feet(&self) -> Vec<([f64; 3], bool, u32)> {
         let Some(host) = self.lan.as_ref() else {
             return Vec::new();
         };
         host.hub
             .guests
             .iter()
-            .filter(|g| host.hub.here(g) && g.loaded && !g.dead && !g.spectator())
-            .map(|g| (g.position, g.on_ground))
+            .filter(|g| {
+                host.hub.here(g)
+                    && g.loaded
+                    && !g.dead
+                    && !g.spectator()
+                    && !self.staff_vanished(g.uuid)
+            })
+            .map(|g| (g.position, g.on_ground, g.entity_id as u32))
             .collect()
+    }
+
+    /// Omit vanished players before ray intersection, so the projectile continues
+    /// to the first real target instead of stopping at an invulnerable guest.
+    fn projectile_guests(&self) -> impl Iterator<Item = &horizon_client::lan::guest::Guest> {
+        self.lan.iter().flat_map(|host| {
+            host.hub.guests.iter().filter(move |g| {
+                host.hub.here(g)
+                    && g.loaded
+                    && !g.dead
+                    && !g.spectator()
+                    && !host.hub.hidden.contains_key(&g.uuid)
+            })
+        })
     }
 
     /// The guests a projectile can hit, under their entity ids.
     pub(super) fn lan_projectile_targets(&self) -> Vec<(Who, Aabb)> {
-        let Some(host) = self.lan.as_ref() else {
-            return Vec::new();
-        };
-        host.hub
-            .guests
-            .iter()
-            .filter(|g| host.hub.here(g) && g.loaded && !g.dead && !g.spectator())
+        self.projectile_guests()
             .map(|g| (Who::Mob(g.entity_id as u32), guest_bounds(g)))
             .collect()
+    }
+
+    /// Whether `lan_projectile_targets` lists any guest.
+    pub(super) fn lan_has_projectile_targets(&self) -> bool {
+        self.projectile_guests().next().is_some()
+    }
+
+    /// Whether `tick_projectiles_now` gathers the guests' boxes at the first projectile that asks for them
+    /// (`lan_projectile_guest_cells`) instead of before its loop. Nothing in that loop writes a guest (its hits
+    /// are handled after it) unless a mod hears the projectiles' section steps (`entity_section_scope`, the
+    /// loop's only call out), so the boxes are the ones the loop started with. A pass whose projectiles ask for
+    /// no player's box (stuck arrows, projectiles outside the ticking area) gathered every player's box and a
+    /// grid of them for nothing.
+    pub(super) fn lan_projectile_guests_lazy(&self) -> bool {
+        #[cfg(test)]
+        if EAGER_PROJECTILE_GUESTS.get() {
+            return false;
+        }
+        self.entity_section_scope().is_none()
+    }
+
+    /// `targets` followed by the guests' boxes (`lan_projectile_targets`), and their cells: what a projectile
+    /// that meets players is handed from.
+    pub(super) fn lan_projectile_guest_cells(
+        &self,
+        targets: &[(Who, Aabb)],
+    ) -> (
+        Vec<(Who, Aabb)>,
+        horizon_client::projectile_reach::TargetCells,
+    ) {
+        #[cfg(test)]
+        PROJECTILE_GUESTS_GATHERED.set(PROJECTILE_GUESTS_GATHERED.get() + 1);
+        let mut all = targets.to_vec();
+        all.extend(self.lan_projectile_targets());
+        let cells = horizon_client::projectile_reach::TargetCells::new(&all);
+        (all, cells)
     }
 
     /// A projectile that hit a guest: its hit runs as theirs. False when
@@ -508,8 +863,9 @@ impl Game<'_> {
 impl Game<'_> {
     /// Hurt a guest: `f` runs as them, and the knockback it gave reaches
     /// their client. A hurt marks the velocity (Entity.markHurt), which goes
-    /// out once the guest's server copy has travelled (`guest_server_tick`);
-    /// a push with no hurt goes out at once.
+    /// out in the guest's tick with the velocity the hit gave it, before
+    /// that travel decays it (`guest_server_tick`); a push with no hurt
+    /// goes out at once.
     pub(super) fn guest_hit_by<R>(
         &mut self,
         conn: u32,
@@ -573,20 +929,21 @@ pub(super) struct Present {
     pub height: f32,
     pub creative: bool,
     pub spectator: bool,
+    pub adventure: bool,
     pub alive: bool,
     /// Trial Omen, else Bad Omen, among the guest's effects.
     pub omen: Option<horizon_client::mobs::trial_spawner::Omen>,
 }
 
 impl Game<'_> {
-    /// Every guest in the world (`ServerLevel.getPlayers` past the host).
+    /// Guests visible to passive detectors, including vaults, allays and trial spawners.
     pub(super) fn lan_present(&self) -> Vec<Present> {
         let guests = self
             .lan
             .iter()
             .flat_map(|h| h.hub.guests.simulation_iter().filter(|g| h.hub.here(g)));
         guests
-            .filter(|g| g.loaded)
+            .filter(|g| g.loaded && !self.staff_vanished(g.uuid))
             .map(|g| {
                 let [x, y, z] = g.position;
                 // The acting guest's effects are on the game while their turn runs.
@@ -602,6 +959,7 @@ impl Game<'_> {
                     height: g.dimensions().height,
                     creative: g.creative(),
                     spectator: g.spectator(),
+                    adventure: g.game_mode == horizon_core::game_mode::GameMode::Adventure.id(),
                     alive: !g.dead,
                     omen: omen_of(effects),
                 }
@@ -634,224 +992,31 @@ pub(super) fn guest_bounds(g: &horizon_client::lan::guest::Guest) -> Aabb {
     g.bounds()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_guests_view_keeps_who_hurt_them_and_who_they_hurt() {
-        let mut v = view(0.0, false);
-        v.hurt_by = Some((Who::Mob(7), 90));
-        v.last_hurt = Some((Who::Mob(8), 95));
-        let seen = guest_view(v, 5, [1.0, 0.0, 0.0]);
-        assert_eq!(seen.hurt_by, Some((Who::Mob(7), 90)));
-        assert_eq!(seen.last_hurt, Some((Who::Mob(8), 95)));
-        assert!(seen.remote);
-        assert_eq!(seen.velocity, Vec3::new(1.0, 0.0, 0.0));
-    }
-
-    fn view(x: f64, creative: bool) -> PlayerView {
-        PlayerView {
-            position: Vec3::new(x, 64.0, 0.0),
-            bounds: Aabb::new(Vec3::new(x, 64.0, 0.0), Vec3::new(x, 65.8, 0.0)),
-            eye: [x, 65.62, 0.0],
-            alive: true,
-            health: 20.0,
-            invulnerable: false,
-            creative,
-            sneaking: false,
-            swimming: false,
-            look: [0.0; 3],
-            main_hand: None,
-            off_hand: None,
-            head: None,
-            chest: None,
-            legs: None,
-            feet: None,
-            armor_cover: 0.0,
-            invisible: false,
-            spectator: false,
-            on_climbable: false,
-            gold_armor: false,
-            hurt_by: None,
-            last_hurt: None,
-            velocity: Vec3::ZERO,
-            yaw: 0.0,
-            sprinting: false,
-            riding: false,
-            hero: false,
-            effects: Vec::new(),
-            uuid: [0; 4],
-            allies: Default::default(),
-            remote: false,
-            sleeping: false,
-            sleep_timer: 0,
-            passenger: false,
-            riding_vehicle: None,
-            vehicle: None,
-        }
-    }
-
-    const MOB: Vec3 = Vec3::new(0.0, 64.0, 0.0);
-
-    #[test]
-    fn the_nearest_survival_player_is_seen() {
-        let host = view(10.0, false);
-        let guests = vec![(7, view(3.0, false)), (8, view(-5.0, false))];
-        assert_eq!(
-            choose(MOB, false, false, Some(&host), &guests, None),
-            Some(7)
-        );
-        // A creative guest is passed over for the host further away.
-        let guests = vec![(7, view(3.0, true))];
-        assert_eq!(choose(MOB, false, false, Some(&host), &guests, None), None);
-        // Nobody targetable: the nearest one is still seen.
-        let host = view(10.0, true);
-        assert_eq!(
-            choose(MOB, false, false, Some(&host), &guests, None),
-            Some(7)
-        );
-        assert_eq!(choose(MOB, false, false, None, &Vec::new(), None), None);
-    }
-
-    #[test]
-    fn a_targeted_guest_stays_the_target() {
-        let host = view(1.0, false);
-        let guests = vec![(7, view(12.0, false))];
-        assert_eq!(
-            choose(MOB, true, true, Some(&host), &guests, Some(7)),
-            Some(7)
-        );
-        // Gone creative while only recently hurt by them: the mob looks again.
-        let guests = vec![(7, view(12.0, true))];
-        assert_eq!(
-            choose(MOB, true, false, Some(&host), &guests, Some(7)),
-            None
-        );
-        // Without a target the nearest player wins.
-        let guests = vec![(7, view(12.0, false))];
-        assert_eq!(
-            choose(MOB, false, false, Some(&host), &guests, Some(7)),
-            None
-        );
-    }
-
-    /// A mob's target is one player: one that stops being a valid target is
-    /// dropped by the mob's goals, never handed to a farther player.
-    #[test]
-    fn a_target_that_stops_being_valid_is_not_passed_to_another_player() {
-        let guests = vec![(7, view(18.0, false))];
-        for (alive, creative, spectator) in [
-            (false, false, false),
-            (true, true, false),
-            (true, false, true),
-        ] {
-            let mut host = view(2.0, creative);
-            host.alive = alive;
-            host.spectator = spectator;
-            // The host it targets: kept, not swapped for the guest.
-            assert_eq!(choose(MOB, true, true, Some(&host), &guests, None), None);
-            // A targeted guest in the same state: kept too.
-            let mut guest = host.clone();
-            guest.position = Vec3::new(18.0, 64.0, 0.0);
-            let near = view(2.0, false);
-            assert_eq!(
-                choose(MOB, true, true, Some(&near), &vec![(7, guest)], Some(7)),
-                Some(7)
-            );
-        }
-        // A targeted guest who left: the mob looks again.
-        assert_eq!(
-            choose(MOB, true, true, Some(&view(2.0, false)), &guests, Some(9)),
-            None
-        );
-    }
-
-    /// arismoko/horizon#3806 cases 1 to 3: a mob's player target, host or guest, is kept tick
-    /// after tick while it stays valid, however near the other players are,
-    /// and the guests' order or a guest joining changes nothing. Each tick
-    /// feeds the binding back in, as the mob loop does.
-    #[test]
-    fn a_valid_player_target_is_kept_across_ticks_and_guest_changes() {
-        let ticks = |host: &PlayerView, rounds: &[GuestViews], start: Option<u32>| {
-            let mut bound = start;
-            for guests in rounds {
-                bound = choose(MOB, true, true, Some(host), guests, bound);
-                let order: Vec<u32> = guests.iter().map(|g| g.0).collect();
-                assert_eq!(bound, start, "with guests {order:?}");
-            }
-        };
-        let rounds = |a: f64, b: f64| {
-            vec![
-                vec![(7, view(a, false)), (8, view(b, false))],
-                // The same guests in the other order.
-                vec![(8, view(b, false)), (7, view(a, false))],
-                // A third guest joins, nearer than anyone.
-                vec![
-                    (7, view(a, false)),
-                    (9, view(0.5, false)),
-                    (8, view(b, false)),
-                ],
-            ]
-        };
-        // 1. The host it targets, farther than both guests.
-        ticks(&view(20.0, false), &rounds(2.0, 3.0), None);
-        // 2. A guest it targets, farther than the host and the other guest.
-        ticks(&view(2.0, false), &rounds(20.0, 3.0), Some(7));
-    }
-
-    #[test]
-    fn a_leashed_mob_sees_its_holder_even_when_another_player_is_closer() {
-        let Some(mut cow) = mob_of("minecraft:cow") else {
-            return;
-        };
-        let mut holder = view(10.0, true);
-        holder.uuid = [1, 2, 3, 4];
-        let mut nearby = view(1.0, false);
-        nearby.uuid = [5, 6, 7, 8];
-        cow.extra.leash = Some(horizon_client::mobs::leash::Holder::Player);
-        cow.extra.leash_player = Some(holder.uuid);
-        let guests = vec![(7, holder.clone()), (8, nearby.clone())];
-        assert_eq!(player_for(&cow, None, &guests, None), Some(7));
-        assert_eq!(
-            player_for(&cow, Some(&holder), &vec![(8, nearby)], None),
-            None
-        );
-    }
-
-    /// The mob of the prepared resources' type `kind` (None without them).
-    fn mob_of(kind: &str) -> Option<Mob> {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/horizon-client")
-            .join(horizon_core::VANILLA_VERSION);
-        let types = horizon_client::mobs::MobTypes::load(&root).ok()?;
-        let t = std::sync::Arc::new(types.types.get(kind)?.clone());
-        Some(Mob::new(1, t, MOB, 0.0))
-    }
-
-    /// #6781: a golem a guest hit stays angry for 400+ ticks but remembers
-    /// its last attacker for 100. After that it must still see the guest it
-    /// is angry at, not the bystander standing nearer.
-    #[test]
-    fn an_angry_golem_keeps_the_player_who_hit_it() {
-        let Some(mut golem) = mob_of("minecraft:iron_golem") else {
-            return;
-        };
-        golem.age = 500;
-        golem.ai.last_hurt_by = Some(Who::Player);
-        golem.ai.last_hurt_by_time = 100;
-        golem.ai.target = None;
-        golem.extra.anger = 300;
-        golem.extra.angry_at = Some(Who::Player);
-        // The attacker (conn 7) ran off; a bystander (conn 8) is nearer.
-        let guests = vec![(7, view(30.0, false)), (8, view(3.0, false))];
-        assert_eq!(player_for(&golem, None, &guests, Some(7)), Some(7));
-        // Calm again (`stopBeingAngry`): the nearest player is seen.
-        golem.extra.anger = 0;
-        golem.extra.angry_at = None;
-        assert_eq!(player_for(&golem, None, &guests, Some(7)), Some(8));
-    }
+fn guest_block_trigger_boxes(
+    guests: &horizon_client::lan::guest_list::GuestList,
+    dimension: &str,
+    vanished: impl Fn(u128) -> bool,
+) -> Vec<([f64; 3], [f64; 3])> {
+    guests
+        .simulation_iter()
+        .filter(|g| {
+            g.placed_in(dimension)
+                && g.loaded
+                && g.body_present()
+                && !g.spectator()
+                && !vanished(g.uuid)
+        })
+        .map(|g| {
+            let b = g.bounds();
+            let (lo, hi) = (b.min_position(), b.max_position());
+            ([lo.x, lo.y, lo.z], [hi.x, hi.y, hi.z])
+        })
+        .collect()
 }
+
+#[cfg(test)]
+#[path = "lan_mobs/tests.rs"]
+mod tests;
 
 /// A condition of the light view; in a test, one the test has switched off (`SKIP`, a bit a
 /// condition) counts as met, to see which conditions the tests depend on.
@@ -875,6 +1040,13 @@ thread_local! {
     /// Test only: for each view, the connection and whether the light path made it.
     pub(super) static VIEWS: std::cell::RefCell<Vec<(u32, bool)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Test only: set, this thread's projectile passes gather the guests' boxes before their loop (the
+    /// reference the lazy gathering is compared with).
+    pub(in crate::game) static EAGER_PROJECTILE_GUESTS: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    /// Test only: how many times this thread's projectile passes gathered the guests' boxes.
+    pub(in crate::game) static PROJECTILE_GUESTS_GATHERED: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

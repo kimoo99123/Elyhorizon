@@ -1,6 +1,6 @@
-# Native mods
+# Native mods (contract & SDK notes)
 
-Native mod docs live in the modding book: [native mods](modding/src/how-to/native-mods.md), [trait mods, Parts and attachments](modding/src/concepts/parts.md) and the [hook notes](https://github.com/horizon-rust/horizon/tree/main/crates/horizon-mod-vocab/src/hooks).
+For mod authors, start with the modding book: [native mods](modding/src/how-to/native-mods.md), [trait mods, Parts and attachments](modding/src/concepts/parts.md), the [Modding Roadmap](design/mod-api/roadmap.md), and [where the mod API is going](design/mod-api/direction.md). This page holds internal runtime contract notes, prebuilt SDK layout details, and catalog conventions ([hook definitions](https://github.com/horizon-rust/horizon/tree/main/crates/horizon-mod-vocab/src/hooks)) for contributors.
 
 ## Living death version 2
 
@@ -86,7 +86,7 @@ plus the pinned game's `LivingEntity.die`, `LivingEntity.tickDeath` and
 
 ## Prebuilt SDK layout
 
-The v4 prebuilt archive separates target artifacts (`deps/`) from host proc-macro
+The prebuilt archive separates target artifacts (`deps/`) from host proc-macro
 libraries (`host/`). Cargo builds with an explicit `--target <rustc host triple>`,
 so host build dependencies cannot introduce a second metadata variant into the
 target SDK. Only host proc-macro dynamic libraries are shipped, not their host
@@ -98,6 +98,11 @@ Target compilation retains `-C prefer-dynamic` (and `-C rpath` on macOS), while
 Cargo's explicit target keeps those flags off host proc-macros. Multiple versions
 of a target dependency are legitimate: uniqueness is required only when selecting
 a named extern or publishing an internals facade, never across the whole SDK.
+
+On Windows, the prebuilt SDK links the native rendering bridge and its graphics
+dependencies into `horizon_mod_wasm.dll` with the `sdk-render` feature. This keeps
+`horizon_mod_host.dll` below the Windows export limit without adding a runtime
+library. The host still installs the bridge. Wasm guests gain no rendering API.
 
 The client host and its function-replacement patch must use the same copy of
 `mod_vocab`. It owns the section-geometry, block-tint and biome-color resolver

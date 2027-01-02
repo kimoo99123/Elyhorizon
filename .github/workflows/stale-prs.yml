@@ -1,7 +1,8 @@
 name: stale pull requests
-# A pull request that conflicts with main for 4 idle days, or keeps the head a review asked changes of for 7 days,
-# gets the `stale` label and one notice; unchanged 3 days later it is closed (tools/ci/stale_prs.py,
-# docs/release-flow.md "Stale pull requests"). A run started by hand is a dry run unless its box is unticked.
+# A pull request that conflicts with main for 4 idle days, keeps the head a review asked changes of for 7 days, or
+# sits idle as a draft for 7 days, gets the `stale` label and one notice; unchanged 3 days later it is closed
+# (tools/ci/stale_prs.py, docs/release-flow.md "Stale pull requests"). A run started by hand is a dry run unless
+# its box is unticked.
 #
 # On Blacksmith's runners: the token writes pull requests and holds no secret (docs/ci-runners.md). It checks out
 # main's script only and reads the API; no pull request's code runs.
@@ -61,6 +62,7 @@ jobs:
           REPO: ${{ github.repository }}
           CLOSED: ${{ needs.sweep.outputs.closed }}
         run: |
+          set -eo pipefail
           # Cancel only runs belonging to each auto-closed PR and created at or before close, so a same-branch PR
           # targeting another base or a replacement PR opened after close is never touched.
           jq -c '.[]' <<<"$CLOSED" | while read -r item; do
@@ -70,9 +72,9 @@ jobs:
             head_sha=$(jq -r .head <<<"$item")
             closed_at=$(jq -r .closed_at <<<"$item")
             for status in queued in_progress waiting pending requested; do
-              gh api -X GET "repos/$REPO/actions/runs" -f branch="$branch" -f event=pull_request -f status="$status" \
-                -f per_page=100 \
-                --jq --arg repo "$head_repo" --arg sha "$head_sha" --arg closed "$closed_at" --argjson num "$num" '
+              gh api --paginate -X GET "repos/$REPO/actions/runs" -f branch="$branch" -f event=pull_request -f status="$status" \
+                -f per_page=100 |
+                jq -r --arg repo "$head_repo" --arg sha "$head_sha" --arg closed "$closed_at" --argjson num "$num" '
                   .workflow_runs[]
                   | select(.head_repository.full_name == $repo)
                   | select(.created_at <= $closed)

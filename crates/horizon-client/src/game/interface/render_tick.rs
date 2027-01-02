@@ -115,11 +115,22 @@ fn motion_blocking_leaves(
     world.bottom_y()
 }
 /// `Biome.getPrecipitationAt` is rain (not snow) at this position.
-fn rains_at(world: &World, biomes: &Biomes, x: i32, y: i32, z: i32) -> bool {
+fn rains_at(
+    world: &World,
+    biomes: &Biomes,
+    x: i32,
+    y: i32,
+    z: i32,
+    sea_level: i32,
+    snow_start_offset: Option<i32>,
+) -> bool {
     let Some(chunk) = world.chunks.get(&(x >> 4, z >> 4)) else {
         return false;
     };
-    biomes.get(chunk.biome(x, y, z)).snows_at(x, y, z) == Some(false)
+    biomes
+        .get(chunk.biome(x, y, z))
+        .snows_at_with_snow_start_offset(x, y, z, sea_level, snow_start_offset)
+        == Some(false)
 }
 
 impl Game<'_> {
@@ -208,6 +219,7 @@ impl Game<'_> {
                 .darken_amount(self.clock.fraction() as f32),
             boss_world_fog: self.boss_overlay.should_create_world_fog(),
             spectator: self.spectator(),
+            camera_is_local_player: self.camera_is_local_player(),
             fire_resistance: self.potions.effects.get("fire_resistance").is_some()
                 || self.pvp_clear_fluids().0,
             full_water_vision: self.pvp_clear_fluids().1,
@@ -275,16 +287,11 @@ impl Game<'_> {
     }
     /// `FogRenderer.computeFogColor`'s night vision brightenFactor:
     /// `GameRenderer.nightVisionScale`, but not while Darkness is on.
-    fn fog_night_vision(&self) -> f32 {
+    pub(in crate::game) fn fog_night_vision(&self) -> f32 {
         let partial = self.clock.fraction() as f32;
         match self.potions.effects.get("night_vision") {
             Some(e) if self.potions.effects.get("darkness").is_none() => {
-                // MobEffectInstance.endsWithin(200); -1 is infinite.
-                if e.duration < 0 || e.duration > 200 {
-                    1.0
-                } else {
-                    0.7 + ((e.duration as f32 - partial) * std::f32::consts::PI * 0.2).sin() * 0.3
-                }
+                self.night_vision_scale(e.duration, partial)
             }
             _ => 0.0,
         }
@@ -316,6 +323,96 @@ impl Game<'_> {
             && camera.y < horizon
             && self.camera_submersion([camera.x, camera.y, camera.z]) != FogType::Water
     }
+    /// `Hud.extractCameraOverlays`: the `Equippable.cameraOverlay` textures
+    /// of the worn items in `EquipmentSlot.values()` order (MAINHAND,
+    /// OFFHAND, FEET, LEGS, CHEST, HEAD), each only from the slot its
+    /// `equippable` names.
+    fn equipment_overlays(&self) -> Vec<String> {
+        [
+            (self.inventory[self.selected].as_ref(), "mainhand"),
+            (self.offhand.as_ref(), "offhand"),
+            (self.armor[3].as_ref(), "feet"),
+            (self.armor[2].as_ref(), "legs"),
+            (self.armor[1].as_ref(), "chest"),
+            (self.armor[0].as_ref(), "head"),
+        ]
+        .into_iter()
+        .filter_map(|(stack, slot)| {
+            let e = horizon_client::item_sync::equippable(stack?, self.res.items())?;
+            if e.slot != slot {
+                return None;
+            }
+            let overlay = e.camera_overlay?;
+            Some(
+                overlay
+                    .strip_prefix("minecraft:")
+                    .map_or_else(|| overlay.clone(), str::to_owned),
+            )
+        })
+        .collect()
+    }
+    /// `camera_overlay_pre` for one of `Hud.extractCameraOverlays`' overlays: the opacity to
+    /// draw it at, or `None` when a mod left it out. `texture` is the game's name for it.
+    pub(super) fn ask_camera_overlay(
+        &self,
+        overlay: mod_api::CameraOverlay,
+        texture: &str,
+        alpha: f32,
+    ) -> Option<f32> {
+        if !mod_api::__private::listened(mod_api::HookId::CameraOverlayPre) {
+            return Some(alpha);
+        }
+        let texture = if texture.contains(':') {
+            std::borrow::Cow::Borrowed(texture)
+        } else {
+            std::borrow::Cow::Owned(format!("minecraft:{texture}"))
+        };
+        let mut alpha = alpha;
+        let mut canceled = false;
+        self.native_camera_overlay_pre(mod_api::__private::CameraOverlayPreCall {
+            overlay,
+            texture: &texture,
+            alpha: &mut alpha,
+            canceled: &mut canceled,
+        });
+        (!canceled).then_some(alpha)
+    }
+    /// `nausea_distortion_pre` for one part of Nausea's distortion: the strength to use, or `None`
+    /// when a mod left it out.
+    pub(super) fn ask_nausea_distortion(
+        &self,
+        part: mod_api::NauseaDistortion,
+        strength: f32,
+    ) -> Option<f32> {
+        if !mod_api::__private::listened(mod_api::HookId::NauseaDistortionPre) {
+            return Some(strength);
+        }
+        let mut answer = strength;
+        let mut canceled = false;
+        self.native_nausea_distortion_pre(mod_api::__private::NauseaDistortionPreCall {
+            part,
+            strength: &mut answer,
+            canceled: &mut canceled,
+        });
+        let answer = if answer.is_nan() {
+            strength
+        } else {
+            answer.clamp(0.0, 1.0)
+        };
+        (!canceled).then_some(answer)
+    }
+    /// `nausea_distortion_pre` for the swirl `overlays` would draw, applied to them.
+    pub(in crate::game) fn ask_nausea_overlay(&self, overlays: &mut hud_overlays::CameraOverlays) {
+        if let Some(strength) = hud_overlays::confusion_strength(overlays) {
+            let answer = self
+                .ask_nausea_distortion(mod_api::NauseaDistortion::Overlay, strength)
+                .unwrap_or(0.0);
+            // Only a changed answer is written back, so an unchanged one draws bit for bit.
+            if answer != strength {
+                overlays.nausea = answer / (1.0 - overlays.screen_effect_scale);
+            }
+        }
+    }
     /// `ScreenEffectRenderer` + `Hud` camera overlays for this frame.
     /// `scale` is the player's `LivingEntity.getScale`.
     /// `hand_projection` is the frame's `camera::hand_projection`, which mods draw under.
@@ -346,36 +443,16 @@ impl Game<'_> {
         // Hud.extractCameraOverlays; the spyglass scope (and its easing) is
         // drawn on the HUD by draw_spyglass.
         let fx = &self.screen_fx;
-        let overlays = hud_overlays::CameraOverlays {
+        let mut overlays = hud_overlays::CameraOverlays {
             vignette: self.vignette_shown().then_some((
                 fx.vignette_brightness,
                 self.border.warning_strength(p.position.x, p.position.z),
             )),
             first_person: self.camera_type.is_first_person(),
             scoping: self.scoping(),
-            game_time_delta: 0.0,
-            equipment: [
-                (self.inventory[self.selected].as_ref(), "mainhand"),
-                (self.armor[3].as_ref(), "feet"),
-                (self.armor[2].as_ref(), "legs"),
-                (self.armor[1].as_ref(), "chest"),
-                (self.armor[0].as_ref(), "head"),
-                (self.offhand.as_ref(), "offhand"),
-            ]
-            .into_iter()
-            .filter_map(|(stack, slot)| {
-                let e = horizon_client::item_sync::equippable(stack?, self.res.items())?;
-                if e.slot != slot {
-                    return None;
-                }
-                let overlay = e.camera_overlay?;
-                Some(
-                    overlay
-                        .strip_prefix("minecraft:")
-                        .map_or_else(|| overlay.clone(), str::to_owned),
-                )
-            })
-            .collect(),
+            game_time_delta: self.clock.game_time_delta_ticks(),
+            portal_sprite: self.portal_particle_sprite(),
+            equipment: self.equipment_overlays(),
             ticks_frozen: p.ticks_frozen,
             percent_frozen: p.percent_frozen(),
             partial,
@@ -383,9 +460,15 @@ impl Game<'_> {
             nausea: self.nausea_blend(partial),
             screen_effect_scale: self.screen_effect_scale(),
         };
+        self.ask_nausea_overlay(&mut overlays);
         let mut scope = self.scope_scale;
-        let gui_overlays =
-            hud_overlays::camera_overlays(size[0] as i32, size[1] as i32, &overlays, &mut scope);
+        let gui_overlays = hud_overlays::camera_overlays_asked(
+            size[0] as i32,
+            size[1] as i32,
+            &overlays,
+            &mut scope,
+            &mut |overlay, texture, alpha| self.ask_camera_overlay(overlay, texture, alpha),
+        );
         self.screen_fx.build(&ScreenInputs {
             sprites: &self.gui.atlas.sprites,
             flags: &self.gui.atlas.flags,
@@ -600,8 +683,10 @@ impl Game<'_> {
         self.hold_fullbright();
         if running || !self.clock.still() {
             self.fog.tick_flicker();
-            if let Some(e) = self.eye_position() {
-                // Gui.tick eases the HUD vignette every client tick, including under /tick freeze.
+            if let Some(e) = self.camera_eye_position() {
+                // Gui.tick eases the HUD vignette every client tick, including under /tick freeze,
+                // from the camera entity's eye (Hud.updateVignetteBrightness reads
+                // `getCameraEntity()`'s `getEyeY`), so spectating eases from the viewed entity.
                 // HORIZON_STILL holds it with the frozen world, like the fog flicker.
                 let brightness = self.eye_brightness(e);
                 self.screen_fx.tick_vignette(brightness);
@@ -664,22 +749,34 @@ impl Game<'_> {
         self.tick_particle_engine();
     }
 
+    /// `LocalPlayer.aiStep`: the loading screen pauses the portal effect and
+    /// cooldown together. A local world's player counts down in handlePortal.
+    pub(super) fn tick_player_screen_effects(&mut self, loading: bool) {
+        if !loading {
+            let inside_portal = self.client_portal_effect();
+            self.screen_fx.tick_portal(inside_portal);
+            if self.remote.is_some() && self.portals.player.cooldown > 0 {
+                self.portals.player.cooldown -= 1;
+            }
+        }
+        let nausea = self.potions.effects.get("nausea").map(nausea_has_effect);
+        self.screen_fx.tick_spinning(nausea);
+    }
+
     /// The screen effects and fog, then what the level spawns around the camera
     /// (`ClientLevel.animateTick`, rain splashes, campfire smoke).
     pub(super) fn tick_particle_spawns(&mut self) {
         self.update_animation_inputs();
         let mut laps = horizon_client::spans::laps();
         let eye = self.eye_position();
+        // `block_animate_tick`: collect the picks only when a mod listens;
+        // with no listener this is one check and the loop records nothing.
+        let mut animate_picks = mod_api::__private::listened(mod_api::HookId::BlockAnimateTick)
+            .then(|| Vec::with_capacity(1334));
         if let Some(e) = eye {
-            let inside_portal = self.client_portal_effect();
-            self.screen_fx.tick_portal(inside_portal);
-            // LocalPlayer.aiStep: processPortalCooldown after the transition
-            // effect (a local world's player counts down in handlePortal).
-            if self.remote.is_some() && self.portals.player.cooldown > 0 {
-                self.portals.player.cooldown -= 1;
+            if self.remote.is_none() {
+                self.tick_player_screen_effects(false);
             }
-            let nausea = self.potions.effects.get("nausea").map(nausea_has_effect);
-            self.screen_fx.tick_spinning(nausea);
             // LocalPlayer water vision and AtmosphericFogEnvironment rain fog.
             let in_water = self.camera_fog_type(e) == FogType::Water;
             self.fog.tick(in_water, self.spectator());
@@ -692,6 +789,23 @@ impl Game<'_> {
             self.particles.camera = e;
         }
         let (rain, _) = self.weather_levels(1.0);
+        // `tick_weather_effects`: asked once per client tick before vanilla's
+        // rain splashes and ambient rain sound, even when dry or Horizon Weather
+        // is off, so a mod can drive its own weather effects.
+        let mut weather_effects_canceled = false;
+        if let Some(e) = eye
+            && mod_api::__private::listened(mod_api::HookId::TickWeatherEffects)
+        {
+            let dimension = self.remote.as_ref().and_then(|r| r.heard_level.clone());
+            let dimension = dimension.as_deref().unwrap_or_else(|| self.dim.id());
+            self.native_tick_weather_effects(
+                dimension,
+                self.world.game_time,
+                e,
+                rain,
+                &mut weather_effects_canceled,
+            );
+        }
         let marker = marker_particle_target(self.mode, self.stack_in(self.selected));
         let marker_options = |state| {
             // BlockMarker: the particle sprite, untinted.
@@ -707,19 +821,37 @@ impl Game<'_> {
         let biomes = world_biomes!(self);
         let properties = &self.pack.assets.properties;
         let raining = rain > 0.2;
+        let sea_level = crate::game::Dim::sea_level_of_id(self.dim.id());
+        let snow_start_offset = horizon_core::LevelKey::parse(self.dim.id())
+            .ok()
+            .and_then(horizon_world::level::client_tectonic_snow_start_offset_of);
         let raining_at = |p: [i32; 3]| {
             raining
                 && motion_blocking_height(world, properties, p[0], p[2]) <= p[1]
-                && rains_at(world, biomes, p[0], p[1], p[2])
+                && rains_at(
+                    world,
+                    biomes,
+                    p[0],
+                    p[1],
+                    p[2],
+                    sea_level,
+                    snow_start_offset,
+                )
         };
         let height_no_leaves =
             |p: [i32; 3]| motion_blocking_leaves(world, facts, p[0], p[2], i32::MAX, false);
         // The day timeline: firefly bush sounds from 12600 to 23400.
         let firefly_bush_sounds = self.dimension_type().has_timeline("minecraft:day")
             && (12600..23401).contains(&self.world.day_time.rem_euclid(24000));
-        // EnvironmentAttributes.CREAKING_ACTIVE: the same overworld night.
-        let creaking_active = self.dimension_type().has_timeline("minecraft:day")
-            && (12600..23401).contains(&self.world.day_time.rem_euclid(24000));
+        // EnvironmentAttributes.CREAKING_ACTIVE sampled at the eye (the
+        // animate ticks run around it); no eye, no animate ticks.
+        let creaking_active = eye.is_some_and(|e| {
+            self.creaking_active_at(BlockPos::new(
+                e[0].floor() as i32,
+                e[1].floor() as i32,
+                e[2].floor() as i32,
+            ))
+        });
         let tables = &self.pack.context.tables;
         let model_offset = |state, x, z| tables.offset(state, x, z);
         let gateway_particles = |state, p| {
@@ -736,7 +868,7 @@ impl Game<'_> {
             facts,
             collision: self.collision,
             biomes,
-            registry: self.pack.assets.registry,
+            registry: &self.pack.assets.registry,
             raining_at: &raining_at,
             height_no_leaves: &height_no_leaves,
             firefly_bush_sounds,
@@ -760,10 +892,16 @@ impl Game<'_> {
             if let Some(registry) = &self.pack.polytone_particles {
                 registry.set_biomes(biomes);
             }
-            animate_tick(self.res.animate(), &mut self.particles, &ctx, block);
+            animate_tick(
+                self.res.animate(),
+                &mut self.particles,
+                &ctx,
+                block,
+                animate_picks.as_mut(),
+            );
             laps.lap("tp_animate");
             // The Horizon Weather option off means no rain visuals or sounds at all.
-            if rain > 0.0 && self.settings.horizon.weather {
+            if !weather_effects_canceled && rain > 0.0 && self.settings.horizon.weather {
                 // ClientLevel.tickWeatherEffects: rain splashes within the weather
                 // radius, and the rain sound.
                 let mut random = LegacyRandom::new(self.world.game_time.wrapping_mul(312_987_231));
@@ -778,7 +916,7 @@ impl Game<'_> {
                     let Some(top) = splash_height(world, properties, x, block[1], z) else {
                         continue;
                     };
-                    if !rains_at(world, biomes, x, top, z) {
+                    if !rains_at(world, biomes, x, top, z, sea_level, snow_start_offset) {
                         continue;
                     }
                     let below = top - 1;
@@ -853,6 +991,12 @@ impl Game<'_> {
             );
         }
         laps.lap("tp_rain_campfire");
+        // Tell `block_animate_tick` listeners this tick's picks, in pick
+        // order, now the vanilla animate ticks are done and the borrows
+        // they needed are over.
+        if let Some(picks) = animate_picks {
+            self.fire_block_animate_picks(picks);
+        }
     }
 
     /// A server's client's `ParticleEngine.tick`, while the level runs normally: in
@@ -903,6 +1047,7 @@ impl Game<'_> {
             self.particles
                 .polytone_entity(&level, "minecraft:player", feet);
         }
+        laps.lap("tp_polytone");
         let player = self.player.as_ref();
         let mobs = &self.mobs;
         let mob_index = &mut self.mob_index;
@@ -1021,6 +1166,37 @@ mod tests {
     use horizon_client::chunk::Chunk;
     use horizon_world::registry::BlockStateId;
     use std::sync::Arc;
+
+    /// `Hud.extractCameraOverlays` walks `EquipmentSlot.values()`:
+    /// MAINHAND, OFFHAND, FEET, LEGS, CHEST, HEAD. With an overlay worn in
+    /// the off hand and one on the head, the off hand's draws first, and an
+    /// item naming another slot draws nothing.
+    #[test]
+    #[ignore = "daily"]
+    fn equipment_overlays_follow_equipment_slot_values_order() {
+        use horizon_client::items::ItemStack;
+        use horizon_core::nbt::Tag;
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let overlay = |slot: &str, texture: &str| {
+                let mut stack = ItemStack::new("minecraft:stick", 1);
+                stack.data_mut().set_other(
+                    "minecraft:equippable",
+                    Some(Tag::compound([
+                        ("slot", Tag::String(slot.into())),
+                        ("camera_overlay", Tag::String(texture.into())),
+                    ])),
+                );
+                stack
+            };
+            game.inventory[game.selected] = Some(overlay("head", "minecraft:misc/wrongblur"));
+            game.offhand = Some(overlay("offhand", "minecraft:misc/handblur"));
+            game.armor[0] = Some(overlay("head", "minecraft:misc/pumpkinblur"));
+            assert_eq!(
+                game.equipment_overlays(),
+                ["misc/handblur", "misc/pumpkinblur"]
+            );
+        });
+    }
 
     /// arismoko/horizon#3810: under a stone roof more than 64 blocks above the camera, as in a
     /// deep excavation, MOTION_BLOCKING is the roof, so no rain splash lands on

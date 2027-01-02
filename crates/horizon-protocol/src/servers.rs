@@ -84,13 +84,17 @@ pub fn load(path: &Path) -> Vec<ServerEntry> {
 /// ServerList.load: the shown entries (`serverList`) and the hidden ones
 /// (`hiddenServerList`, `hidden` set), each in the file's order.
 pub fn load_all(path: &Path) -> (Vec<ServerEntry>, Vec<ServerEntry>) {
-    let (mut shown, mut hidden) = (Vec::new(), Vec::new());
     let Ok(bytes) = std::fs::read(path) else {
-        return (shown, hidden);
+        return Default::default();
     };
     let Ok((root, _)) = nbt::read_named(&bytes, nbt::Limits::default()) else {
-        return (shown, hidden);
+        return Default::default();
     };
+    entries(&root)
+}
+
+fn entries(root: &NamedTag) -> (Vec<ServerEntry>, Vec<ServerEntry>) {
+    let (mut shown, mut hidden) = (Vec::new(), Vec::new());
     if let Some(Tag::List(list)) = root.tag.get("servers") {
         for t in list {
             let Some(entry) = ServerEntry::from_tag(t) else {
@@ -113,10 +117,89 @@ pub fn load_all(path: &Path) -> (Vec<ServerEntry>, Vec<ServerEntry>) {
     }
     (shown, hidden)
 }
+
+/// Only a missing file starts a new list. Never rewrite a partial display
+/// result (including a well-formed NBT tree with unreadable server rows).
+fn read_for_update(path: &Path) -> std::io::Result<NamedTag> {
+    use std::io::{Error, ErrorKind};
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(NamedTag {
+                name: JavaString::from(""),
+                tag: Tag::compound([("servers", Tag::List(Vec::new()))]),
+            });
+        }
+        Err(e) => return Err(e),
+    };
+    let (root, used) = nbt::read_named(&bytes, nbt::Limits::default())
+        .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+    let Some(Tag::List(list)) = root.tag.get("servers") else {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "servers.dat has no server list",
+        ));
+    };
+    if used != bytes.len()
+        || list
+            .iter()
+            .any(|t| !matches!(t.get("ip"), Some(Tag::String(_))))
+    {
+        return Err(Error::new(ErrorKind::InvalidData, "invalid servers.dat"));
+    }
+    Ok(root)
+}
+
+/// A checked snapshot to modify under [`lock`], including direct joins.
+pub struct ServerList<'a> {
+    path: &'a Path,
+    pub shown: Vec<ServerEntry>,
+    pub hidden: Vec<ServerEntry>,
+}
+
+impl<'a> ServerList<'a> {
+    pub fn load_for_update(path: &'a Path) -> std::io::Result<Self> {
+        let (shown, hidden) = entries(&read_for_update(path)?);
+        Ok(Self {
+            path,
+            shown,
+            hidden,
+        })
+    }
+
+    pub fn save(self) -> std::io::Result<()> {
+        write_all(self.path, &self.shown, &self.hidden)
+    }
+
+    pub fn save_shown(self, servers: &[ServerEntry]) -> std::io::Result<()> {
+        write_all(self.path, servers, &self.hidden)
+    }
+
+    /// JoinMultiplayerScreen.addServerCallback: `ServerList.unhide` brings back a hidden entry
+    /// for the address, given the new name and icon (`copyNameIconFrom`), which keeps its other
+    /// settings; else the entry is new. Either goes last.
+    pub fn add_shown(&mut self, entry: ServerEntry) {
+        let entry = match self.hidden.iter().position(|h| h.ip == entry.ip) {
+            Some(i) => ServerEntry {
+                name: entry.name,
+                icon: entry.icon,
+                ..self.hidden.remove(i)
+            },
+            None => entry,
+        };
+        self.shown.push(entry);
+    }
+
+    pub fn add_hidden(mut self, entry: ServerEntry) -> std::io::Result<()> {
+        self.hidden.insert(0, entry);
+        self.hidden.truncate(16);
+        self.save()
+    }
+}
+
 /// ServerList.save for the shown entries, keeping the hidden ones the file has.
 pub fn save(path: &Path, servers: &[ServerEntry]) -> std::io::Result<()> {
-    let (_, hidden) = load_all(path);
-    save_all(path, servers, &hidden)
+    ServerList::load_for_update(path)?.save_shown(servers)
 }
 /// ServerList.save: the shown entries with `hidden: false`, then the hidden
 /// ones with `hidden: true`, written to a temporary file, then replaced.
@@ -125,6 +208,11 @@ pub fn save_all(
     servers: &[ServerEntry],
     hidden: &[ServerEntry],
 ) -> std::io::Result<()> {
+    read_for_update(path)?;
+    write_all(path, servers, hidden)
+}
+
+fn write_all(path: &Path, servers: &[ServerEntry], hidden: &[ServerEntry]) -> std::io::Result<()> {
     let flagged = |entry: &ServerEntry, flag: bool| {
         let mut tag = entry.to_tag();
         if let Tag::Compound(c) = &mut tag {
@@ -146,30 +234,25 @@ pub fn save_all(
 /// ServerList.add(server, true): a hidden entry goes first, and only the 16
 /// newest hidden entries are kept (`MAX_HIDDEN_SERVERS`); then saved.
 pub fn add_hidden(path: &Path, entry: ServerEntry) -> std::io::Result<()> {
-    let (shown, mut hidden) = load_all(path);
-    hidden.insert(0, entry);
-    hidden.truncate(16);
-    save_all(path, &shown, &hidden)
+    ServerList::load_for_update(path)?.add_hidden(entry)
 }
 /// Puts `entry` first, keeping every other entry and field as the file has them (the hidden
 /// ones too). A file that is there but can't be read is left as it is.
 pub fn prepend(path: &Path, entry: &ServerEntry) -> std::io::Result<()> {
-    insert(path, entry, |_| None)
+    let mut root = read_for_update(path)?;
+    let Some(Tag::List(list)) = root.tag.get_mut("servers") else {
+        unreachable!("validated server list")
+    };
+    list.insert(0, entry.to_tag());
+    write(path, &root)
 }
 /// Removes every entry `matches` accepts (given its name and address), keeping the other
 /// entries and every field as the file has them (the hidden ones too). Whether any went; a
 /// missing file has none, and the file is only written when something went.
 pub fn remove_where(path: &Path, matches: impl Fn(&str, &str) -> bool) -> std::io::Result<bool> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    let mut root = nbt::read_named(&bytes, nbt::Limits::default())
-        .map_err(std::io::Error::other)?
-        .0;
+    let mut root = read_for_update(path)?;
     let Some(Tag::List(list)) = root.tag.get_mut("servers") else {
-        return Ok(false);
+        unreachable!("validated server list")
     };
     let text = |t: &Tag, key: &str| match t.get(key) {
         Some(Tag::String(s)) => s.to_string_lossy(),
@@ -183,39 +266,6 @@ pub fn remove_where(path: &Path, matches: impl Fn(&str, &str) -> bool) -> std::i
     write(path, &root)?;
     Ok(true)
 }
-/// Inserts `entry` at the index `at` picks in the file's list (`None`: first).
-fn insert(
-    path: &Path,
-    entry: &ServerEntry,
-    at: impl Fn(&[Tag]) -> Option<usize>,
-) -> std::io::Result<()> {
-    let mut root = match std::fs::read(path) {
-        Ok(bytes) => {
-            nbt::read_named(&bytes, nbt::Limits::default())
-                .map_err(std::io::Error::other)?
-                .0
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => NamedTag {
-            name: JavaString::from(""),
-            tag: Tag::Compound(Default::default()),
-        },
-        Err(e) => return Err(e),
-    };
-    let Tag::Compound(top) = &mut root.tag else {
-        return Err(std::io::Error::other("servers.dat is not a compound"));
-    };
-    match top
-        .entry(JavaString::from("servers"))
-        .or_insert_with(|| Tag::List(Vec::new()))
-    {
-        Tag::List(list) => {
-            let index = at(list).unwrap_or(0);
-            list.insert(index, entry.to_tag());
-        }
-        _ => return Err(std::io::Error::other("servers.dat has no server list")),
-    }
-    write(path, &root)
-}
 fn write(path: &Path, root: &NamedTag) -> std::io::Result<()> {
     let bytes = nbt::write_named(root, nbt::Limits::default()).map_err(std::io::Error::other)?;
     // Its own temporary file: another game on the same folder writes at the same time.
@@ -224,9 +274,70 @@ fn write(path: &Path, root: &NamedTag) -> std::io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
+/// Splits a typed server address into the `host[:port]` part to parse or resolve and
+/// the query to replay in the intention host (without its leading `?`).
+/// `<id>@<host>` is 26.4's shorthand for `<host>?_id=<id>`; an explicit query is
+/// validated and replayed as typed, otherwise the address is unchanged.
+fn split_address_query(text: &str) -> Option<(String, String)> {
+    use crate::packets::handshake;
+    // 26.4's parseString splits off `?query` properties (last '?') and a `user@`
+    // id (first '@') before HostAndPort.fromString sees the rest.
+    let (mut base, typed_query) = match text.rsplit_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (text, None),
+    };
+    if let Some(query) = typed_query {
+        handshake::parse_host_query(query).ok()?;
+    }
+    let mut shorthand = None;
+    if let Some((id, host)) = base.split_once('@') {
+        if id.chars().any(char::is_control) {
+            return None;
+        }
+        shorthand = (!id.is_empty()).then(|| id.to_owned());
+        base = host;
+    }
+    let mut query = typed_query.unwrap_or_default().to_owned();
+    if let Some(id) = shorthand {
+        let has_id = handshake::parse_host_query(&query)
+            .ok()?
+            .iter()
+            .any(|(key, _)| key == handshake::CONNECTION_ID_KEY);
+        if !has_id {
+            let encoded = format!(
+                "{}={}",
+                handshake::CONNECTION_ID_KEY,
+                handshake::encode_query_component(&id)
+            );
+            query = if query.is_empty() {
+                encoded
+            } else {
+                format!("{encoded}&{query}")
+            };
+        }
+    }
+    handshake::parse_host_query(&query).ok()?;
+    Some((base.to_owned(), query))
+}
+
+/// [`parse_address`] plus the 26.4 host query to append to the handshake host
+/// (`?k=v...`; empty for an ordinary address).
+pub fn parse_address_with_query(text: &str) -> Option<(String, u16, String)> {
+    let (base, query) = split_address_query(text)?;
+    let (host, port) = parse_address_parts(&base)?;
+    let host = idn_to_ascii(&host).unwrap_or_default();
+    let query = if query.is_empty() {
+        String::new()
+    } else {
+        format!("?{query}")
+    };
+    Some((host, port, query))
+}
+
 /// ServerAddress.parseString: `host`, `host:port` or `[v6]:port`; default 25565.
 pub fn parse_address(text: &str) -> Option<(String, u16)> {
-    let (host, port) = parse_address_parts(text)?;
+    let (base, _) = split_address_query(text)?;
+    let (host, port) = parse_address_parts(&base)?;
     // ServerAddress.getHost() returns the empty host when IDN conversion fails;
     // the caller then reports the invalid-address screen instead of connecting.
     Some((idn_to_ascii(&host).unwrap_or_default(), port))
@@ -237,7 +348,9 @@ fn parse_address_parts(text: &str) -> Option<(String, u16)> {
         return None;
     }
     if let Some(rest) = text.strip_prefix('[') {
-        let (host, tail) = rest.rsplit_once(']')?;
+        // Guava's bracketed host ends at the first ']'; anything after it but a
+        // `:port` (or nothing) is unparseable.
+        let (host, tail) = rest.split_once(']')?;
         // HostAndPort requires a colon inside a bracketed host; it does not
         // accept a bracketed DNS name as an IPv6-style address.
         if !host.contains(':') {
@@ -266,7 +379,9 @@ fn parse_address_parts(text: &str) -> Option<(String, u16)> {
 /// and the Direct Connection screen's Join Server button ask: the text parses as
 /// a host (and port) and `java.net.IDN.toASCII` accepts the host.
 pub fn is_valid_address(text: &str) -> bool {
-    parse_address_parts(text).is_some_and(|(host, _)| idn_to_ascii(&host).is_some())
+    split_address_query(text)
+        .and_then(|(base, _)| parse_address_parts(&base))
+        .is_some_and(|(host, _)| idn_to_ascii(&host).is_some())
 }
 
 /// Unicode 3.2 Nameprep's unassigned code points. Java's default
@@ -839,6 +954,53 @@ mod tests {
     }
 
     #[test]
+    fn server_list_mutations_require_a_complete_read() {
+        let dir = std::env::temp_dir().join(format!("horizon-checked-list-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("servers.dat");
+        let entry = ServerEntry::new("Mine", "example.org");
+        let rejected = || {
+            assert!(save(&path, &[]).is_err());
+            assert!(save_all(&path, &[], &[]).is_err());
+            assert!(add_hidden(&path, entry.clone()).is_err());
+            assert!(prepend(&path, &entry).is_err());
+            assert!(remove_where(&path, |_, _| true).is_err());
+        };
+
+        // A directory gives a real read error even with elevated permissions.
+        std::fs::create_dir(&path).unwrap();
+        rejected();
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, b"not nbt").unwrap();
+        assert!(load(&path).is_empty());
+        rejected();
+        assert_eq!(std::fs::read(&path).unwrap(), b"not nbt");
+
+        // A displayable subset isn't a safe basis for a rewrite either.
+        for servers in [
+            Tag::Int(1),
+            Tag::List(vec![entry.to_tag(), Tag::compound([("ip", Tag::Int(1))])]),
+        ] {
+            let root = NamedTag {
+                name: JavaString::from(""),
+                tag: Tag::compound([("servers", servers)]),
+            };
+            write(&path, &root).unwrap();
+            let original = std::fs::read(&path).unwrap();
+            rejected();
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+        assert_eq!(load(&path), std::slice::from_ref(&entry));
+
+        std::fs::remove_file(&path).unwrap();
+        add_hidden(&path, entry.clone()).unwrap();
+        let shown = ServerEntry::new("Other", "localhost");
+        save(&path, std::slice::from_ref(&shown)).unwrap();
+        assert_eq!(load_all(&path), (vec![shown], vec![entry]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn prepend_keeps_hidden_entries_and_unknown_fields() {
         let dir = std::env::temp_dir().join(format!("horizon-prepend-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -889,6 +1051,49 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_id_is_split_from_the_host_to_connect_to() {
+        assert_eq!(
+            parse_address("panel@localhost:25570"),
+            parse_address("localhost:25570")
+        );
+        assert_eq!(
+            parse_address_with_query("play.example:25570?_id=7&_o=a%3A1"),
+            Some(("play.example".into(), 25570, "?_id=7&_o=a%3A1".into()))
+        );
+        assert_eq!(
+            parse_address_with_query("a b@play.example"),
+            Some(("play.example".into(), 25565, "?_id=a%20b".into()))
+        );
+        assert_eq!(
+            parse_address_with_query("play.example"),
+            Some(("play.example".into(), 25565, String::new()))
+        );
+        assert!(is_valid_address("panel@play.example"));
+        assert!(is_valid_address("play.example?_id=panel"));
+        assert!(!is_valid_address("play.example?_id=%zz"));
+    }
+
+    #[test]
+    fn query_and_user_parts_are_stripped_like_parse_string() {
+        // 26.4's parseString drops everything from the last '?' (its query
+        // properties) and everything through the first '@' (its user id).
+        for (input, host, port) in [
+            ("user@example.com:25570", "example.com", 25570),
+            ("@example.com:25570", "example.com", 25570),
+            ("example.com:25570?foo=bar", "example.com", 25570),
+            ("user@example.com?foo=bar", "example.com", 25565),
+            ("example.com?foo=bar:99999", "example.com", 25565),
+            ("[::1]:1234?foo=bar", "::1", 1234),
+        ] {
+            assert_eq!(parse_address(input), Some((host.into(), port)), "{input}");
+            assert!(is_valid_address(input), "{input}");
+        }
+        assert_eq!(parse_address("user@"), None);
+        assert_eq!(parse_address("?foo=bar"), None);
+        assert!(!is_valid_address("user@"));
+    }
+
+    #[test]
     fn empty_explicit_ports_use_the_vanilla_default() {
         for (input, host) in [
             ("example.com:", "example.com"),
@@ -912,6 +1117,8 @@ mod tests {
             "[example.com]",
             "[example.com]:",
             "[::1]junk",
+            "[::1]]:",
+            "[[::1]]:",
             "example.com:+25565",
             "[::1]:+25565",
             "[::1]:-0",

@@ -1,9 +1,10 @@
 //! State flags of a living entity for native server mods, through a
 //! `LivingRef` (docs/modding/src/how-to/native-mods.md, "Entity and level
-//! handles"): the glide (`LivingEntity.isFallFlying` and `stopFallFlying`),
+//! handles"): the glide (`LivingEntity.isFallFlying`, `startFallFlying` and
+//! `stopFallFlying`),
 //! the sleep of a player or a villager (`isSleeping`, `getSleepingPos`,
 //! `startSleeping`, `stopSleeping`, `setSleepingPos` and `clearSleepingPos`),
-//! the jump of the player in place (`isJumping`, `setJumping`), climbing
+//! the jump flag of a player or mob (`isJumping`, `setJumping`), climbing
 //! (`LivingEntity.onClimbable`), the baby age (`LivingEntity.isBaby` and
 //! `Mob.setBaby`) and the mob flags `Mob.isNoAi`/`setNoAi`,
 //! `isPersistenceRequired`/`setPersistenceRequired` and
@@ -86,6 +87,35 @@ impl Game<'_> {
             _ => None,
         }
     }
+    /// `LivingEntity.startFallFlying`: sets the raw glide flag on the player in
+    /// place, a guest or a mob, without running `Player.tryToStartFallFlying`
+    /// eligibility checks. The players around learn it with the entity's next
+    /// flag sync. True for a player, a guest or a mob; false for an armor
+    /// stand, the dragon, a stale handle or a client.
+    pub(super) fn living_start_gliding(&mut self, living: LivingRef) -> bool {
+        match self.native_living_target(living) {
+            Some(Target::Player) => {
+                let Some(p) = self.player.as_mut() else {
+                    return false;
+                };
+                p.fall_flying = true;
+                true
+            }
+            Some(Target::Guest(conn)) => self
+                .lan
+                .as_mut()
+                .and_then(|h| h.hub.update_guest(conn, |g| g.fall_flying = true))
+                .is_some(),
+            Some(Target::Mob(id)) => {
+                let Some(m) = self.mobs.iter_mut().find(|m| m.id == id && !m.removed) else {
+                    return false;
+                };
+                m.extra.fall_flying = true;
+                true
+            }
+            _ => false,
+        }
+    }
     /// `LivingEntity.stopFallFlying`: clears the glide flag, so the glide's
     /// wear and sound stop and the next fall is a fall. The players around
     /// learn it with the entity's next flag sync, as they do when a glide
@@ -115,11 +145,23 @@ impl Game<'_> {
             _ => false,
         }
     }
+    /// For a client mod: sets the local player's raw glide flag
+    /// (`LivingEntity.startFallFlying`), without running elytra eligibility
+    /// checks. Typically called from `player_tick_pre` so the tick's own glide
+    /// detection sends `START_FALL_FLYING`. True when the local player is
+    /// present; false otherwise.
+    pub(super) fn start_local_player_gliding(&mut self) -> bool {
+        let Some(p) = self.player.as_mut() else {
+            return false;
+        };
+        p.fall_flying = true;
+        true
+    }
 
     /// Whether the entity sleeps in a bed (`LivingEntity.isSleeping`): the
     /// player in place, a guest, or a villager or wandering trader asleep in
-    /// its bed. Other mobs never sleep. None for an armor stand or the
-    /// dragon.
+    /// its bed, and a fox asleep, which has none. Other mobs never sleep.
+    /// None for an armor stand or the dragon.
     pub(super) fn living_is_sleeping(&self, living: LivingRef) -> Option<bool> {
         match self.native_living_read_target(living)? {
             Target::Player => Some(self.sleeping.is_some()),
@@ -128,8 +170,7 @@ impl Game<'_> {
                 self.mobs
                     .iter()
                     .find(|m| m.id == id && !m.removed)
-                    .map(villager::sleeping)
-                    .unwrap_or(false),
+                    .is_some_and(horizon_client::mobs::Mob::is_sleeping),
             ),
             _ => None,
         }
@@ -277,16 +318,16 @@ impl Game<'_> {
             true
         })
     }
-    /// Whether the entity jumps (`LivingEntity.isJumping`; Paper's
-    /// `LivingEntity#isJumping`): the player in place answers from their
-    /// own jump state. The guests' jump is their client's, and a mob has no
-    /// jump controller in the game's own AI, so both read false. None for
-    /// an armor stand or the dragon.
+    /// The current jump flag (`LivingEntity.isJumping`, Paper's
+    /// `LivingEntity#isJumping`) of the player in place or a server mob.
+    /// A mob's jump request takes effect when its jump control ticks.
+    /// Guests outside their turn read false. None for an armor stand or
+    /// the dragon.
     pub(super) fn living_is_jumping(&self, living: LivingRef) -> Option<bool> {
         match self.native_living_read_target(living)? {
             Target::Player => Some(self.player.as_ref()?.jumping),
             Target::Guest(_) => Some(false),
-            Target::Mob(_) => Some(false),
+            Target::Mob(id) => Some(self.native_mob_by_id(id)?.ai.jumping),
             _ => None,
         }
     }
@@ -310,8 +351,9 @@ impl Game<'_> {
     /// (`LivingEntity.onClimbable`; Paper's `LivingEntity#isClimbing`), by
     /// the block at its feet: a ladder, a vine, a scaffold or an open
     /// trapdoor above a ladder. A spectator never climbs; a gliding entity
-    /// ignores blocks tagged to glide through, such as vines. None for an
-    /// armor stand or the dragon.
+    /// ignores blocks tagged to glide through, such as vines. Some mobs go by
+    /// their type instead (`Mob::climbs_by_type`). None for an armor stand or
+    /// the dragon.
     pub(super) fn living_is_climbing(&self, living: LivingRef) -> Option<bool> {
         let target = self.native_living_read_target(living)?;
         let (position, spectator, gliding) = match target {
@@ -329,7 +371,7 @@ impl Game<'_> {
             }
             Target::Mob(id) => {
                 let m = self.mobs.iter().find(|m| m.id == id && !m.removed)?;
-                (m.position, false, m.extra.fall_flying)
+                return Some(self.native_mob_is_climbing(m));
             }
             _ => return None,
         };
@@ -363,8 +405,11 @@ impl Game<'_> {
         };
         climbing::on_climbable(&mut world, &self.motion.climbing).unwrap_or(false)
     }
-    /// The climbing decision for a mob currently lent out of the game's list.
+    /// The climbing decision for a mob, in the game's list or lent out of it.
     pub(super) fn native_mob_is_climbing(&self, mob: &horizon_client::mobs::Mob) -> bool {
+        if let Some(climbs) = mob.climbs_by_type() {
+            return climbs;
+        }
         let mut world = FlagClimbing {
             world: &self.world,
             cached_shapes: self.collision.cached_shapes(),
@@ -378,19 +423,24 @@ impl Game<'_> {
     }
 
     /// Whether the entity is a baby (`LivingEntity.isBaby`): a mob answers
-    /// from its age, negative until it grows up. A player, an armor stand
-    /// and the dragon are never babies.
+    /// from its type and its age, negative until it grows up. A content type
+    /// with `"baby": true` always is one, and a type with no baby form, such
+    /// as a frog, never is. A small armor stand is one (`ArmorStand.isBaby`).
+    /// A player and the dragon are never babies.
     pub(super) fn living_baby(&self, living: LivingRef) -> Option<bool> {
         match self.native_living_read_target(living)? {
             Target::Mob(id) => Some(
                 self.mobs
                     .iter()
                     .find(|m| m.id == id && !m.removed)?
-                    .extra
-                    .age
-                    < 0,
+                    .is_baby(),
             ),
-            Target::Player | Target::Guest(_) | Target::Stand(_) | Target::Dragon(_) => Some(false),
+            Target::Stand(id) => self
+                .armor_stands
+                .iter()
+                .find(|a| a.id == id)
+                .map(|a| a.small),
+            Target::Player | Target::Guest(_) | Target::Dragon(_) => Some(false),
             _ => None,
         }
     }
@@ -400,7 +450,7 @@ impl Game<'_> {
 /// walks the level the flag's entity stands in, at its feet.
 struct FlagClimbing<'a> {
     world: &'a horizon_client::world::World,
-    cached_shapes: &'a horizon_world::collision::CachedCollisionRegistry<'a>,
+    cached_shapes: &'a horizon_world::collision::CachedCollisionRegistry,
     context: &'a horizon_world::native_load_context::LoopContext,
     entity: u32,
     position: BlockPos,
@@ -500,7 +550,6 @@ pub(in crate::game) mod tests {
             assert!(game.mob_set_baby(mob_ref, true));
             assert_eq!(game.mobs[0].extra.age, -24000);
             assert_eq!(game.living_baby(mob), Some(true));
-            let _ = &mob_ref;
             // The glide flag clears the way the game's own glide end does.
             game.mobs[0].extra.fall_flying = true;
             game.mobs[0].extra.fall_fly_ticks = 9;
@@ -519,14 +568,14 @@ pub(in crate::game) mod tests {
                 &game.mobs[0],
                 [1, 2, 3, 4],
                 None,
-                Some(game.pack.assets.registry),
+                Some(&game.pack.assets.registry),
                 |_| None,
             );
             let restored = horizon_client::entity_nbt::mob_from_nbt(
                 &tag,
                 game.res.mob_types(),
                 7,
-                Some(game.pack.assets.registry),
+                Some(&game.pack.assets.registry),
             )
             .unwrap();
             assert!(restored.no_ai && restored.persistent);
@@ -548,14 +597,14 @@ pub(in crate::game) mod tests {
                 &game.mobs[1],
                 [5, 6, 7, 8],
                 None,
-                Some(game.pack.assets.registry),
+                Some(&game.pack.assets.registry),
                 |_| None,
             );
             let restored = horizon_client::entity_nbt::mob_from_nbt(
                 &tag,
                 game.res.mob_types(),
                 8,
-                Some(game.pack.assets.registry),
+                Some(&game.pack.assets.registry),
             )
             .unwrap();
             assert!(restored.persistent && restored.no_ai);
@@ -573,10 +622,133 @@ pub(in crate::game) mod tests {
         });
     }
 
+    /// `Mob.setBaby(false)` runs `AgeableMob.ageBoundaryReached`: a grown horse is too wide for its
+    /// boat, a cow is not, and a horse that was grown already or a zoglin keeps its seat.
+    /// The boat's own width counts, so a mod's wider or narrower boat changes who fits.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mob_a_mod_grows_up_leaves_a_boat_it_no_longer_fits() {
+        with_game(|game| {
+            let at = Vec3::new(5.5, 64.0, 5.5);
+            for (boat, width) in [(20, None), (21, Some(2.0)), (22, Some(0.8))] {
+                let mut boat = crate::game::boats::Boat::new(boat, "oak".into(), at, 0.0);
+                let vanilla = boat.vanilla_dims();
+                boat.size_answer = Some(horizon_client::pose::SizeAnswer {
+                    pose: mod_api::Pose::Standing,
+                    vanilla,
+                    size: width.map(|w| [w, vanilla[1], vanilla[2]]),
+                });
+                game.boats.push(boat);
+            }
+            for (id, kind, boat, baby, stays) in [
+                (12, "minecraft:horse", 20, true, false),
+                (13, "minecraft:cow", 20, true, true),
+                (14, "minecraft:horse", 20, false, true),
+                (15, "minecraft:zoglin", 20, true, true),
+                (16, "minecraft:horse", 21, true, true),
+                (17, "minecraft:cow", 22, true, false),
+            ] {
+                let kind = game.res.mob_types().get(kind).unwrap().clone();
+                let mut m = Mob::new(id, kind, at, 0.0);
+                m.extra.age = if baby { -24000 } else { 0 };
+                m.extra.mount = Some(boat);
+                m.extra.passenger = true;
+                game.mobs.push(m);
+                let mob = game.mob(game.entity(id).unwrap()).unwrap();
+                assert!(game.mob_set_baby(mob, false));
+                let m = game.mobs.iter().find(|m| m.id == id).unwrap();
+                assert_eq!(m.extra.mount.is_some(), stays, "{id}");
+                game.mobs.clear();
+            }
+        });
+    }
+
+    /// Some types override what these reads name: `Fox.isSleeping` is the
+    /// fox's own flag, `Spider.onClimbable` its climb up a wall, a horse and a
+    /// phantom are never on a climbable, a stunned ravager sees nobody, a baby
+    /// happy ghast breathes under water and a small armor stand is a baby.
+    #[test]
+    #[ignore = "daily"]
+    fn living_reads_follow_the_types_that_answer_for_themselves() {
+        use horizon_client::entities::ArmorStand;
+        with_game(|game| {
+            super::super::native_living_position::tests::floor_and_zombies(game);
+            game.mobs.clear();
+            let vine = game.pack.assets.registry.default_state("minecraft:vine");
+            game.world.set(3, 64, 5, vine.unwrap()).unwrap();
+            let kinds = [
+                "fox",
+                "spider",
+                "horse",
+                "phantom",
+                "ravager",
+                "happy_ghast",
+            ];
+            let [fox, spider, horse, phantom, ravager, ghast] = [12, 13, 14, 15, 16, 17];
+            for (id, kind) in (12..).zip(kinds) {
+                let kind = game.res.mob_types()[&*format!("minecraft:{kind}")].clone();
+                game.mobs
+                    .push(Mob::new(id, kind, Vec3::new(3.5, 64.0, 5.5), 0.0));
+            }
+            let mut stand = ArmorStand::new(18, Vec3::new(3.5, 64.0, 5.5), 0.0);
+            stand.small = true;
+            game.armor_stands.push(stand);
+            let living = |game: &Game<'_>, id| game.living(game.entity(id).unwrap()).unwrap();
+            let reads = |game: &Game<'_>| {
+                [
+                    living(game, fox).is_sleeping(game),
+                    living(game, spider).is_climbing(game),
+                    living(game, horse).is_climbing(game),
+                    living(game, phantom).is_climbing(game),
+                    living(game, ravager).has_line_of_sight(game, game.entity(fox).unwrap()),
+                    living(game, ghast).can_breathe_underwater(game),
+                ]
+            };
+            let (yes, no) = (Some(true), Some(false));
+            assert_eq!(reads(game), [no, no, no, no, yes, no]);
+            for m in game.mobs.iter_mut() {
+                match m.id {
+                    12 => m.extra.ints[0] |= horizon_client::mobs::fox::SLEEPING,
+                    13 => m.climbing = true,
+                    16 => m.extra.counter2 = 40,
+                    17 => m.extra.age = -24000,
+                    _ => {}
+                }
+            }
+            assert_eq!(reads(game), [yes, yes, no, no, no, yes]);
+            assert_eq!(living(game, 18).baby(game), yes);
+            game.armor_stands[0].small = false;
+            assert_eq!(living(game, 18).baby(game), no);
+        });
+    }
+
+    /// `LivingEntity.isBaby` goes by the type as well as the age: a content
+    /// type with `"baby": true` is a baby at age 0, and a frog, which vanilla
+    /// never lets be one (`Frog.canBeABaby`), is an adult at a negative age.
+    #[test]
+    #[ignore = "daily"]
+    fn living_baby_goes_by_the_type_as_well_as_the_age() {
+        with_game(|game| {
+            let at = Vec3::new(5.5, 64.0, 5.5);
+            let mut always_baby = game.res.mob_types()["minecraft:creeper"].clone();
+            std::sync::Arc::make_mut(&mut always_baby).always_baby = true;
+            game.mobs.push(Mob::new(12, always_baby, at, 0.0));
+            let frog = game.res.mob_types()["minecraft:frog"].clone();
+            let mut frog = Mob::new(13, frog, at, 0.0);
+            frog.extra.age = -24000;
+            game.mobs.push(frog);
+            let baby = |id| {
+                let living = game.living(game.entity(id).unwrap()).unwrap();
+                living.baby(&*game)
+            };
+            assert_eq!((baby(12), baby(13)), (Some(true), Some(false)));
+        });
+    }
+
     #[test]
     #[ignore = "daily"]
     fn a_summons_join_write_survives_the_spawn() {
-        use mod_api::{EntityJoinLevelEvent, Flow, Hooks, ModEntry, ServerHost};
+        use mod_api::{EntityJoinLevelEvent, Flow, ModEntry, ServerHost};
         struct Joiner;
         #[mod_api::__subscriptions]
         impl Hooks for Joiner {
@@ -663,7 +835,7 @@ pub(in crate::game) mod tests {
             seed: 0,
             max_players: 2,
             integrated: !dedicated,
-            levels: game.level_shapes,
+            levels: game.level_shapes.clone(),
             level_seeds: game.levels.runtime.seeds(),
         };
         game.lan_host(settings, net, config).unwrap();
@@ -709,7 +881,7 @@ pub(in crate::game) mod tests {
         g.loaded = true;
         g.loading = false;
         g.load_timeout = 0;
-        g.dimension = game.dim.id().to_owned();
+        g.dimension = game.dim.id().into();
         // The test client's initial column has already arrived, so the
         // real tracker can pair the other guest and publish dirty flags.
         g.sent_chunks.insert((0, 0));
@@ -738,6 +910,17 @@ pub(in crate::game) mod tests {
             let foot = game.pack.assets.registry.id(&foot).unwrap();
             game.world.set(pos[0], pos[1], pos[2] + 1, foot).unwrap();
         }
+    }
+
+    fn bed_occupancy<'a>(game: &'a Game<'_>, [x, y, z]: [i32; 3]) -> Option<&'a str> {
+        game.pack
+            .assets
+            .registry
+            .state(game.world.block(x, y, z))
+            .unwrap()
+            .properties
+            .get("occupied")
+            .map(String::as_str)
     }
 
     pub(in crate::game) fn sync_guests(game: &mut Game<'_>) {
@@ -836,17 +1019,7 @@ pub(in crate::game) mod tests {
                 assert_eq!(g.pose(), Pose::Sleeping);
                 assert_eq!(g.sleep_timer, 0);
                 assert_eq!(game.living_sleeping_pos(living), Some([5, 64, 5]));
-                assert_eq!(
-                    game.pack
-                        .assets
-                        .registry
-                        .state(game.world.block(5, 64, 5))
-                        .unwrap()
-                        .properties
-                        .get("occupied")
-                        .map(String::as_str),
-                    Some("true")
-                );
+                assert_eq!(bed_occupancy(game, [5, 64, 5]), Some("true"));
                 sync_guests(game);
                 let sent = packets(&rx);
                 assert!(has_bed_packet(&sent, Some([5, 64, 5])));
@@ -873,17 +1046,7 @@ pub(in crate::game) mod tests {
                 );
                 assert!(sent.iter().any(|p| matches!(p, C::PlayerPosition(_))));
                 game.free_left_beds();
-                assert_eq!(
-                    game.pack
-                        .assets
-                        .registry
-                        .state(game.world.block(5, 64, 5))
-                        .unwrap()
-                        .properties
-                        .get("occupied")
-                        .map(String::as_str),
-                    Some("false")
-                );
+                assert_eq!(bed_occupancy(game, [5, 64, 5]), Some("false"));
 
                 let before = game.command_guest(12).unwrap().position;
                 // Raw set/clear change only the sleeping data/pose, not the
@@ -923,17 +1086,7 @@ pub(in crate::game) mod tests {
                 assert_eq!(game.living_is_sleeping(living), Some(false));
                 assert_eq!(game.command_guest(12).unwrap().pose(), Pose::Standing);
                 game.free_left_beds();
-                assert_eq!(
-                    game.pack
-                        .assets
-                        .registry
-                        .state(game.world.block(5, 64, 5))
-                        .unwrap()
-                        .properties
-                        .get("occupied")
-                        .map(String::as_str),
-                    Some("false")
-                );
+                assert_eq!(bed_occupancy(game, [5, 64, 5]), Some("false"));
             });
         }
     }
@@ -1162,7 +1315,7 @@ pub(in crate::game) mod tests {
     #[test]
     #[ignore = "daily"]
     fn living_flags_nested_guest_flags_restore_outer_and_refuse_fake_sleep() {
-        use horizon_client::{lan::guest::Guest, motion::PlayerMotion};
+        use horizon_client::lan::guest::Guest;
         with_game(|game| {
             guest_server(game, false, true);
             let (outer, _rx) = guest(game, 12);
@@ -1170,7 +1323,7 @@ pub(in crate::game) mod tests {
             bed(game, "minecraft:red_bed", [5, 64, 5]);
             let motion = PlayerMotion::new(game.motion, Vec3::ZERO).unwrap();
             let mut fake = Guest::connectionless(14, 14, "fake14".into(), 14, [0.0; 3], motion);
-            fake.dimension = game.dim.id().to_owned();
+            fake.dimension = game.dim.id().into();
             game.lan.as_mut().unwrap().hub.guests.push(fake);
             let fake = game.living(game.entity(14).unwrap()).unwrap();
             for conn in [12, 13, 14] {
@@ -1257,7 +1410,7 @@ pub(in crate::game) mod tests {
                     &game.mobs[0],
                     [1, 2, 3, 4],
                     None,
-                    Some(game.pack.assets.registry),
+                    Some(&game.pack.assets.registry),
                     |_| None,
                 );
                 assert!(!game.living_start_sleeping(living, pos), "{pos:?}");
@@ -1266,7 +1419,7 @@ pub(in crate::game) mod tests {
                         &game.mobs[0],
                         [1, 2, 3, 4],
                         None,
-                        Some(game.pack.assets.registry),
+                        Some(&game.pack.assets.registry),
                         |_| None
                     ),
                     before
@@ -1285,17 +1438,7 @@ pub(in crate::game) mod tests {
             );
             assert_eq!(game.living_sleeping_pos(living), Some([5, 64, 5]));
             assert_eq!(game.mobs[0].position, Vec3::new(5.5, 64.6875, 5.5));
-            assert_eq!(
-                game.pack
-                    .assets
-                    .registry
-                    .state(game.world.block(5, 64, 5))
-                    .unwrap()
-                    .properties
-                    .get("occupied")
-                    .map(String::as_str),
-                Some("true")
-            );
+            assert_eq!(bed_occupancy(game, [5, 64, 5]), Some("true"));
             crate::game::entity::taken_pass_tests::assert_mob_spawn_survives(
                 game,
                 balance,
@@ -1304,17 +1447,7 @@ pub(in crate::game) mod tests {
                 },
             );
             assert_eq!(game.living_sleeping_pos(living), None);
-            assert_eq!(
-                game.pack
-                    .assets
-                    .registry
-                    .state(game.world.block(5, 64, 5))
-                    .unwrap()
-                    .properties
-                    .get("occupied")
-                    .map(String::as_str),
-                Some("false")
-            );
+            assert_eq!(bed_occupancy(game, [5, 64, 5]), Some("false"));
         });
     }
     #[test]
@@ -1329,7 +1462,7 @@ pub(in crate::game) mod tests {
                 (0, 0),
                 std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
             );
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let state = |name: &str| registry.default_state(name).unwrap();
             let (glass, vine, ladder, stone) = (
                 state("minecraft:glass"),
@@ -1473,7 +1606,7 @@ pub(in crate::game) mod tests {
                     (0, 0),
                     std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
                 );
-                let registry = game.pack.assets.registry;
+                let registry = &game.pack.assets.registry.clone();
                 let state = |name: &str, properties: &[(&str, &str)]| {
                     registry
                         .resolve(&horizon_world::chunk::BlockState {
@@ -1511,6 +1644,64 @@ pub(in crate::game) mod tests {
                     assert_eq!(player_climbs(game, 41), (climbs, remembered));
                 }
             })
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn start_gliding_sets_the_live_flag_and_refuses_other_kinds() {
+        with_game(|game| {
+            guest_server(game, false, true);
+            // A mob starts and reads back its glide flag without elytra checks.
+            let mob = cow(game, 50);
+            assert_eq!(mob.is_gliding(game), Some(false));
+            assert!(mob.start_gliding(game));
+            assert!(
+                game.mobs
+                    .iter()
+                    .find(|m| m.id == 50)
+                    .unwrap()
+                    .extra
+                    .fall_flying
+            );
+            assert_eq!(mob.is_gliding(game), Some(true));
+            assert!(mob.stop_gliding(game));
+            assert_eq!(mob.is_gliding(game), Some(false));
+
+            // An armor stand refuses to start gliding.
+            game.armor_stands
+                .push(horizon_client::entities::ArmorStand::new(
+                    51,
+                    Vec3::ZERO,
+                    0.0,
+                ));
+            let stand = game.living(game.entity(51).unwrap()).unwrap();
+            assert!(!stand.start_gliding(game));
+            assert_eq!(stand.is_gliding(game), None);
+
+            // The player in place starts and stops its own glide flag.
+            crate::game::native_entity_refs::tests::bind_local_player(game, 1, 11);
+            let player = game.living(game.entity(1).unwrap()).unwrap();
+            assert_eq!(player.is_gliding(game), Some(false));
+            assert!(player.start_gliding(game));
+            assert!(game.player.as_ref().unwrap().fall_flying);
+            assert_eq!(player.is_gliding(game), Some(true));
+            assert!(player.stop_gliding(game));
+            assert_eq!(player.is_gliding(game), Some(false));
+
+            // A guest starts and stops its own glide flag.
+            let (guest_living, _rx) = guest(game, 52);
+            assert_eq!(guest_living.is_gliding(game), Some(false));
+            assert!(guest_living.start_gliding(game));
+            assert!(game.command_guest(52).unwrap().fall_flying);
+            assert_eq!(guest_living.is_gliding(game), Some(true));
+            assert!(guest_living.stop_gliding(game));
+            assert!(!game.command_guest(52).unwrap().fall_flying);
+            assert_eq!(guest_living.is_gliding(game), Some(false));
+
+            // A stale handle refuses.
+            game.mobs.iter_mut().find(|m| m.id == 50).unwrap().removed = true;
+            assert!(!mob.start_gliding(game));
         });
     }
 }

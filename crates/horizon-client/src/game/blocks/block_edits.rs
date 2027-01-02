@@ -37,7 +37,7 @@ impl Game<'_> {
         // (what the registry, the tags and the facts tell of a state, beside the world being changed)
         self.ensure_stateful_entity_table();
         let stateful = self.world.block_entities.stateful_entities();
-        let registry = self.pack.assets.registry;
+        let registry = &self.pack.assets.registry;
         // (the tags as `block_matches` reads them for commands)
         let world_items = match &self.world_tables {
             Some(t) => &t.items,
@@ -562,9 +562,10 @@ fn replace_block_entities(
             // `Level.removeBlockEntity`: what the level keeps beside the entity (its name,
             // lock, components and pending loot) goes with it, so the next one starts bare.
             if world.block_entities.remove(&(x, y, z)).is_some() {
-                world.block_names.remove(&(x, y, z));
+                world.set_block_name((x, y, z), None);
                 world.forget_block_entity_source((x, y, z));
             }
+            world.clear_block_stack_id((x, y, z));
             if let Some(entity) = new_entity(index, &now) {
                 world.block_entities.insert((x, y, z), entity);
             }
@@ -593,13 +594,13 @@ mod tests {
             game.world
                 .chunks
                 .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let air = registry.default_state("minecraft:air").unwrap();
             let stone = registry.default_state("minecraft:stone").unwrap();
             let api_air = air.try_into_api().unwrap();
             let api_stone = stone.try_into_api().unwrap();
             let metadata = mod_api::__private::block_definitions().unwrap();
-            let good = StatePredicate::block(metadata, api_air.block(), &[]).unwrap();
+            let good = StatePredicate::block(metadata.as_ref(), api_air.block(), &[]).unwrap();
             let bad = StatePredicate::from(StatePredicateRecord::new(
                 StatePredicateTarget::Block(api_air.block()),
                 vec![StateConstraint::new("unknown", "true")],

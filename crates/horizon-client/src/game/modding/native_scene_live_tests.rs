@@ -168,7 +168,7 @@ fn a_scene_starts_over_when_its_blocks_change() {
 /// The game's lit furnace state, as the API names it.
 fn lit_furnace(game: &super::Game<'_>) -> mod_api::BlockState {
     use crate::game::api_values::TryIntoApi as _;
-    let registry = game.pack.assets.registry;
+    let registry = &game.pack.assets.registry;
     let first = registry
         .default_state("minecraft:furnace")
         .expect("a furnace")
@@ -252,6 +252,75 @@ fn posed_scene_sections_move_independently_in_one_depth_pass() {
             batch.blends.len(),
             1,
             "both cubes test against the same depth buffer"
+        );
+    });
+}
+
+/// A vanilla block entity draws in a scene by its built-in renderer: a chest,
+/// whose block model is empty.
+#[test]
+#[ignore = "daily"]
+fn a_scene_draws_a_chest_with_the_built_in_renderer() {
+    use crate::game::api_values::TryIntoApi as _;
+    crate::game::native_entity_refs::tests::with_client_game(|game| {
+        let chest = game
+            .pack
+            .assets
+            .registry
+            .default_state("minecraft:chest")
+            .unwrap()
+            .try_into_api()
+            .unwrap();
+        let entity = || {
+            mod_api::SceneBlockEntity::new(
+                mod_api::Identifier::parse("minecraft:chest").unwrap(),
+                mod_api::item::containers::ModBlockEntityFields::default(),
+            )
+        };
+        let drawn = |blocks| {
+            let mut batch = HudBatch::scratch([320, 240]);
+            GameDrawContext::new(game, &mut batch)
+                .draw_scene(RECT, &Scene::new(blocks), view())
+                .unwrap();
+            batch.vertices.len()
+        };
+        let plain = drawn(vec![mod_api::SceneBlock::new([0, 0, 0], chest, None)]);
+        let one = drawn(vec![mod_api::SceneBlock::new(
+            [0, 0, 0],
+            chest,
+            Some(entity()),
+        )]);
+        assert!(one > plain, "the lid and body: {one} > {plain}");
+        // Two at one position stay a valid scene, as two blocks there always were.
+        let two = drawn(vec![
+            mod_api::SceneBlock::new([0, 0, 0], chest, Some(entity())),
+            mod_api::SceneBlock::new([0, 0, 0], chest, Some(entity())),
+        ]);
+        assert_eq!(two, 2 * one);
+        // At the edge of the coordinates, and beyond what is drawn.
+        let at = |pos| mod_api::SceneBlock::new(pos, chest, Some(entity()));
+        assert_eq!(drawn(vec![at([i32::MAX, 400, i32::MIN])]), one);
+        let refused = |held: usize, blocks| {
+            let mut batch = HudBatch::scratch([320, 240]);
+            batch.vertices.resize(held, bytemuck::Zeroable::zeroed());
+            let result = GameDrawContext::new(game, &mut batch).draw_scene(
+                RECT,
+                &Scene::new(blocks),
+                view(),
+            );
+            assert_eq!(batch.vertices.len(), held, "nothing is drawn");
+            result
+        };
+        assert_eq!(
+            refused(0, vec![at([0; 3]), at([0, 384, 0])]),
+            Err(SceneError::BadView)
+        );
+        assert_eq!(
+            refused(
+                crate::game::native_scene::SCENE_MAX_VERTICES - 1,
+                vec![at([0; 3])]
+            ),
+            Err(SceneError::TooManyBlocks)
         );
     });
 }
@@ -923,5 +992,260 @@ fn a_guide_ticks_another_mods_block_entity_copy_and_draws_its_changed_fields() {
         assert_eq!(real.revision(), revision);
         assert_eq!(game.world.block(0, 64, 0), state);
         assert_eq!(game.world.game_time, 500);
+    });
+}
+
+/// #20530: a mod particle spawned in a GUI scene draws a frame of its own
+/// sprite set from the packed atlas, not the smoke/dust fallback. The
+/// fixture namespace is written into the prepared resources root for the
+/// duration of the test (the atlas and particle resolution read it at
+/// game load), then removed.
+#[test]
+#[ignore = "daily"]
+fn a_scene_mod_particle_draws_its_own_sprite_set() {
+    use crate::game::native_entity_refs::tests::run_fresh_cases;
+    if run_fresh_cases(
+        "game::native_scene_live_tests::a_scene_mod_particle_draws_its_own_sprite_set",
+        "HORIZON_SCENE_SPARK_CHILD",
+        &["game"],
+    ) {
+        return;
+    }
+    struct Drift;
+    impl mod_api::ParticleProvider for Drift {
+        fn tick(&self, particle: &mut mod_api::ModParticle) {
+            particle.position[0] += 0.1;
+            particle.position[1] = 5.0;
+            particle.frame = 1;
+        }
+    }
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for SparkProvider {
+        fn register_particle_providers(
+            &self,
+            _: &mod_api::RegistrationContext,
+            event: &mut mod_api::RegisterParticleProvidersEvent<'_>,
+        ) {
+            event
+                .providers
+                .register("scenespark:spark".into(), std::sync::Arc::new(Drift));
+        }
+    }
+    struct SparkProvider;
+    // A 1x1 transparent PNG.
+    const PNG: [u8; 67] = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let base = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+    let ns = base.join("assets/scenespark");
+    std::fs::create_dir_all(ns.join("particles")).unwrap();
+    std::fs::create_dir_all(ns.join("textures/particle")).unwrap();
+    std::fs::write(
+        ns.join("particles/spark.json"),
+        br#"{"textures":["scenespark:spark_a","scenespark:spark_b"]}"#,
+    )
+    .unwrap();
+    std::fs::write(ns.join("textures/particle/spark_a.png"), PNG).unwrap();
+    std::fs::write(ns.join("textures/particle/spark_b.png"), PNG).unwrap();
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new(
+        "scenespark",
+        Box::new(SparkProvider),
+    )]
+    .into();
+    mod_platform::__private::install(mods.clone());
+    crate::game::api_values::install_parts(&mods).unwrap();
+    let root = crate::game::mods::content_root(&base, &Default::default())
+        .unwrap()
+        .prepared()
+        .to_path_buf();
+    let mut captured: Option<(
+        Option<horizon_client::hud::Rect>,
+        Option<horizon_client::hud::Rect>,
+        Vec<[f32; 2]>,
+        Vec<String>,
+        Vec<([f64; 3], [f64; 3], i32)>,
+    )> = None;
+    // `run_with` registers the mods' particle providers before the game
+    // loads; the fixture bypasses it, so register the test mod's here.
+    assert!(horizon_client::particles::register_particle_providers(
+        [(
+            "scenespark:spark".to_owned(),
+            std::sync::Arc::new(Drift) as std::sync::Arc<dyn mod_api::ParticleProvider>,
+        )]
+        .into_iter()
+        .collect(),
+    ));
+    crate::game::native_entity_refs::tests::with_game_role(
+        root,
+        crate::game::execution_role::ExecutionRole::Client,
+        |game| {
+            let key = mod_api::__private::particle_named_key("scenespark:spark")
+                .expect("the fixture particle resolved");
+            let mut batch = HudBatch::scratch([320, 240]);
+            for tick in 0..=2 {
+                let scene = Scene::new(Vec::new())
+                    .with_clock(SceneClock::new(97, tick, 0.0))
+                    .with_particles(vec![SceneParticle::new(
+                        mod_api::ParticleOptions::simple(key),
+                        [0.5, 0.5, 0.5],
+                        [0.0; 3],
+                    )]);
+                GameDrawContext::new(game, &mut batch)
+                    .draw_scene(RECT, &scene, view())
+                    .expect("the scene draws");
+            }
+            captured = Some((
+                game.gui
+                    .atlas
+                    .sprites
+                    .get("scenespark:particle/spark_a")
+                    .cloned(),
+                game.gui
+                    .atlas
+                    .sprites
+                    .get("scenespark:particle/spark_b")
+                    .cloned(),
+                batch.vertices.iter().map(|v| v.uv).collect(),
+                game.gui
+                    .atlas
+                    .sprites
+                    .keys()
+                    .filter(|k| k.contains("scenespark"))
+                    .cloned()
+                    .collect(),
+                game.scene_particles("", 97),
+            ));
+        },
+    );
+    let _ = std::fs::remove_dir_all(&ns);
+    let (spark_a, spark_b, uvs, spark_keys, positions) = captured.expect("the scene drew");
+    assert!(
+        positions
+            .iter()
+            .any(|(pos, _, _)| (pos[1] - 5.0).abs() < 1e-6),
+        "the provider ticked the scene particle: {positions:?}"
+    );
+    let b = spark_b.expect("spark_b packed into the atlas");
+    let _ = spark_a;
+    let inside = |uv: [f32; 2], r: &horizon_client::hud::Rect| {
+        uv[0] >= r.u0 && uv[0] <= r.u1 && uv[1] >= r.v0 && uv[1] <= r.v1
+    };
+    assert!(
+        uvs.iter().any(|uv| inside(*uv, &b)),
+        "no vertex uv in the provider-chosen spark frame; spark keys {spark_keys:?};          first uvs {:?}",
+        &uvs[..uvs.len().min(4)]
+    );
+}
+
+/// A model with a moved texture and a fluid, which come with UVs within one sprite, show that
+/// sprite in a scene as in the world, not the whole atlas.
+#[test]
+#[ignore = "daily"]
+fn a_block_entitys_shifted_model_and_fluid_show_their_own_sprites() {
+    use crate::game::execution_role::ExecutionRole;
+    use crate::game::native_entity_refs::tests::{run_fresh_cases, with_game_role};
+    use horizon_client::hud::HudBatch;
+    use mod_api::{
+        BlockEntityPart, BlockEntitySubmitEvent, BlockPart, BlocksEvent, ClientHost,
+        FluidBoxOptions, FluidStack, GuiLayerPostEvent, Hooks, Identifier, Registrar,
+        RegistrationContext, SceneBlockEntity, TerrainModelOptions, TerrainUvShift,
+    };
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    const BLOCK: &str = "scene_belt:casing";
+    const KIND: &str = "scene_belt:belt";
+    static STONE: AtomicU32 = AtomicU32::new(0);
+
+    struct Belt;
+    #[mod_api::horizon_part]
+    impl BlockPart for Belt {}
+    #[mod_api::horizon_part]
+    impl BlockEntityPart for Belt {
+        fn block_entity_submit(
+            &self,
+            host: &dyn ClientHost,
+            event: &mut BlockEntitySubmitEvent<'_>,
+        ) {
+            let stone = mod_api::BlockStateId(STONE.load(Relaxed));
+            let model = host.render_assets().block_state_model(stone).unwrap();
+            let mut options = TerrainModelOptions::default();
+            options.uv_shift = Some(TerrainUvShift::new(
+                "minecraft:block/stone",
+                "minecraft:block/gold_block",
+                [0.5; 2],
+                [0.25; 2],
+            ));
+            event.draw.terrain_model(model, options).unwrap();
+            let water = host.fluid_key("minecraft:water").unwrap();
+            event
+                .draw
+                .fluid_box(
+                    &FluidStack::new(water, 1000),
+                    [0.0, 1.0, 0.0, 1.0, 2.0, 1.0],
+                    FluidBoxOptions::new(false, 0.0),
+                )
+                .unwrap();
+        }
+    }
+
+    struct Machine;
+    #[mod_api::__subscriptions]
+    impl Hooks for Machine {
+        fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+            let kind = r.block_entity_type("belt").blocks(&[BLOCK]).build();
+            r.block_entity_part(&kind, Belt).unwrap();
+        }
+        fn blocks(&self, _: &RegistrationContext, event: &mut BlocksEvent<'_>) {
+            event
+                .blocks
+                .push(mod_api::Block::new(BLOCK, "minecraft:stone"));
+        }
+        fn gui_layer_post(&self, host: &dyn ClientHost, event: &mut GuiLayerPostEvent<'_>) {
+            let block = host.block_key(BLOCK).unwrap();
+            let entity =
+                SceneBlockEntity::new(Identifier::parse(KIND).unwrap(), Default::default());
+            let scene = Scene::new(vec![mod_api::SceneBlock::new(
+                [0; 3],
+                host.block_state_default(block).unwrap(),
+                Some(entity),
+            )]);
+            let view = SceneView::new([0.5, 1.0, 0.5], 30.0, 30.0, 40.0);
+            event.draw.draw_scene(RECT, &scene, view).unwrap();
+        }
+    }
+
+    if run_fresh_cases(
+        "game::native_scene_live_tests::a_block_entitys_shifted_model_and_fluid_show_their_own_sprites",
+        "HORIZON_SCENE_SHIFTED_MODEL_CHILD",
+        &["game"],
+    ) {
+        return;
+    }
+    let mods: mod_api::Mods = vec![mod_api::ModEntry::new("scene_belt", Box::new(Machine))].into();
+    mod_platform::__private::install(mods.clone());
+    crate::game::api_values::install_parts(&mods).unwrap();
+    let base = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+    let root = crate::game::mods::content_root(&base, &Default::default())
+        .unwrap()
+        .prepared()
+        .to_path_buf();
+    with_game_role(root, ExecutionRole::Client, |game| {
+        let stone = game.pack.assets.registry.default_state("minecraft:stone");
+        STONE.store(stone.unwrap().0, Relaxed);
+        let sprite = |name: &str| game.gui.atlas.sprites[name];
+        let (gold, water) = (sprite("block/gold_block"), sprite("block/water_still"));
+        let mut batch = HudBatch::scratch([320, 240]);
+        game.native_gui_layer_post("scene_belt", &mut batch);
+        let within = |r: horizon_client::hud::Rect, uv: [f32; 2]| {
+            (r.u0 - 1e-5..=r.u1 + 1e-5).contains(&uv[0])
+                && (r.v0 - 1e-5..=r.v1 + 1e-5).contains(&uv[1])
+        };
+        let count = |r| batch.vertices.iter().filter(|v| within(r, v.uv)).count();
+        // Three visible faces each, of two triangles.
+        assert_eq!((count(gold), count(water)), (18, 18));
     });
 }

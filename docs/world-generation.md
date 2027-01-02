@@ -1,6 +1,6 @@
 # World generation
 
-`crates/horizon-world/src/worldgen/` ports vanilla 26.3's generator stage by stage, in vanilla's order: structure
+`crates/horizon-world/src/worldgen/` ports vanilla 26.4.1's generator stage by stage, in vanilla's order: structure
 starts and references (`structure/`), biomes (`biome_source/`, `climate/`), noise and density (`router.rs`,
 `terrain.rs`, `aquifer/`, on `horizon_core::density` and `horizon_core::noise`), surface rules (`material_*`), carvers
 (`carver/`), then decoration (`feature_graph.rs`, `decoration*.rs`, `placement/`) and structure pieces. The entry point
@@ -23,7 +23,7 @@ decorate in that order instead of row-major.
 
 ### Data packs
 
-A world's enabled data packs (`<world>/datapacks`, in `datapacks.json`'s order) change its generation as vanilla's registries do:
+A world's enabled data packs (`<world>/datapacks`, in the order of level.dat's `DataPacks`) change its generation as vanilla's registries do:
 `worldgen::overrides` maps each pack file to the bundle it joins (noises, density functions, noise settings, material rules and
 conditions, carvers, configured and placed features, structures, structure sets, template pools, processor lists, biomes, level stems), a
 higher pack's file for an id replacing a lower one's, and its block, fluid and biome tag files to the tag bundles in pack order.
@@ -38,9 +38,9 @@ meal still place vanilla's features.
 function, the overworld noise settings (sea level 70, no aquifers, a new final density with a new noise added), a placed feature and a
 biome tag. Every site must match vanilla with the pack and differ from Horizon without it.
 
-Packs must be written for 26.3: its worldgen formats differ from 26.2's (density functions take `left`/`right`, `gradient` replaces
+Packs must be written for 26.4.1: its worldgen formats differ from 26.2's (density functions take `left`/`right`, `gradient` replaces
 `y_clamped_gradient`, noises take `base_octave`/`octave_count`, block states are strings, surface rules became the `material_rule` and
-`material_condition` registries, configured features lost `config`). Vanilla 26.3 refuses a 26.2 worldgen pack as Horizon does.
+`material_condition` registries, configured features lost `config`). Vanilla 26.4.1 refuses a 26.2 worldgen pack as Horizon does.
 
 ### Decoration order
 

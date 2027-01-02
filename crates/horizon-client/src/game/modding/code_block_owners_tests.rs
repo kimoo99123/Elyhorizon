@@ -91,7 +91,7 @@ fn an_off_code_mods_blocks_keep_still_until_it_is_on_again() {
 
 /// A ripe cane's random tick and a loose cane's scheduled tick.
 fn ticks(game: &mut Game<'_>) {
-    let registry = game.pack.assets.registry;
+    let registry = &game.pack.assets.registry;
     let air = registry.default_state("minecraft:air").unwrap();
     let sand = registry.default_state("minecraft:sand").unwrap();
     let cane = |age: &str| {
@@ -138,7 +138,7 @@ fn ticks(game: &mut Game<'_>) {
 
 /// A TNT template beside a new power source.
 fn neighbour(game: &mut Game<'_>) {
-    let registry = game.pack.assets.registry;
+    let registry = &game.pack.assets.registry;
     let air = registry.default_state("minecraft:air").unwrap();
     let tnt = registry.default_state("frost:tnt").unwrap();
     let power = registry.default_state("minecraft:redstone_block").unwrap();
@@ -193,7 +193,7 @@ fn furnace(game: &mut Game<'_>) {
         .unwrap(),
     );
     game.update_chunk_tickets();
-    assert!(game.block_ticking_area()(8, 8), "the furnace's chunk ticks");
+    assert!(game.block_ticking_at(8, 8), "the furnace's chunk ticks");
     let lit = |game: &Game<'_>| match game.world.block_entities.get(&pos) {
         Some(BlockEntity::Furnace(f)) => f.lit_remaining,
         _ => panic!("no furnace"),

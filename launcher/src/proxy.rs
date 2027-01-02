@@ -3,8 +3,8 @@
 //! `proxy` in `settings.json`) wins; without it the usual `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`
 //! and `NO_PROXY` variables apply, so a launcher started from a shell that has them needs nothing.
 //!
-//! What goes through it: Horizon's releases and the launcher's own update, Minecraft's files and
-//! Java from Mojang, Modrinth, CurseForge, Horizon's mod registry, pictures, Microsoft sign-in,
+//! What goes through it: KNG Client's releases and the launcher's own update, Minecraft's files and
+//! Java from Mojang, Modrinth, CurseForge, KNG Client's mod registry, pictures, Microsoft sign-in,
 //! Tailscale's API, the jars a modpack import downloads, and the crates and horizon-mixins a
 //! native build's Cargo downloads ([`for_programs`]). A local address never does, and the
 //! Servers page's calls to a game server's API (`servers.rs`) build their agent without it: they
@@ -16,11 +16,18 @@
 //! own — the setting in `settings.json`, kept in memory so a request doesn't read the file — and
 //! hands the address to the parts that build their agents.
 use crate::backend::Settings;
-use std::sync::Mutex;
+use rustls::pki_types::CertificateDer;
+use rustls::RootCertStore;
+use std::io::BufReader;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+pub type ProxyState = Option<(Option<String>, Option<String>)>;
 
 /// The launcher's setting, as `announce` last read it, or None before it has: a request shouldn't
 /// read `settings.json` every time, and an import fetches hundreds of jars.
-static SET: Mutex<Option<Option<String>>> = Mutex::new(None);
+static SET: Mutex<ProxyState> = Mutex::new(None);
+
+static SHARED_TLS_CONFIG: Mutex<Option<Arc<rustls::ClientConfig>>> = Mutex::new(None);
 
 /// The proxy address to reach `url` through: the launcher's setting, else the environment's, unless
 /// `url` is a local address or `NO_PROXY` names its host.
@@ -88,11 +95,12 @@ pub(crate) fn redirect_target(current: &str, location: &str) -> Option<String> {
 
 /// `builder`, reaching `url` through the proxy when one is set. For the parts that ask for a few
 /// addresses; the ones that fetch file after file keep their agent instead (`keep`).
-pub fn agent(builder: ureq::AgentBuilder, url: &str) -> ureq::AgentBuilder {
-    match for_url(url) {
+pub fn agent(mut builder: ureq::AgentBuilder, url: &str) -> ureq::AgentBuilder {
+    builder = match for_url(url) {
         Some(proxy) => builder.proxy(proxy),
         None => builder,
-    }
+    };
+    tls_config(builder)
 }
 
 /// The launcher's setting for the programs it starts that download by themselves, in curl's
@@ -133,45 +141,72 @@ pub fn refuse(spec: &str) -> Option<String> {
 ///
 /// The environment's is left to them: they read it per address (`HTTPS_PROXY` for an https jar,
 /// `HTTP_PROXY` for an http one), the way the launcher does for its own.
-pub fn announce(setting: Option<String>) {
-    let spec = setting
-        .map(|p| p.trim().to_owned())
-        .filter(|p| !p.is_empty());
-    *held() = Some(spec.clone());
-    horizon_port_pack::net::set_proxy(spec);
+pub fn announce(proxy: Option<String>, cert_path: Option<String>) {
+    let spec = proxy.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty());
+
+    let mut set = held();
+    *set = Some((spec, cert_path));
+    publish(&set);
+}
+
+pub fn cert_config() -> Option<String> {
+    held().as_ref().and_then(|(_, cert)| cert.clone())
 }
 
 /// The launcher's setting: read from `settings.json` the first time it is needed and kept after
 /// that, so a download doesn't read the file once per file.
 fn setting() -> Option<String> {
     let mut set = held();
-    match set.clone() {
-        Some(kept) => kept,
-        None => {
-            let read = written();
-            *set = Some(read.clone());
-            read
-        }
+    if let Some((proxy, _)) = &*set {
+        return proxy.clone();
     }
-}
-
-/// The launcher's setting as it is written down, or None when there is none.
-fn written() -> Option<String> {
-    Settings::load()
+    let settings = Settings::load();
+    let read = settings
         .proxy
         .map(|p| p.trim().to_owned())
-        .filter(|p| !p.is_empty())
+        .filter(|p| !p.is_empty());
+    *set = Some((read.clone(), settings.custom_cert_path));
+    // The ureq agents build their TLS config from this one, so a cert read from the settings
+    // reaches them as it reaches the reqwest clients.
+    publish(&set);
+    read
 }
 
 /// The setting's lock, even after a thread panicked while holding it: an address lost to a panic
 /// is worse than an old one kept.
-fn held() -> std::sync::MutexGuard<'static, Option<Option<String>>> {
+fn held() -> MutexGuard<'static, ProxyState> {
     SET.lock().unwrap_or_else(|e| e.into_inner())
 }
+
+/// Path to the custom CA certificate to pass to child processes (Cargo reads it via
+/// `CARGO_HTTP_CAINFO`).
+pub fn cert_for_programs() -> Option<String> {
+    cert_config()
+}
+
+/// Held by the tests that change the TLS setting, which the whole test binary shares.
+#[cfg(test)]
+pub(crate) static TLS_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    const TEST_PEM: &str = r#"-----BEGIN CERTIFICATE-----
+MIICbjCCAfOgAwIBAgIQYvYybOXE42hcG2LdnC6dlTAKBggqhkjOPQQDAzB4MQsw
+CQYDVQQGEwJFUzERMA8GA1UECgwIRk5NVC1SQ00xDjAMBgNVBAsMBUNlcmVzMRgw
+FgYDVQRhDA9WQVRFUy1RMjgyNjAwNEoxLDAqBgNVBAMMI0FDIFJBSVogRk5NVC1S
+Q00gU0VSVklET1JFUyBTRUdVUk9TMB4XDTE4MTIyMDA5MzczM1oXDTQzMTIyMDA5
+MzczM1oweDELMAkGA1UEBhMCRVMxETAPBgNVBAoMCEZOTVQtUkNNMQ4wDAYDVQQL
+DAVDZXJlczEYMBYGA1UEYQwPVkFURVMtUTI4MjYwMDRKMSwwKgYDVQQDDCNBQyBS
+QUlaIEZOTVQtUkNNIFNFUlZJRE9SRVMgU0VHVVJPUzB2MBAGByqGSM49AgEGBSuB
+BAAiA2IABPa6V1PIyqvfNkpSIeSX0oNnnvBlUdBeh8dHsVnyV0ebAAKTRBdp20LH
+sbI6GA60XYyzZl2hNPk2LEnb80b8s0RpRBNm/dfF/a82Tc4DTQdxz69qBdKiQ1oK
+Um8BA06Oi6NCMEAwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYD
+VR0OBBYEFAG5L++/EYZg8k/QQW6rcx/n0m5JMAoGCCqGSM49BAMDA2kAMGYCMQCu
+SuMrQMN0EfKVrRYj3k4MGuZdpSRea0R7/DjiT8ucRRcRTBQnJlU5dUoDzBOQn5IC
+MQD6SmxgiHPz7riYYqnOK8LZiqZwMR2vsJRM60/G49HzYqc8/5MuB1xJAWdpEgJy
+v+c=
+-----END CERTIFICATE-----"#;
 
     #[test]
     fn a_local_address_takes_no_proxy() {
@@ -288,5 +323,150 @@ mod tests {
                 "{spec}"
             );
         }
+    }
+
+    #[test]
+    fn test_validate_cert_file() {
+        let dir = std::env::temp_dir().join(format!("horizon-cert-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Missing file
+        let missing = dir.join("missing_cert.pem");
+        assert!(validate_cert_file(missing.to_str().unwrap()).is_err());
+
+        // 2. Invalid content
+        let invalid = dir.join("invalid_cert.txt");
+        std::fs::write(&invalid, "not a cert").unwrap();
+        assert!(validate_cert_file(invalid.to_str().unwrap()).is_err());
+
+        // 3. Valid PEM
+        let valid_pem = dir.join("valid_cert.pem");
+        std::fs::write(&valid_pem, TEST_PEM).unwrap();
+        assert!(validate_cert_file(valid_pem.to_str().unwrap()).is_ok());
+
+        // 4. Valid DER (extracted from the PEM)
+        let mut cursor = std::io::BufReader::new(TEST_PEM.as_bytes());
+        let der_bytes = rustls_pemfile::certs(&mut cursor)
+            .flatten()
+            .next()
+            .expect("Test PEM must contain a valid cert")
+            .to_vec();
+
+        let valid_der = dir.join("valid_cert.der");
+        std::fs::write(&valid_der, der_bytes).unwrap();
+        assert!(validate_cert_file(valid_der.to_str().unwrap()).is_ok());
+
+        // Cleanup
+        let _ = std::fs::remove_file(&invalid);
+        let _ = std::fs::remove_file(&valid_pem);
+        let _ = std::fs::remove_file(&valid_der);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn test_multi_cert_pem_bundle() {
+        // A bundle with two certificates: parse_certs should accept at least one.
+        let bundle = format!("{TEST_PEM}\n{TEST_PEM}");
+        let dir =
+            std::env::temp_dir().join(format!("horizon-multicert-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let path = dir.join("bundle.pem");
+        std::fs::write(&path, &bundle).unwrap();
+
+        assert!(validate_cert_file(path.to_str().unwrap()).is_ok());
+        assert!(!parse_certs(bundle.as_bytes()).is_empty());
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn ssl_cert_file_is_read_from_the_environment() {
+        // Snapshot and restore the previous value.
+        let previous = std::env::var_os("SSL_CERT_FILE");
+        let dir = std::env::temp_dir().join(format!("horizon-ssl-cert-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert_path = dir.join("env_cert.pem");
+        std::fs::write(&cert_path, TEST_PEM).unwrap();
+
+        unsafe {
+            std::env::set_var("SSL_CERT_FILE", cert_path.to_str().unwrap());
+        }
+        assert!(build_tls_config(None).is_some());
+
+        match previous {
+            Some(v) => unsafe {
+                std::env::set_var("SSL_CERT_FILE", v);
+            },
+            None => unsafe {
+                std::env::remove_var("SSL_CERT_FILE");
+            },
+        }
+        let _ = std::fs::remove_file(&cert_path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// One TLS connection after another on the loopback, each answered with an empty 200, by a
+    /// server whose certificate only `tests/tls/ca.pem` vouches for.
+    fn private_issuer_server() -> String {
+        use std::io::{Read, Write};
+        let chain = rustls_pemfile::certs(&mut &include_bytes!("../tests/tls/leaf.pem")[..])
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key =
+            rustls_pemfile::private_key(&mut &include_bytes!("../tests/tls/leaf-key.pem")[..])
+                .unwrap()
+                .unwrap();
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "https://127.0.0.1:{}/",
+            listener.local_addr().unwrap().port()
+        );
+        std::thread::spawn(move || {
+            for socket in listener.incoming().flatten() {
+                let connection = rustls::ServerConnection::new(config.clone()).unwrap();
+                let mut tls = rustls::StreamOwned::new(connection, socket);
+                // A client that refuses the certificate ends the handshake here.
+                if tls.read(&mut [0; 4096]).is_ok() {
+                    let _ = tls.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    tls.conn.send_close_notify();
+                    let _ = tls.flush();
+                }
+            }
+        });
+        url
+    }
+
+    /// Through a kept agent, so that changing only the certificate must also drop the old one.
+    #[test]
+    fn a_private_issuer_is_trusted_only_once_its_certificate_is_set() {
+        let _lock = TLS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let url = private_issuer_server();
+        let get = || {
+            let response = horizon_port_pack::net::agent(&url).get(&url).call();
+            response.map(|r| r.status()).map_err(|e| e.to_string())
+        };
+        let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/tls/ca.pem");
+
+        announce(None, None);
+        assert!(get().is_err(), "the default roots must refuse it");
+        announce(None, Some(ca.to_owned()));
+        let trusted = get();
+        announce(None, None);
+        assert_eq!(trusted, Ok(200));
+        assert!(get().is_err(), "removing the certificate must take effect");
     }
 }

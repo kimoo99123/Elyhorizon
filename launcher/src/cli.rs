@@ -1,36 +1,34 @@
 //! `horizon-launcher <subcommand>`: the same steps as the window, from a terminal. Every
 //! command goes through `backend`; this file only parses arguments and prints.
+mod args;
+mod content;
+mod developer_builds;
+mod instance;
+mod instance_output;
+mod mods;
+mod native_build;
+#[path = "cli_native_permission.rs"]
+mod native_permission_impl;
+mod play;
+mod preferences;
 mod progress;
-use progress::{native_progress, progress};
+mod reports;
+mod settings_output;
+mod system;
+mod versions;
 
 use clap::{Parser, Subcommand};
 use horizon_launcher::account::{self, Accounts, SignIn, SignInState};
 use horizon_launcher::backend::{self, Release};
 use horizon_launcher::github_mods;
+use horizon_launcher::held_update;
 use horizon_launcher::i18n::{tr, trf};
 use horizon_launcher::instances;
 use horizon_launcher::loaders;
 use horizon_launcher::native_mods;
 use horizon_launcher::other_launchers;
 use horizon_launcher::server_list;
-use horizon_launcher::storage::{Category, Storage};
-#[derive(Clone, Debug)]
-enum ClearStorage {
-    All,
-    Row(Category),
-}
-fn parse_storage_row(value: &str) -> Result<ClearStorage, String> {
-    use clap::ValueEnum;
-    if value == "all" {
-        Ok(ClearStorage::All)
-    } else {
-        Category::ALL
-            .into_iter()
-            .find(|category| category.to_possible_value().unwrap().get_name() == value)
-            .map(ClearStorage::Row)
-            .ok_or_else(|| tr("Unknown").into())
-    }
-}
+use horizon_launcher::storage::Storage;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -49,7 +47,7 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum JavaCmd {
-    /// The Java runtimes Horizon downloaded from Mojang and the ones installed on this computer
+    /// The Java runtimes KNG Client downloaded from Mojang and the ones installed on this computer
     List,
     /// Download Mojang's Java runtime: a major (8, 16, 17, 21, 25) or a component name from a
     /// version's JSON (java-runtime-delta)
@@ -231,7 +229,7 @@ enum InstanceCmd {
         #[arg(long)]
         copy: Option<String>,
         /// Make a Minecraft: Java Edition instance of this version (1.21.4, latest or
-        /// latest-snapshot) instead of a Horizon one
+        /// latest-snapshot) instead of a KNG Client one
         #[arg(long, conflicts_with = "copy")]
         minecraft: Option<String>,
         /// With this mod loader: fabric, quilt, forge or neoforge
@@ -283,7 +281,7 @@ enum InstanceCmd {
     /// Rename an instance (its folder stays)
     Rename { instance: String, name: String },
     /// Delete an instance: its folder (worlds, options, packs) goes to the Trash, where you can
-    /// get it back. Horizon's own instance stays
+    /// get it back. KNG Client's own instance stays
     Delete { instance: String },
     /// Set an instance's icon: a block or item name from your prepared files (grass_block),
     /// a colour (#3fa7d6), or none
@@ -295,9 +293,9 @@ enum InstanceCmd {
     },
     /// Make Play start this instance
     Select { instance: String },
-    /// Keep an instance on one installed Horizon version, or "latest" to follow updates again
+    /// Keep an instance on one installed KNG Client version, or "latest" to follow updates again
     Version { instance: String, version: String },
-    /// Export an instance (or a port) to share: its settings, packs, Horizon mods and the worlds
+    /// Export an instance (or a port) to share: its settings, packs, KNG Client mods and the worlds
     /// named, as a .mrpack (resource packs from Modrinth listed by download) or a zip. Never
     /// logs, screenshots or account data; worlds go without their per-player files.
     /// The saved Multiplayer server list, including its addresses, is also included.
@@ -358,7 +356,7 @@ enum InstanceCmd {
         #[arg(long)]
         instance: Option<String>,
         /// A .mrpack becomes a Minecraft: Java Edition instance with its Minecraft version, mod
-        /// loader, mods and overrides, instead of a Horizon instance or a Modpacks import
+        /// loader, mods and overrides, instead of a KNG Client instance or a Modpacks import
         #[arg(long)]
         java: bool,
     },
@@ -557,7 +555,7 @@ enum ModsCmd {
         #[arg(long)]
         instance: Option<String>,
     },
-    /// Search for packs Horizon loads, or for what a Java instance runs (made for its
+    /// Search for packs KNG Client loads, or for what a Java instance runs (made for its
     /// Minecraft version and loader)
     Search {
         text: Vec<String>,
@@ -613,7 +611,7 @@ enum ModsCmd {
     /// Install a native mod from a GitHub link (docs/modding/src/how-to/native-mods.md, "Install from GitHub"):
     /// https://github.com/OWNER/REPO (its latest release, else its default branch),
     /// .../releases/tag/TAG, .../tree/REF or .../commit/SHA. Resolved to an exact release file or
-    /// commit, checked like a registry mod. NOT reviewed by the Horizon registry
+    /// commit, checked like a registry mod. NOT reviewed by the KNG Client registry
     AddGithub {
         url: String,
         /// The mod to install when the link holds several
@@ -674,7 +672,7 @@ enum KindArg {
     Mod,
     Resource,
     Modpack,
-    /// Horizon's own shader packs (Horizon's registry only)
+    /// KNG Client's own shader packs (KNG Client's registry only)
     Shader,
     /// Data packs (Modrinth): install one into a world with `mods install <pack> --world <name>`
     Datapack,
@@ -685,7 +683,7 @@ enum SourceArg {
     Modrinth,
     /// CurseForge support is coming soon
     Curseforge,
-    /// Horizon's own registry: mods, modpacks and resource packs made for Horizon, reviewed
+    /// KNG Client's own registry: mods, modpacks and resource packs made for KNG Client, reviewed
     Horizon,
 }
 
@@ -705,7 +703,7 @@ impl SourceArg {
 enum Cmd {
     /// Write a shell completion script to stdout
     Completions { shell: clap_complete::Shell },
-    /// List Horizon releases, or the installed versions
+    /// List KNG Client releases, or the installed versions
     Versions {
         /// Only the versions installed here (no network)
         #[arg(long)]
@@ -817,7 +815,7 @@ enum Cmd {
         update_lock: bool,
     },
     /// Native mods (docs/modding/src/how-to/native-mods.md): compile flat Rust mod projects against the instance's exact
-    /// Horizon source revision with the launcher's own Rust, as the version the instance then
+    /// KNG Client source revision with the launcher's own Rust, as the version the instance then
     /// plays. Not sandboxed: the mods' code runs with your rights
     NativeBuild {
         /// Discover internal uses through compiler diagnostics. Prints resolved declarations
@@ -853,10 +851,10 @@ enum Cmd {
         instance: Option<String>,
         /// The installed version whose game files the build reuses, and whose commit it builds on
         /// when no mod pins one (default: the one the instance plays, so a rebuild stays on its
-        /// Horizon)
+        /// KNG Client)
         #[arg(long)]
         version: Option<String>,
-        /// Move to the newest installed release or Nightly instead of the Horizon the instance
+        /// Move to the newest installed release or Nightly instead of the KNG Client the instance
         /// plays (rebuilds the mods for that pinned SDK)
         #[arg(long, conflicts_with = "version")]
         update: bool,
@@ -887,7 +885,7 @@ enum Cmd {
         action: Option<AccountCmd>,
     },
     /// Show the launcher's settings, or set one (the Settings page): selected-version TAG
-    /// (use this version for the selected Horizon instance), game-architecture auto|x64|arm64,
+    /// (use this version for the selected KNG Client instance), game-architecture auto|x64|arm64,
     /// minecraft-dir PATH, server-dir PATH ("default" resets a folder), install-new-versions
     /// on|off, prune-old-versions on|off (delete old versions after an install, keeping the
     /// ones instances use and the newest few), keep-versions N (how many of the
@@ -896,7 +894,7 @@ enum Cmd {
     /// system|en|fr|ru|de|zh|es|uk|pl (the window's language; system follows the computer's), accent
     /// violet|blue|teal|green|amber|red|pink|#rrggbb|DEGREES (a named accent, any colour, or any
     /// hue), background PATH (a picture behind Home; "default"
-    /// shows Horizon's landscape), cache-limit-gib N (managed cache limit
+    /// shows KNG Client's landscape), cache-limit-gib N (managed cache limit
     /// in GiB: 10, 25 (default), 50, 100; 0 disables automatic cleanup)
     Settings {
         #[arg(value_parser = SETTING_KEYS)]
@@ -932,16 +930,16 @@ enum Cmd {
         #[arg(long)]
         crash: bool,
     },
-    /// Look for a newer Horizon release and launcher, and install them
+    /// Look for a newer KNG Client release and launcher, and install them
     Update {
         /// Only report what is available
         #[arg(long)]
         check: bool,
     },
-    /// Drop Horizon's saved releases and registry lists (and a damaged roles file), then fetch
+    /// Drop KNG Client's saved releases and registry lists (and a damaged roles file), then fetch
     /// them again. This lowers the rollback floor to what the hosts serve now
     DistReset,
-    /// Linux: put Horizon in the applications menu (an entry and the icon, under
+    /// Linux: put KNG Client in the applications menu (an entry and the icon, under
     /// $XDG_DATA_HOME), or take it out with --remove
     DesktopEntry {
         /// Remove the entry and the icon, and stop adding them back
@@ -1065,6 +1063,7 @@ const SETTING_KEYS: [&str; 13] = [
     "keep-versions",
     "game-architecture",
     "proxy",
+    "custom-cert-path",
     "while-playing",
     "language",
     "accent",
@@ -1143,7 +1142,10 @@ fn set_setting(s: &mut backend::Settings, key: &str, value: &str) -> Result<(), 
             s.language = match value.trim() {
                 "system" | "default" => None,
                 code => Some(Language::parse(code).ok_or_else(|| {
-                    format!("{value}: say system, en, fr, ru, de, zh, es, uk, pl or pt-br")
+                    trf(
+                        "{value}: say system or a language code such as en, fr or de",
+                        &[("value", value)],
+                    )
                 })?),
             }
         }
@@ -1170,7 +1172,36 @@ fn set_setting(s: &mut backend::Settings, key: &str, value: &str) -> Result<(), 
                 s.proxy = Some(value.trim().to_string());
             }
         }
+        "custom-cert-path" => {
+            if value == "default" || value.is_empty() {
+                s.custom_cert_path = None;
+            } else {
+                horizon_launcher::proxy::validate_cert_file(value)?;
+                s.custom_cert_path = Some(value.to_string());
+            }
+        }
         _ => return Err(format!("No setting {key}.")),
+    }
+    Ok(())
+}
+
+fn reject_native_build_json_diagnostics(
+    as_json: bool,
+    timings: bool,
+    verbose: bool,
+) -> Result<(), String> {
+    if as_json && (timings || verbose) {
+        return Err(tr("--timings and --verbose cannot be used with --json.").into());
+    }
+    Ok(())
+}
+
+fn validate_cli(cli: &Cli) -> Result<(), String> {
+    if let Some(Cmd::NativeBuild {
+        timings, verbose, ..
+    }) = &cli.command
+    {
+        reject_native_build_json_diagnostics(cli.json, *timings, *verbose)?;
     }
     Ok(())
 }
@@ -1186,7 +1217,18 @@ pub fn run() -> Option<i32> {
             definition = definition.mut_subcommand(name, |c| c.hide(true));
         }
     }
-    let cli = Cli::from_arg_matches(&definition.get_matches()).unwrap_or_else(|e| e.exit());
+    let cli = definition
+        .try_get_matches()
+        .and_then(|matches| Cli::from_arg_matches(&matches))
+        .unwrap_or_else(|e| {
+            crate::startup::cleanup_updates();
+            e.exit()
+        });
+    if let Err(e) = validate_cli(&cli) {
+        crate::startup::cleanup_updates();
+        eprintln!("error: {e}");
+        return Some(1);
+    }
     let command = cli.command?;
     // The one-time native-consent migration, before any command can install or build a
     // native mod: mods turned on now are grandfathered, later arrivals are not.
@@ -1204,6 +1246,9 @@ pub fn run() -> Option<i32> {
             result
         }
     });
+    if let Some(step) = step {
+        horizon_launcher::launcher_log::outcome(step, matches!(result, Ok(0)));
+    }
     Some(match result {
         Ok(code) => code,
         Err(e) => {
@@ -1219,13 +1264,37 @@ fn json(value: serde_json::Value) {
 
 /// Runs a game process in this terminal and reports how it ended.
 fn attached(cmd: Command) -> Result<i32, String> {
+    attached_with_recheck(cmd, None)
+}
+
+/// [`attached`], rechecking `recheck`'s ownership on a thread once the game spawned (the
+/// thread runs beside the wait): a game that played on its kept answer is asked about again
+/// while it runs, and a start that never spawned asks nothing.
+fn attached_with_recheck(cmd: Command, recheck: Option<String>) -> Result<i32, String> {
     let (mut cmd, mut runtime) = backend::prepare_command(cmd)?;
     if let Some(warning) = runtime.warning.take() {
         eprintln!("warning: {warning}");
     }
-    let status = backend::spawn_attached(&mut cmd)
-        .and_then(|mut child| child.wait())
-        .map_err(|e| format!("Could not start {:?}: {e}", cmd.get_program()))?;
+    let mut child = backend::starting(&mut cmd, |cmd| {
+        backend::spawn_attached(cmd)
+            .map_err(|e| format!("Could not start {:?}: {e}", cmd.get_program()))
+    })?;
+    let recheck_thread = recheck.map(|uuid| {
+        std::thread::spawn(move || {
+            let _ = account::session::recheck_with_progress(&uuid, &|_| {});
+        })
+    });
+    let status = child
+        .wait()
+        .map_err(|e| format!("Could not start {:?}: {e}", cmd.get_program()));
+    // Joined before returning: a game that exits at once must not let this
+    // process end before the recheck has saved its answer (a fresh "no"
+    // blocks the next Play); a long game leaves the thread long done, so
+    // the join is immediate then.
+    if let Some(thread) = recheck_thread {
+        let _ = thread.join();
+    }
+    let status = status?;
     #[cfg(unix)]
     {
         horizon_launcher::process::supervisor::exit_code(status).map_err(|error| error.to_string())
@@ -1260,80 +1329,10 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
                 &mut std::io::stdout(),
             );
         }
-        Cmd::Versions { installed: true } => {
-            let installed = backend::installed();
-            let selected = instances::selected().resolve_version(None).ok();
-            if as_json {
-                json(serde_json::json!({ "installed": installed, "selected": selected }));
-            } else if installed.is_empty() {
-                println!("No version is installed.");
-            }
-            for tag in installed.iter().filter(|_| !as_json) {
-                let mark = if selected.as_ref() == Some(tag) {
-                    "*"
-                } else {
-                    " "
-                };
-                let state = if !backend::check_prepared(tag) {
-                    "not prepared"
-                } else if backend::has_sounds(tag) {
-                    "prepared"
-                } else {
-                    "prepared, no sounds (prepare again)"
-                };
-                let label =
-                    horizon_launcher::developer_install::label(tag).unwrap_or_else(|| tag.clone());
-                println!("{mark} {label}  {state}");
-            }
-        }
-        Cmd::Versions { installed: false } => {
-            let releases = backend::releases()?;
-            if as_json {
-                json(releases.iter().map(release_json).collect());
-                return Ok(0);
-            }
-            let installed = backend::installed();
-            for r in &releases {
-                let state = match (installed.contains(&r.tag), r.asset.is_some()) {
-                    (true, _) => "installed",
-                    (false, true) => "",
-                    (false, false) => "no build for this platform",
-                };
-                println!("{:<15} {}  {}", r.tag, r.date, state);
-            }
-        }
-        Cmd::Install { tag } => {
-            let label = format!("Installing {tag}");
-            let tag = backend::install_tag(&tag, false, progress(label))?;
-            if as_json {
-                json(
-                    serde_json::json!({ "installed": tag, "prepared": backend::check_prepared(&tag) }),
-                );
-            } else if backend::check_prepared(&tag) {
-                println!(
-                    "Installed {tag}. It is prepared already, from another installed version."
-                );
-            } else {
-                println!(
-                    "Installed {tag}. Prepare it next: horizon-launcher prepare --version {tag}"
-                );
-            }
-        }
-        Cmd::Storage { clear } => {
-            let storage = Storage::open().map_err(native_mods::cache_error)?;
-            let (row, all) = match clear {
-                Some(ClearStorage::Row(row)) => (Some(row), false),
-                Some(ClearStorage::All) => (None, true),
-                None => (None, false),
-            };
-            let report = storage.report(row, all).map_err(native_mods::cache_error)?;
-            println!("{}", serde_json::to_string_pretty(&report).unwrap());
-            if row.is_some() || all {
-                if let Some(kept) = report.rows.iter().flat_map(|row| &row.kept).next() {
-                    return Err(kept.reason.clone());
-                }
-            }
-        }
+        Cmd::Versions { installed: true } => versions::installed(as_json)?,
+        Cmd::Versions { installed: false } => versions::available(as_json)?,
+        Cmd::Install { tag, download_only } => versions::install(tag, download_only, as_json)?,
+        Cmd::Storage { clear } => preferences::storage(clear)?,
         Cmd::NativeLock {
             folder,
             update_lock,
@@ -1352,136 +1351,28 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
             profile,
             mixins_from_source,
             back_up_worlds,
-        } => {
-            native_permission(trust_native_code)?;
-            native_mods::mixins_from_source(mixins_from_source);
-            // One refreshed snapshot of the lists for the whole command, as the app's builds.
-            let _lists = native_mods::Operation::start();
-            if catalog {
-                let discovered =
-                    native_mods::pinned_catalog_with_modules(&folder.expect("required by clap"))?;
-                let destination = catalog_output.ok_or("--catalog requires --catalog-output")?;
-                let destination = discovered.snapshot(&destination)?;
-                println!("{}", destination.display());
-                return Ok(0);
-            }
-            if sync_internals {
-                let entries = native_mods::sync_internals(&folder.expect("required by clap"))?;
-                println!(
-                    "{}",
-                    serde_json::to_string(&entries).map_err(|error| error.to_string())?
-                );
-                return Ok(0);
-            }
-            let progress = native_progress(std::io::stderr().is_terminal());
-            let steps = |step| {
-                if let Some(label) = progress(step) {
-                    eprintln!("{label}");
-                }
-            };
-            if let Some(output) = server_output {
-                // Export mode: a standalone server engine in `output`. No instance is read
-                // or changed, and no launcher config is written; `folder` is required (clap).
-                let folder = folder.unwrap();
-                let base = match &version {
-                    Some(v) => backend::resolve_version(Some(v))?,
-                    // The instance's version is never looked at here: the newest installed
-                    // release or Nightly, or that one with `--update` (never a native build).
-                    None => native_mods::base_for(None, &backend::installed(), update)
-                        .ok_or_else(backend::no_version_installed)?,
-                };
-                let built = native_mods::build_server(
-                    &base,
-                    &folder,
-                    &output,
-                    profile,
-                    allow_jar_downloads,
-                    steps,
-                    registry_consent,
-                )?;
-                let built = std::path::absolute(&built).unwrap_or(built);
-                let path = built.display().to_string();
-                println!(
-                    "{}",
-                    trf("Built the server engine: {path}", &[("path", &path)])
-                );
-                println!(
-                    "{}",
-                    tr(
-                        "Point the server at it: set engine.path to this file in the server's \
-                        server.toml (docs/hosting.md); the launcher writes nothing itself."
-                    )
-                );
-                return Ok(0);
-            }
-            let target = match &instance {
-                Some(name) => instances::find(name)?,
-                None => instances::selected(),
-            };
-            let target = match profile {
-                Some(profile) => {
-                    instances::edit(&target.id, |meta| meta.native_profile = Some(profile))?
-                }
-                None => target,
-            };
-            let base = match version {
-                Some(v) => backend::resolve_version(Some(&v))?,
-                None => {
-                    let plays = target.resolve_version(None).ok();
-                    native_mods::base_for(plays.as_deref(), &backend::installed(), update)
-                        .ok_or_else(backend::no_version_installed)?
-                }
-            };
-            let explicit = folder.is_some() || profile.is_some();
-            let profile = explicit.then_some(target.native_profile);
-            let asked = native_mods::Asked {
-                caller: native_mods::Caller::CommandLine,
-                back_up: back_up_worlds,
-            };
-            // The installed mods are staged once this build has its turn: never before a wait.
-            let built = match folder {
-                Some(folder) => native_mods::build(
-                    &base,
-                    &folder,
-                    &target,
-                    profile,
-                    asked,
-                    steps,
-                    registry_consent,
-                ),
-                None => native_mods::build_installed(
-                    &base,
-                    &target,
-                    profile,
-                    asked,
-                    steps,
-                    registry_consent,
-                ),
-            };
-            let built = built.map_err(|error| {
-                    if let native_mods::Failed::Worlds(stake) = &error {
-                        return trf(
-                            "{error}\n{stay}: nothing changed. Or run again with --back-up-worlds to back them up into {backups} and build without the mods named.",
-                            &[
-                                ("error", &stake.text),
-                                ("stay", &native_mods::fit::stay(&stake.stay)),
-                                ("backups", &stake.backups.display().to_string()),
-                            ],
-                        );
-                    }
-                    let error = String::from(error);
-                    if error.starts_with(native_mods::MISMATCH) {
-                        trf("{error} Run `cargo horizon-mod update --horizon {commit}` in each mod's folder to pin it to this game, then build again.", &[("error", &error), ("commit", &base)])
-                    } else { error }
-                })?;
-            println!(
-                "{}",
-                trf(
-                    "{build} built and selected for its instance.",
-                    &[("build", &built)]
-                )
-            );
-        }
+            timings,
+            verbose,
+        } => native_build::run(
+            native_build::Options {
+                sync_internals,
+                catalog,
+                catalog_output,
+                folder,
+                server_output,
+                allow_jar_downloads,
+                instance,
+                version,
+                update,
+                trust_native_code,
+                profile,
+                mixins_from_source,
+                back_up_worlds,
+                timings,
+                verbose,
+            },
+            as_json,
+        )?,
         Cmd::DeveloperInstall(args) => developer_builds::install(args, as_json)?,
         Cmd::Remove { tag } => {
             backend::remove_version(&tag)?;
@@ -1496,42 +1387,7 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
             minecraft,
             download,
             version,
-        } => {
-            // What Play would start: the selected instance's version (a Java one has none).
-            let selected = instances::selected();
-            let tag = match selected.java {
-                None => selected.resolve_version(version.as_deref())?,
-                Some(_) => backend::resolve_version(version.as_deref())?,
-            };
-            let minecraft = backend::minecraft_dir(minecraft)?;
-            let from = if download {
-                backend::MinecraftFrom::Mojang
-            } else {
-                backend::MinecraftFrom::Install
-            };
-            let tag = backend::prepared_in(&tag);
-            let (preparer, minecraft) =
-                backend::preparer(&tag, &minecraft, from, &|line| eprintln!("{line}"))?;
-            backend::sounds(&tag, &minecraft, &|line| println!("{line}"));
-            match preparer {
-                backend::Preparer::Process(cmd) => {
-                    let code = attached(cmd)?;
-                    if code != 0 {
-                        return Ok(code);
-                    }
-                }
-                backend::Preparer::InProcess(options) => {
-                    backend::prepare_in_process(&options, &|line| println!("{line}"))?
-                }
-            }
-            if !backend::check_prepared(&tag) {
-                return Err(trf(
-                    "The preparation of {version} ended, but its files are still not ready, so the game can't start.",
-                    &[("version", &tag)],
-                ));
-            }
-            println!("{tag} is prepared.");
-        }
+        } => return play::prepare(minecraft, download, version),
         Cmd::Play {
             allow_jar_downloads,
             version,
@@ -1553,7 +1409,7 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
                 {
                     return Err(format!(
                         "{} plays Minecraft: Java Edition: --version, --world, --creative, \
-                         --join and --account are for Horizon instances.",
+                         --join and --account are for KNG Client instances.",
                         instance.name
                     ));
                 }
@@ -1632,37 +1488,12 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
             version,
             accept_eula,
             allow_jar_downloads,
-        } => {
-            let tag = backend::resolve_version(version.as_deref())?;
-            let dir = backend::server_dir(dir);
-            // The server inherits this terminal, so typed lines reach its console.
-            let mut cmd = backend::server(&tag, &dir, accept_eula)?;
-            horizon_launcher::jars::prepare_launch(
-                &mut cmd,
-                &Default::default(),
-                horizon_launcher::jars::Permission::headless(allow_jar_downloads),
-            )
-            .map_err(|error| error.to_string())?;
-            return attached(cmd);
+        } => return play::server(dir, version, accept_eula, allow_jar_downloads),
+        Cmd::Notes { tag } => versions::notes(tag, as_json)?,
+        Cmd::Account { action } => {
+            system::account_command(action.unwrap_or(AccountCmd::List), as_json)?
         }
-        Cmd::Notes { tag } => {
-            let r = backend::release_notes(tag.as_deref())?;
-            if as_json {
-                json(
-                    serde_json::json!({ "tag": r.tag, "name": r.name, "date": r.date, "notes": r.body }),
-                );
-            } else {
-                let title = if r.name.is_empty() { &r.tag } else { &r.name };
-                println!(
-                    "{title}\n{}  {}\n\n{}",
-                    r.tag,
-                    r.date,
-                    backend::markdown_to_text(&r.body)
-                );
-            }
-        }
-        Cmd::Account { action } => account_command(action.unwrap_or(AccountCmd::List), as_json)?,
-        Cmd::Data { action } => data(action.unwrap_or(DataCmd::Status), as_json)?,
+        Cmd::Data { action } => system::data(action.unwrap_or(DataCmd::Status), as_json)?,
         Cmd::Benchmark { repeats } => {
             let path = crate::perf::benchmark(repeats.max(1))?;
             if as_json {
@@ -1678,7 +1509,6 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
             } else {
                 for (name, url) in [
                     ("Website", &links.website),
-                    ("Roadmap", &links.roadmap),
                     ("Documentation", &links.docs),
                     ("Discord", &links.discord),
                     ("Sponsor", &links.sponsor),
@@ -1687,19 +1517,7 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
                 }
             }
         }
-        Cmd::NoAi { state } => {
-            if let Some(state) = state {
-                backend::set_no_ai(state == "on")?;
-            }
-            let on = backend::no_ai();
-            if as_json {
-                json(serde_json::json!({ "no_ai": on }));
-            } else if on {
-                println!("No AI is on: every AI feature is hidden and off.");
-            } else {
-                println!("No AI is off: AI features are available.");
-            }
-        }
+        Cmd::NoAi { state } => preferences::no_ai(state, as_json)?,
         Cmd::AgentConfig { test: true, .. } => {
             let tools = horizon_launcher::agents::self_test(&backend::update_target())?;
             if as_json {
@@ -1741,150 +1559,85 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
             }
             println!("Then ask your agent to say hello: it can call the links tool, or play.");
         }
-        Cmd::Settings { key, value } => {
-            let mut settings = backend::Settings::load();
-            if let Some(key) = key {
-                let value = value.ok_or("settings KEY VALUE: the value is missing")?;
-                if key == "selected-version" {
-                    instances::use_version(&value)?;
-                } else {
-                    set_setting(&mut settings, &key, &value)?;
-                    settings.save()?;
-                    horizon_launcher::proxy::announce(settings.proxy.clone());
-                }
-            }
-            let all = settings_json(&settings);
-            if as_json {
-                json(all);
-            } else {
-                for (key, value) in all.as_object().into_iter().flatten() {
-                    println!("{key}: {value}");
-                }
-            }
-        }
-        Cmd::GameArgs { args } => {
-            let mut settings = backend::Settings::load();
-            if let Some(line) = args {
-                settings.game_args = line;
-                settings.save()?;
-            }
-            let line = settings.game_args;
-            if as_json {
-                json(serde_json::json!({
-                    "game_args": line,
-                    "parsed": backend::split_args(&line),
-                }));
-            } else if line.is_empty() {
-                println!("No extra game arguments.");
-            } else {
-                println!("Game arguments: {line}");
-            }
-        }
-        Cmd::ShareLog { instance } => {
-            use horizon_launcher::game_log;
-            let i = match instance {
-                Some(name) => instances::find(&name)?,
-                None => instances::selected(),
-            };
-            let path = i.home.join("logs/latest.log");
-            let text =
-                std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let names = game_log::names(&[&i.home, &backend::game_home()]);
-            let text = game_log::private(&text, dirs::home_dir().as_deref(), &names);
-            let shared = game_log::share(&text)?;
-            if as_json {
-                json(serde_json::json!({
-                    "url": shared.url, "delete": format!("{}:{}", shared.id, shared.token),
-                }));
-            } else {
-                println!("{}", shared.url);
-                println!(
-                    "Delete it: horizon-launcher unshare-log {}:{}",
-                    shared.id, shared.token
-                );
-            }
-        }
-        Cmd::UnshareLog { shared } => {
-            let (id, token) = shared
-                .split_once(':')
-                .ok_or("Give the \"<id>:<token>\" share-log printed.")?;
-            horizon_launcher::game_log::unshare(&horizon_launcher::game_log::Shared {
-                url: String::new(),
-                id: id.into(),
-                token: token.into(),
-            })?;
-            println!("Deleted the shared log {id}.");
-        }
-        Cmd::Logs { lines, crash } => {
-            let (path, text) = backend::read_logs(lines, crash)?;
-            if as_json {
-                json(serde_json::json!({ "path": path, "text": text }));
-            } else {
-                print!("{text}");
-            }
-        }
-        Cmd::Update { check } => update(check, as_json)?,
+        Cmd::Settings { key, value } => preferences::settings(key, value, as_json)?,
+        Cmd::GameArgs { args } => preferences::game_args(args, as_json)?,
+        Cmd::ShareLog { instance } => reports::share(instance, as_json)?,
+        Cmd::UnshareLog { shared } => reports::unshare(shared)?,
+        Cmd::Logs {
+            lines,
+            crash,
+            launcher,
+        } => reports::logs(lines, crash, launcher, as_json)?,
+        Cmd::Update { check } => system::update(check, as_json)?,
         Cmd::DistReset => {
             eprintln!(
-                "Dropping Horizon's saved update lists: the launcher accepts the lists its hosts \
+                "Dropping KNG Client's saved update lists: the launcher accepts the lists its hosts \
                 serve now, even ones older than those it had."
             );
             horizon_launcher::dist::reset()?;
             horizon_launcher::dist::refresh()?;
             horizon_launcher::dist::snapshot()?.releases()?;
-            println!("Horizon's update lists were fetched again.");
+            println!("KNG Client's update lists were fetched again.");
         }
-        Cmd::BugReport { text, log } => {
-            if let Some(note) = old_launcher_note() {
-                eprintln!("{note}");
-            }
-            let path = horizon_launcher::bug_report::write(&text, log)?;
-            if as_json {
-                json(serde_json::json!({ "path": path }));
-            } else {
-                println!(
-                    "Wrote {}: read it, then attach it to your issue.",
-                    path.display()
-                );
-            }
-        }
+        Cmd::BugReport { text, log } => reports::bug_report(text, log, as_json)?,
         Cmd::DesktopEntry { remove } => {
-            let mut settings = backend::Settings::load();
-            settings.desktop_entry = Some(!remove);
-            settings.save()?;
+            backend::Settings::set_desktop_entry(!remove)?;
             if remove {
                 horizon_launcher::desktop::remove()?;
-                println!("Removed Horizon from the applications menu.");
+                println!("Removed KNG Client from the applications menu.");
             } else {
                 horizon_launcher::desktop::install(backend::exe_path())?;
-                println!("Horizon is in the applications menu.");
+                println!("KNG Client is in the applications menu.");
             }
         }
-        Cmd::Worlds { action } => worlds(
+        Cmd::CliPath { remove } => {
+            backend::Settings::set_cli_path(!remove)?;
+            if remove {
+                horizon_launcher::cli_path::remove()?;
+                println!("{}", tr("Removed Horizon's command line tool."));
+            } else {
+                let installed = horizon_launcher::cli_path::install(backend::exe_path())?;
+                println!(
+                    "{}",
+                    trf(
+                        "Linked {path}.",
+                        &[("path", &installed.link.display().to_string())]
+                    )
+                );
+                if installed.startup.is_some() {
+                    println!("{}", tr("Open a new Terminal to use it."));
+                }
+            }
+        }
+        Cmd::Worlds { action } => content::worlds(
             action.unwrap_or(WorldsCmd::List { instance: None }),
             as_json,
         )?,
-        Cmd::Packs { action } => game_packs(
+        Cmd::Packs { action } => content::game_packs(
             action.unwrap_or(PacksCmd::List {
                 kind: None,
                 instance: None,
             }),
             as_json,
         )?,
-        Cmd::Screenshots { action } => screenshots(
+        Cmd::Screenshots { action } => content::screenshots(
             action.unwrap_or(ScreenshotsCmd::List { instance: None }),
             as_json,
         )?,
-        Cmd::Multiplayer { action } => multiplayer(
+        Cmd::Multiplayer { action } => content::multiplayer(
             action.unwrap_or(MultiplayerCmd::List { instance: None }),
             as_json,
         )?,
-        Cmd::Instance { action } => instance(action.unwrap_or(InstanceCmd::List), as_json)?,
-        Cmd::Modpack { action } => return modpack(action.unwrap_or(ModpackCmd::List), as_json),
-        Cmd::Mods { action } => mods(action.unwrap_or(ModsCmd::List { instance: None }), as_json)?,
-        Cmd::Servers { action } => servers(action.unwrap_or(ServersCmd::List), as_json)?,
-        Cmd::Rust { action } => rust(action.unwrap_or(RustCmd::Status), as_json)?,
-        Cmd::Java { action } => java(action.unwrap_or(JavaCmd::List), as_json)?,
+        Cmd::Instance { action } => instance::run(action.unwrap_or(InstanceCmd::List), as_json)?,
+        Cmd::Modpack { action } => {
+            return content::modpack(action.unwrap_or(ModpackCmd::List), as_json)
+        }
+        Cmd::Mods { action } => {
+            mods::run(action.unwrap_or(ModsCmd::List { instance: None }), as_json)?
+        }
+        Cmd::Servers { action } => system::servers(action.unwrap_or(ServersCmd::List), as_json)?,
+        Cmd::Rust { action } => system::rust(action.unwrap_or(RustCmd::Status), as_json)?,
+        Cmd::Java { action } => system::java(action.unwrap_or(JavaCmd::List), as_json)?,
         Cmd::Mcp => unreachable!(),
     }
     Ok(0)
@@ -1898,11 +1651,11 @@ fn java(action: JavaCmd, as_json: bool) -> Result<(), String> {
             if as_json {
                 json(serde_json::json!(all));
             } else if all.is_empty() {
-                println!("No Java yet. Horizon downloads Mojang's when an instance needs it.");
+                println!("No Java yet. KNG Client downloads Mojang's when an instance needs it.");
             } else {
                 for r in &all {
                     let from = match r.source {
-                        java::Source::Mojang => "Mojang's, downloaded by Horizon",
+                        java::Source::Mojang => "Mojang's, downloaded by KNG Client",
                         java::Source::Installed => "installed",
                     };
                     println!("Java {}  ({from})\n  {}", r.version, r.home.display());
@@ -2366,7 +2119,7 @@ fn servers(action: ServersCmd, as_json: bool) -> Result<(), String> {
             let tag = backend::resolve_version(version.as_deref())?;
             servers::set_up(&tag)?;
             println!(
-                "Servers run Horizon {}",
+                "Servers run KNG Client {}",
                 servers::runtime_release().unwrap_or(tag)
             );
         }
@@ -2777,7 +2530,7 @@ fn mods(action: ModsCmd, as_json: bool) -> Result<(), String> {
             ..
         } => {
             if java.is_some() {
-                return Err("Native mods from GitHub are for Horizon instances.".into());
+                return Err("Native mods from GitHub are for KNG Client instances.".into());
             }
             let mut origins = github_mods::origins(&home);
             origins.retain(|o| id.as_deref().is_none_or(|i| o.id == i));
@@ -3031,7 +2784,7 @@ fn instance(action: InstanceCmd, as_json: bool) -> Result<(), String> {
         } => {
             let Some(java) = instances::find(&instance)?.java else {
                 return Err(format!(
-                    "{instance} is a Horizon instance: mod loaders are for Java instances."
+                    "{instance} is a KNG Client instance: mod loaders are for Java instances."
                 ));
             };
             if list {
@@ -3077,7 +2830,7 @@ fn instance(action: InstanceCmd, as_json: bool) -> Result<(), String> {
             let window = window.as_deref().map(parse_window).transpose()?;
             if instances::find(&instance)?.java.is_none() {
                 return Err(format!(
-                    "{instance} is a Horizon instance: Horizon is not a Java program."
+                    "{instance} is a KNG Client instance: KNG Client is not a Java program."
                 ));
             }
             changed(instances::edit(&instance, |m| {
@@ -3756,7 +3509,7 @@ fn modpack(action: ModpackCmd, as_json: bool) -> Result<i32, String> {
                     );
                 } else {
                     println!(
-                        "{} {}  ({}, from Horizon's registry)\n  {}",
+                        "{} {}  ({}, from KNG Client's registry)\n  {}",
                         p.name,
                         p.version,
                         p.id,
@@ -4089,7 +3842,7 @@ mod tests {
         assert!(instances::absorb_held_selection().is_ok());
         for argv in [
             vec!["horizon-launcher", "play"],
-            vec!["horizon-launcher", "play", "--instance", "Horizon"],
+            vec!["horizon-launcher", "play", "--instance", "KNG Client"],
         ] {
             let command = Cli::try_parse_from(argv).unwrap().command.unwrap();
             assert!(execute(command, false)
@@ -4443,12 +4196,7 @@ mod tests {
 #[cfg(test)]
 #[path = "cli_catalog_tests.rs"]
 mod catalog_tests;
-
-#[path = "cli_native_permission.rs"]
-mod native_permission_impl;
-use native_permission_impl::{github_native, native_permission, registry_consent};
-
-mod developer_builds;
-
-mod settings_output;
-use settings_output::settings_json;
+#[cfg(test)]
+mod storage_tests;
+#[cfg(test)]
+mod tests;

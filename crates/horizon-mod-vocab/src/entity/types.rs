@@ -75,6 +75,16 @@ impl TryFrom<u32> for EntityTypeKey {
     }
 }
 
+impl EntityTypeKey {
+    /// Reads `EntityType.getCategory()` for this registered type on either side without
+    /// spawning an entity: a mob type's declared category (vanilla's and mods' mob types),
+    /// a mod's general entity type's declared category, `Monster` for the ender dragon,
+    /// and `Misc` for every other registered type. Returns `None` with no backend.
+    pub fn category(self, host: &dyn Host) -> Option<MobCategory> {
+        crate::backend_of(host)?.entity_type_category(self)
+    }
+}
+
 /// A playing sound's channel, for `play_sound_source` and
 /// `play_streaming_source`: an id only, to tell sounds apart across the two
 /// hooks. It gives no control over the channel.
@@ -161,6 +171,54 @@ impl EntityRef {
     /// The open of the world the handle belongs to.
     pub fn epoch(self) -> WorldEpoch {
         self.epoch
+    }
+    /// Side: both.
+    /// The entity's position interpolated between the start of the current tick
+    /// and now by `partial` (`Entity.getPosition(float)`:
+    /// `Mth.lerp(partial, xo, x)` per axis). Returns `None` if either position
+    /// read returns `None`.
+    pub fn position_at(self, host: &dyn crate::Host, partial: f32) -> Option<[f64; 3]> {
+        let prev = self.previous_position(host)?;
+        let curr = self.position(host)?;
+        let t = f64::from(partial);
+        Some([
+            prev[0] + t * (curr[0] - prev[0]),
+            prev[1] + t * (curr[1] - prev[1]),
+            prev[2] + t * (curr[2] - prev[2]),
+        ])
+    }
+}
+
+/// Why `EntityRef::set_leash_distance` left the previous distances in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub enum LeashDistanceError {
+    /// The handle is stale or unavailable in this level.
+    Stale,
+    /// Only mobs and boats have lead distances.
+    UnsupportedEntity,
+    /// Either distance is negative or not finite.
+    InvalidDistance,
+    /// The lead would snap before it starts pulling.
+    SnapBeforeElastic,
+}
+
+impl std::fmt::Display for LeashDistanceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Stale => "the handle names no entity in this server level",
+            Self::UnsupportedEntity => "only mobs and boats accept lead distances",
+            Self::InvalidDistance => "lead distances must be finite and nonnegative",
+            Self::SnapBeforeElastic => "the snap distance must be at least the elastic distance",
+        })
+    }
+}
+
+impl std::error::Error for LeashDistanceError {}
+
+impl NoBackend for LeashDistanceError {
+    fn no_backend() -> Self {
+        Self::Stale
     }
 }
 
@@ -537,6 +595,29 @@ pub enum GoalSpec {
         /// Also alert nearby mobs of the same kind, as `setAlert()`.
         alert: bool,
     },
+    /// A `MeleeAttackGoal` whose blow lands at a tick of an attack
+    /// animation, not after a cooldown: the constructor a mod's
+    /// `AnimationAttackGoal(mob, speed, followUnseen, attackDelay,
+    /// attackTick)` has. A target within `reach_sqr` starts a counter at 1;
+    /// it counts up each tick and goes back to 0 on reaching `delay`; the
+    /// blow is dealt on the tick the counter equals `hit_tick`, while the
+    /// target is in reach (a `hit_tick` of `delay` or more never hits). The
+    /// goal gives up after 60 ticks without the target in reach. Its kind id
+    /// is `melee_attack`, like [`GoalSpec::MeleeAttack`]'s.
+    #[wire(since = 4)]
+    MeleeAttackTimed {
+        /// Movement speed multiplier while the goal runs; 1.0 is the mob's normal speed.
+        speed: f64,
+        /// Keep chasing a target the mob can no longer see.
+        follow_unseen: bool,
+        /// `attackDelay`: ticks of one swing; at least 1.
+        delay: i32,
+        /// `attackTick`: the tick of the swing that deals the blow; at least 1.
+        hit_tick: i32,
+        /// `getMeleeAttackRangeSqr`: the squared distance between the mob's
+        /// and the target's positions that counts as in reach.
+        reach_sqr: f64,
+    },
 }
 
 impl GoalSpec {
@@ -566,6 +647,7 @@ impl GoalSpec {
             Self::TryFindWater => "try_find_water",
             Self::NearestTarget { .. } => "nearest_target",
             Self::HurtByTarget { .. } => "hurt_by_target",
+            Self::MeleeAttackTimed { .. } => "melee_attack",
         }
     }
 }
@@ -636,6 +718,57 @@ pub enum DragonPhase {
     Dying,
     /// Hovering in place.
     Hover,
+}
+
+/// A stage of the ender dragon respawn sequence (`DragonRespawnStage`), in vanilla's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum DragonRespawnStage {
+    /// The four portal crystals start the sequence (`START`).
+    Start,
+    /// Charging above the podium before rebuilding the pillars (`PREPARING_TO_SUMMON_PILLARS`).
+    PreparingToSummonPillars,
+    /// Rebuilding each obsidian pillar and its crystal (`SUMMONING_PILLARS`).
+    SummoningPillars,
+    /// Final countdown before the new dragon spawns (`SUMMONING_DRAGON`).
+    SummoningDragon,
+    /// The respawn finishes and the new dragon flies (`END`).
+    End,
+}
+
+/// Snapshot of the End's dragon fight (`EnderDragonFight`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct DragonFightState {
+    /// Whether the current fight has been won (`EnderDragonFight.dragonKilled`).
+    pub dragon_killed: bool,
+    /// Whether a dragon of this fight was ever killed (`EnderDragonFight.hasPreviouslyKilledDragon`).
+    pub previously_killed: bool,
+    /// The respawn stage running now, or `None` when no respawn is in progress.
+    pub respawn_stage: Option<DragonRespawnStage>,
+    /// The crystals left on the obsidian pillars from the last scan (`EnderDragonFight.getCrystalsAlive`).
+    pub alive_crystals: i32,
+}
+
+impl DragonFightState {
+    /// Construct a snapshot for the game.
+    // hidden: a game-side helper, not part of the mod surface
+    #[doc(hidden)]
+    pub fn new(
+        dragon_killed: bool,
+        previously_killed: bool,
+        respawn_stage: Option<DragonRespawnStage>,
+        alive_crystals: i32,
+    ) -> Self {
+        Self {
+            dragon_killed,
+            previously_killed,
+            respawn_stage,
+            alive_crystals,
+        }
+    }
 }
 
 impl DragonPhase {
@@ -1064,7 +1197,7 @@ pub struct ClientInfo {
 
 /// Why a mod removes an entity (`Entity.RemovalReason`): the two reasons
 /// that destroy it. The unloading and dimension-change reasons belong to the
-/// game.
+/// game, and a listener reads any of them in [`LeaveReason`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 #[derive(horizon_mod_api_macros::Wire)]
@@ -1073,6 +1206,45 @@ pub enum RemovalReason {
     Killed,
     /// `DISCARDED`, as `Entity.discard`.
     Discarded,
+}
+
+/// Why an entity left a level, as vanilla's `Entity.RemovalReason`: the
+/// `entity_leave_level` hook carries it. `KILLED` and `DISCARDED` destroy the
+/// entity; the others keep it, in a chunk, with a leaving player, or in the
+/// level it moved to. [`should_destroy`](Self::should_destroy) and
+/// [`should_save`](Self::should_save) are vanilla's `shouldDestroy` and
+/// `shouldSave`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum LeaveReason {
+    /// `KILLED`: the entity died (a mob's death, or `Entity.remove` with
+    /// `RemovalReason.KILLED`).
+    Killed,
+    /// `DISCARDED`: something else removed it (`Entity.discard`): picked up,
+    /// merged, despawned, burnt, destroyed or taken.
+    Discarded,
+    /// `UNLOADED_TO_CHUNK`: its chunk unloaded, and it was saved with it.
+    UnloadedToChunk,
+    /// `UNLOADED_WITH_PLAYER`: it went with a player who left the level.
+    UnloadedWithPlayer,
+    /// `CHANGED_DIMENSION`: it moved to another level (a portal, or a
+    /// dimension-changing teleport), and is there now.
+    ChangedDimension,
+}
+
+impl LeaveReason {
+    /// Vanilla's `RemovalReason.shouldDestroy`: `KILLED` and `DISCARDED` end
+    /// the entity for good; the others keep it elsewhere.
+    pub fn should_destroy(self) -> bool {
+        matches!(self, Self::Killed | Self::Discarded)
+    }
+
+    /// Vanilla's `RemovalReason.shouldSave`: only `UNLOADED_TO_CHUNK` writes
+    /// the entity to its chunk's storage.
+    pub fn should_save(self) -> bool {
+        matches!(self, Self::UnloadedToChunk)
+    }
 }
 
 /// An online player in one open server world, keyed by UUID.
@@ -1097,6 +1269,64 @@ impl PlayerRef {
     /// The player's UUID.
     pub fn uuid(self) -> u128 {
         self.uuid
+    }
+    /// Side: server.
+    /// Entity boxes intersected by the player's view ray, nearest first, up to
+    /// `distance` blocks from their eyes. Block outlines stop the ray, and fluids
+    /// are ignored. The player is excluded. Candidates follow
+    /// [`LevelRef::ray_trace_entities`]; callers can filter the returned hits for
+    /// their own targeting rules.
+    ///
+    /// Returns an empty list when the ray finds no entity, or `None` when the
+    /// player or ray is unavailable (including unloaded columns) or `distance`
+    /// is outside `(0, 128]`. This uses the server's latest player pose.
+    pub fn gaze_hits(self, host: &dyn Host, distance: f64) -> Option<Vec<EntityRayHit>> {
+        if !distance.is_finite() || distance <= 0.0 || distance > 128.0 {
+            return None;
+        }
+        let player = self.entity();
+        let level = player.level(host)?;
+        let from = player.eye_position(host)?;
+        let end = player.pick(host, distance)?;
+        let mut hits = level.ray_trace_entities(host, from, end.location, 0.0, Some(player))?;
+        if !end.miss {
+            let block_distance = from
+                .into_iter()
+                .zip(end.location)
+                .map(|(start, end)| (end - start).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            hits.retain(|hit| hit.distance < block_distance);
+        }
+        Some(hits)
+    }
+    /// Runs every mod's `anvil_update` listeners for this player at `pos` with `inputs`'s
+    /// inputs, baseline result and starting costs, in the same priority and dependency order
+    /// as the vanilla anvil menu (`CommonHooks.onAnvilUpdate`).
+    ///
+    /// Returns `Some(edits)` with the listeners' resulting `output`, `xp_cost` and
+    /// `material_cost` when no listener cancelled, or `None` when a listener cancelled,
+    /// when called re-entrantly from inside an `anvil_update` listener, when the player
+    /// handle is stale or unavailable, or when an input stack is refused at the game
+    /// boundary.
+    ///
+    /// Side: both. On the server (`HostSide::Server`), runs in this player's turn so
+    /// `host.players().acting_player()` is this player (real, local or fake). On the
+    /// client (`HostSide::Client`), accepts only the logged-in local player.
+    pub fn anvil_update(
+        self,
+        host: HostSide<'_>,
+        pos: [i32; 3],
+        inputs: &AnvilUpdateInputs,
+    ) -> Option<AnvilUpdateEdits> {
+        match host {
+            HostSide::Server(host) => {
+                crate::backend::backend_mut_of(host)?.anvil_update_server(self, pos, inputs)
+            }
+            HostSide::Client(host) => {
+                crate::backend::client_backend_mut_of(host)?.anvil_update_client(self, pos, inputs)
+            }
+        }
     }
 }
 
@@ -1137,7 +1367,9 @@ pub struct PlayerFood {
     pub level: i32,
     /// The saturation, up to the food level.
     pub saturation: f32,
-    /// The exhaustion; the game takes a saturation or food point at 4.
+    /// The exhaustion; the game takes a saturation or food point at 4. On a client this
+    /// is the value a Horizon server sent on `horizon:exhaustion_sync` in 0.05 steps, or 0
+    /// before that value arrives, when no loaded mod asked for it, and on a vanilla server.
     pub exhaustion: f32,
 }
 
@@ -1218,6 +1450,10 @@ pub enum OpenMenuError {
     TooLarge,
     /// The title could not cross to the game.
     Title(crate::text::TextFormError),
+    /// The menu type declares `player_equipment`, which is only supported on a
+    /// block's menu.
+    #[wire(since = 3)]
+    PlayerEquipmentWithoutBlock,
 }
 
 impl From<crate::text::TextFormError> for OpenMenuError {
@@ -1347,6 +1583,12 @@ pub enum EffectTickChange {
     Hurt(String, f32),
     AddExhaustion(f32),
     Eat(i32, f32),
+    #[wire(since = 3)]
+    SetDeltaMovement([f64; 3]),
+    #[wire(since = 3)]
+    StopNavigation,
+    #[wire(since = 3)]
+    SetTarget(Option<LivingRef>),
 }
 
 impl ApplyEffectTickEvent<'_> {
@@ -1379,6 +1621,31 @@ impl ApplyEffectTickEvent<'_> {
         self.changes
             .push(EffectTickChange::Eat(nutrition, saturation_modifier));
     }
+
+    /// Queue `Entity.setDeltaMovement` on a mob holder: replace its velocity
+    /// in blocks per tick, before the mob's own movement this tick. A velocity
+    /// with a `NaN` or infinite component changes nothing. A player holder
+    /// ignores it: its client moves it.
+    pub fn set_delta_movement(&mut self, velocity: [f64; 3]) {
+        self.changes
+            .push(EffectTickChange::SetDeltaMovement(velocity));
+    }
+
+    /// Queue `getNavigation().stop()` on a mob holder; a player holder
+    /// ignores it. The mob's goals still run this tick and may start a new
+    /// path.
+    pub fn stop_navigation(&mut self) {
+        self.changes.push(EffectTickChange::StopNavigation);
+    }
+
+    /// Queue `Mob.setTarget` on a mob holder; `None` clears the target. It
+    /// follows [`GoalContext::set_target`](crate::GoalContext::set_target)'s
+    /// rules: a target the mob can't take, or a mob whose brain owns its
+    /// target, changes nothing. A player holder ignores it. The mob's target
+    /// goals still run this tick and may choose a new target.
+    pub fn set_target(&mut self, target: Option<LivingRef>) {
+        self.changes.push(EffectTickChange::SetTarget(target));
+    }
 }
 
 #[cfg(test)]
@@ -1395,10 +1662,14 @@ mod apply_effect_tick_tests {
         impl crate::Host for World {}
         crate::impl_host_areas!(World);
 
+        #[derive(Default)]
+        struct Observations {
+            calls: AtomicUsize,
+            saw_present: AtomicBool,
+            saw_absent: AtomicBool,
+        }
         struct Listener {
-            calls: Arc<AtomicUsize>,
-            saw_present: Arc<AtomicBool>,
-            saw_absent: Arc<AtomicBool>,
+            observed: Arc<Observations>,
             present: EffectKey,
             absent: EffectKey,
         }
@@ -1407,41 +1678,33 @@ mod apply_effect_tick_tests {
                 &[Some(crate::HookId::ApplyEffectTick)]
             }
             fn apply_effect_tick(&self, _: &dyn crate::Host, event: &mut ApplyEffectTickEvent<'_>) {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                self.saw_present
+                self.observed.calls.fetch_add(1, Ordering::SeqCst);
+                self.observed
+                    .saw_present
                     .store(event.has_effect(self.present), Ordering::SeqCst);
-                self.saw_absent
+                self.observed
+                    .saw_absent
                     .store(event.has_effect(self.absent), Ordering::SeqCst);
             }
         }
 
         let present = EffectKey(1);
         let absent = EffectKey(2);
-        let owner_calls = Arc::new(AtomicUsize::new(0));
-        let other_calls = Arc::new(AtomicUsize::new(0));
-        let saw_present = Arc::new(AtomicBool::new(false));
-        let saw_absent = Arc::new(AtomicBool::new(true));
+        let owner = Arc::new(Observations {
+            saw_absent: AtomicBool::new(true),
+            ..Observations::default()
+        });
+        let other = Arc::new(Observations::default());
+        let listener = |observed| {
+            Box::new(Listener {
+                observed,
+                present,
+                absent,
+            })
+        };
         let mods = Arc::from([
-            crate::ModEntry::new(
-                "owner_mod",
-                Box::new(Listener {
-                    calls: owner_calls.clone(),
-                    saw_present: saw_present.clone(),
-                    saw_absent: saw_absent.clone(),
-                    present,
-                    absent,
-                }),
-            ),
-            crate::ModEntry::new(
-                "other_mod",
-                Box::new(Listener {
-                    calls: other_calls.clone(),
-                    saw_present: Arc::new(AtomicBool::new(false)),
-                    saw_absent: Arc::new(AtomicBool::new(false)),
-                    present,
-                    absent,
-                }),
-            ),
+            crate::ModEntry::new("owner_mod", listener(owner.clone())),
+            crate::ModEntry::new("other_mod", listener(other.clone())),
         ]);
         let holder = crate::LivingRef::new(crate::EntityRef::new(crate::WorldEpoch::new(1), 42));
         let mut changes = Vec::new();
@@ -1465,10 +1728,10 @@ mod apply_effect_tick_tests {
                 },
             );
         });
-        assert_eq!(owner_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(other_calls.load(Ordering::SeqCst), 0);
-        assert!(saw_present.load(Ordering::SeqCst));
-        assert!(!saw_absent.load(Ordering::SeqCst));
+        assert_eq!(owner.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(other.calls.load(Ordering::SeqCst), 0);
+        assert!(owner.saw_present.load(Ordering::SeqCst));
+        assert!(!owner.saw_absent.load(Ordering::SeqCst));
     }
 }
 
@@ -1638,6 +1901,22 @@ pub enum PlayerAction {
     },
 }
 
+/// Which parts of level simulation treat a connectionless player as present.
+/// All are off on a new fake. These choices never give it a connection, a
+/// player-data save, a place in the online roster or a vote on sleeping.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub struct FakePlayerPresence {
+    /// Load and tick chunks around the fake at the server's view and simulation distances.
+    pub chunk_tickets: bool,
+    /// Count the fake in natural spawn ranges, attempts and mob caps.
+    pub natural_spawning: bool,
+    /// Count the fake when mobs measure their distance to the nearest player for despawning.
+    pub despawn_protection: bool,
+    /// Activate nearby monster spawner blocks and spawner minecarts.
+    pub spawners: bool,
+}
+
 /// Temporary state for [`PlayerRef::perform_action_scoped`]. The existing fake acts in
 /// survival with a fresh standing body, holding only `stack` in its main hand; its persistent
 /// body, items, look, secondary-use state and action timers are restored afterwards.
@@ -1790,6 +2069,16 @@ impl NoBackend for WantedPositionError {
     }
 }
 
+/// One objective on the server's saved scoreboard. A new objective with the same name is a
+/// different handle, even if a command removed and recreated it between two calls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, horizon_mod_api_macros::Wire)]
+#[wire(internal_field_layouts)]
+// exhaustive: the game alone constructs this handle
+pub struct ObjectiveRef {
+    pub(crate) epoch: WorldEpoch,
+    pub(crate) instance: u64,
+}
+
 /// A scoreboard team by name, as `team` and `add_team` return it. A handle resolves again on each call:
 /// it reads as `None` or `false` once the team is removed, and for a handle of an earlier open.
 #[derive(horizon_mod_api_macros::Wire)]
@@ -1837,6 +2126,44 @@ pub enum TeamColor {
     Yellow,
     /// `white`.
     White,
+}
+
+/// Who sees a team member's name tag (`Team.Visibility`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub enum TeamNameTagVisibility {
+    /// `always`.
+    Always,
+    /// `never`.
+    Never,
+    /// `hideForOtherTeams`.
+    HideForOtherTeams,
+    /// `hideForOwnTeam`.
+    HideForOwnTeam,
+}
+
+/// A team's entity collision rule (`Team.CollisionRule`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub enum TeamCollisionRule {
+    /// `always`.
+    Always,
+    /// `never`.
+    Never,
+    /// `pushOtherTeams`.
+    PushOtherTeams,
+    /// `pushOwnTeam`.
+    PushOwnTeam,
+}
+
+/// The colour a team has now, read with `TeamRef::color`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub enum TeamColorSetting {
+    /// The team has no colour.
+    Uncolored,
+    /// The team has this colour.
+    Color(TeamColor),
 }
 
 /// Who or what a team holds: the scoreboard keeps a player by name and any other entity by UUID.

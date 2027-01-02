@@ -1,0 +1,152 @@
+name: Build King Client launcher
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-windows.yml'
+      - 'kng-launcher/**'
+      - 'crates/horizon-prepare/**'
+      - 'research-lock.json'
+      - 'mods/horizon/src/test/java/**'
+      - 'packaging/windows/king-client.iss'
+      - 'packaging/windows/king-client-readme.txt'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Three-part launcher version, for example 0.1.0'
+        required: true
+        type: string
+        default: '0.5.1'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -C target-feature=+crt-static
+
+jobs:
+  installer:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Validate version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version || '0.5.1' }}
+        run: |
+          $version = $env:INPUT_VERSION
+          if ($version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?$') {
+            throw "Invalid version '$version'. Enter three numeric parts, such as 0.1.0 (optionally followed by a prerelease suffix)."
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: |
+            . -> target
+            kng-launcher -> target
+          shared-key: king-client-launcher-windows
+          cache-bin: true
+          cache-all-crates: true
+          cache-on-failure: true
+      - name: Test launcher settings
+        run: cargo test --manifest-path kng-launcher/Cargo.toml --release --locked
+      - name: Build launcher
+        run: cargo build --manifest-path kng-launcher/Cargo.toml --release --locked --bin king-client-launcher
+      - name: Build native game client
+        run: cargo build --profile fast --locked -p horizon-game --bin horizon-client
+      - name: Build resource preparer
+        run: cargo build --profile fast --locked -p horizon-prepare --bin horizon-prepare
+      - name: Check native executable dependencies
+        run: |
+          python tools/check_imports.py target/fast/horizon-client.exe target/fast/horizon-prepare.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Stage launcher, client, preparer, and Java toolchain
+        run: |
+          $folder = 'dist/King-Client'
+          New-Item -ItemType Directory -Path $folder -Force | Out-Null
+          Copy-Item kng-launcher/target/release/king-client-launcher.exe $folder
+          Copy-Item target/fast/horizon-client.exe $folder
+          Copy-Item target/fast/horizon-prepare.exe $folder
+          Copy-Item research-lock.json $folder
+          $preparerSources = Join-Path $folder 'crates/horizon-prepare'
+          $oracleSources = Join-Path $folder 'mods/horizon/src/test/java'
+          New-Item -ItemType Directory -Path $preparerSources, $oracleSources -Force | Out-Null
+          Copy-Item crates/horizon-prepare/* $preparerSources -Recurse -Force
+          Copy-Item mods/horizon/src/test/java/* $oracleSources -Recurse -Force
+          $runtime = Join-Path $folder 'runtime'
+          New-Item -ItemType Directory -Path $runtime -Force | Out-Null
+          Copy-Item "$env:JAVA_HOME\*" $runtime -Recurse -Force
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md $folder
+          Copy-Item packaging/windows/king-client-readme.txt "$folder/README.txt"
+      - name: Build installer
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (!(Test-Path $compiler)) { throw 'Inno Setup 6 compiler is missing' }
+          $payload = (Resolve-Path dist/King-Client).Path
+          $output = (Resolve-Path dist).Path
+          $numeric = ($env:VERSION -split '-')[0] + '.0'
+          & $compiler "/DAppVersion=$env:VERSION" "/DNumericVersion=$numeric" "/DPayloadDir=$payload" "/DBuildOutputDir=$output" packaging/windows/king-client.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify installer install and uninstall
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $installed = Join-Path $env:RUNNER_TEMP ('king-client-install-' + [guid]::NewGuid().ToString('N'))
+          $setup = (Resolve-Path "dist/King-Client-Launcher-$env:VERSION-windows-x64-setup.exe").Path
+          $process = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS', '/TASKS=', "/DIR=`"$installed`"") -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Installer failed: $($process.ExitCode)" }
+          foreach ($name in @('king-client-launcher.exe', 'horizon-client.exe', 'horizon-prepare.exe')) {
+            $expected = (Get-FileHash "dist/King-Client/$name" -Algorithm SHA256).Hash
+            if ((Get-FileHash (Join-Path $installed $name) -Algorithm SHA256).Hash -ne $expected) {
+              throw "Installer did not install the matching $name"
+            }
+          }
+          foreach ($name in @('research-lock.json', 'crates/horizon-prepare/src/exporters.rs', 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaHeightmapOracle.java', 'runtime/bin/java.exe', 'runtime/bin/javac.exe')) {
+            if (!(Test-Path (Join-Path $installed $name))) {
+              throw "Installer did not install preparation support file $name"
+            }
+          }
+          $preparerHelp = & (Join-Path $installed 'horizon-prepare.exe') --help
+          if ($LASTEXITCODE -ne 0 -or ($preparerHelp -join "`n") -notmatch '--client-as-server') {
+            throw 'Bundled resource preparer is not runnable'
+          }
+          if (Test-Path (Join-Path $installed 'horizon-launcher.exe')) {
+            throw 'Installer unexpectedly included horizon-launcher.exe'
+          }
+          $uninstaller = Join-Path $installed 'unins000.exe'
+          if (!(Test-Path $uninstaller)) { throw 'Installer did not create its uninstaller' }
+          $process = Start-Process -FilePath $uninstaller -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Uninstaller failed: $($process.ExitCode)" }
+          foreach ($name in @('king-client-launcher.exe', 'horizon-client.exe', 'horizon-prepare.exe')) {
+            if (Test-Path (Join-Path $installed $name)) { throw "Uninstaller left $name behind" }
+          }
+          foreach ($name in @('runtime/bin/java.exe', 'runtime/bin/javac.exe', 'research-lock.json')) {
+            if (Test-Path (Join-Path $installed $name)) { throw "Uninstaller left preparation file $name behind" }
+          }
+      - name: Upload launcher installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: King-Client-launcher-installer
+          path: |
+            dist/King-Client-Launcher-${{ steps.version.outputs.version }}-windows-x64-setup.exe
+          if-no-files-found: error
+          retention-days: 14

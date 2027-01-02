@@ -34,6 +34,10 @@ argument or JSON field (readers must ignore fields they don't know); faster, or 
 
 ## Stability levels
 
+For public mod SDK items, follow the stronger [published contract](../design/mod-api/direction.md#what-is-published-stays)
+and [per-item lifecycle](../design/mod-api/lifecycle.md). The native build pin applies to a binary.
+It does not permit removing source APIs. The windows below never automatically retire a mod SDK item.
+
 Every part of an API has one level, shown in its reference and its surface page.
 
 | | Experimental | Preview | Stable |
@@ -45,7 +49,7 @@ Every part of an API has one level, shown in its reference and its surface page.
 
 - **Promotion.** Experimental → preview when it has what the table asks. Preview → stable when real users (a published
   mod, a host's script, an agent's tool) used it for a whole line and nothing broke. The maintainers' orchestrator
-  proposes the promotion with the evidence (the compatibility tests, the complete docs, that line of use) and Ludovic
+  proposes the promotion with the evidence (the compatibility tests, the complete docs, that line of use) and the council
   approves it.
 - **Horizon-only by design.** An API is stable only for what Horizon itself does; a vanilla concept it exposes (a block
   id, a command, a `server.properties` key) changes when vanilla changes it, with a version port
@@ -68,12 +72,12 @@ Every preview and stable API has tests that run old users against the current co
 | API | The test |
 | --- | --- |
 | Content mods | the content template builds and checks with `cargo horizon-mod`, and `mod_content`'s tests load content mods; a manifest's `api` must exactly match the content format this build supports |
-| Native mods | a mod builds against one exact Horizon source revision, named by its pin, and the launcher rebuilds it for that revision; no compatibility across revisions is promised |
+| Native mods | each binary has an exact build ID. API-only source may be recompiled after the [fit checks](../modding/src/reference/sdk/04-fit.md) |
 | Agent control | a transcript per protocol version: commands and the reply keys each must have |
 | Server | `api::ROUTES` against `route()` (generated reference); a `server.toml` from each release line parses to the same settings; golden replies per endpoint |
 | Launcher | the generated reference; golden `--json` output per command |
 | Launch | the generated reference, which holds `--launch-api`'s reply; every listed option is accepted; `horizon-prepare`'s `--progress json` lines (`progress_json_lines_keep_their_shape`), its `--launch-api` reply and options (`launch_api::tests`, `launch_api_options_are_in_the_help`) |
-| Shader API | the generated reference (`shaders-reference-0.2.md`); the example pack, every template and the fixture packs pass `horizon-shader check` (`the_example_pack_passes`, `every_template_makes_a_pack_that_passes`, the fixture tests in `tests/it/check.rs`) |
+| Shader API | the generated reference (`shaders-reference-0.2.md`); the example pack, every template and the fixture packs pass `horizon-shader check` (`the_example_pack_passes`, `every_template_makes_a_pack_that_passes`, the fixture tests in `crates/horizon-shader-api/tests/it/check.rs`) |
 | Data formats | a sample file of every version a reader accepts, read by today's reader |
 
 The generated references are the API's own diff: a pull request that changes an API changes its reference, and the
@@ -89,7 +93,8 @@ Deprecations and breaking changes are in bold. The release notes of the game rel
 | Part | Level | Version |
 | --- | --- | --- |
 | Content mods (`registries`: data-driven blocks, items, mob effects, thrown entity types and menu types) | preview | manifest `api = "0.2"` |
-| Native mods (flat Rust projects, [../modding/src/how-to/native-mods.md](../modding/src/how-to/native-mods.md)) | experimental | the pinned revisions |
+| Native binaries and engine internals | experimental | the pinned revisions |
+| Public mod SDK source and Wasm calls | [per item](../design/mod-api/lifecycle.md) | SDK export and wire revision |
 | `cargo horizon-mod` (`new`, `build`, `run`, `check`) | preview | none yet (unversioned) |
 | Shader API (linear light, [hdr-linear-light.md](../design/hdr-linear-light.md)) | preview | 0.2 |
 | `horizon-ctl` commands and MCP tools | preview | none yet (unversioned) |
@@ -97,7 +102,7 @@ Deprecations and breaking changes are in bold. The release notes of the game rel
 | `horizon-server` commands, `server.toml` | stable | `horizon-server --version` |
 | Server control API | stable | `/api/v1` |
 | `horizon-launcher` commands and MCP tools | preview | none yet (unversioned) |
-| Launch API: `horizon-client`'s launch options, session JSON, exit codes; `horizon-prepare`'s output and progress | experimental | 0.1.1, `horizon-client --launch-api` and `horizon-prepare --launch-api` |
+| Launch API: `horizon-client`'s launch options, session JSON, exit codes; `horizon-prepare`'s output and progress | experimental | 0.1.3, `horizon-client --launch-api` and `horizon-prepare --launch-api` |
 | Benchmark report | stable | `"version": 1` |
 | `horizon-graphics.txt`, `horizon-extras.txt`, `horizon-mods.txt` | preview | none |
 | `SHA256SUMS` and `SHA256SUMS.sig` | stable | |

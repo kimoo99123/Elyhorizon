@@ -346,6 +346,7 @@ fn timed_fields() -> Vec<Field> {
         cpu_frame_ms: cpu[8..].to_vec(),
     }));
     fields.push(Field::Slow(SlowEvent {
+        redraw_gap: None,
         side: CLIENT,
         t: 2.01,
         unit: horizon_perf_format::v1::Unit::Frame as i32,
@@ -353,6 +354,7 @@ fn timed_fields() -> Vec<Field> {
         wall_ms: 20.0,
         cpu_ms: 3.0,
         top: Vec::new(),
+        cpu_unmeasured: false,
     }));
     fields.push(Field::Gpu(GpuPasses {
         side: CLIENT,

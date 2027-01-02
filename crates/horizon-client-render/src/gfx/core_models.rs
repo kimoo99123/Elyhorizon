@@ -34,20 +34,52 @@ const ITEM: Glue = Glue {
     vertex_id: "(int(gl_VertexIndex) / 6) * 4 + (int(gl_VertexIndex) % 6 < 3 ? int(gl_VertexIndex) % 6 : (int(gl_VertexIndex) % 6 == 3 ? 0 : int(gl_VertexIndex) % 6 - 2))",
 };
 
+const ITEM_PICTURE: Glue = Glue {
+    // Row zero is the GL framebuffer's bottom row. Store it there in the sampled texture
+    // too, so both gl_FragCoord in the item and texelFetch in the blit use GL coordinates.
+    finish: "gl_Position.y = -gl_Position.y;",
+    ..ITEM
+};
+
+const ITEM_PICTURE_COLOR: FragmentGlue = FragmentGlue {
+    prelude: "",
+    color: "hz_color",
+    bottom_up: true,
+};
+
+// Both world pipelines use ENTITY_ATTRIBUTES. Match entity.wgsl before a pack reads
+// UV2, including in global initializers. Positions and lights are camera-relative.
+const WORLD_INPUTS: &str = r#"
+layout(location=0) in vec3 hz_pos;
+layout(location=1) in vec2 hz_uv;
+layout(location=2) in uint hz_layer;
+layout(location=3) in vec4 hz_tint;
+layout(location=4) in uvec4 hz_light;
+layout(location=5) in vec4 hz_normal;
+layout(location=6) in vec2 hz_item;
+layout(std140,set=0,binding=10) uniform HorizonModelFrame {
+    vec4 hz_frame;
+    vec4 hz_lights[16];
+};
+layout(std140,set=0,binding=11) uniform HorizonTextureBounds { vec4 hz_rect; };
+ivec2 hz_light_coords() {
+    float block = float(hz_light.y);
+    for (int i = 0; i < int(hz_frame.y); ++i) {
+        vec4 source = hz_lights[i];
+        block = max(block, 16.0 * (source.w - distance(hz_pos, source.xyz)));
+    }
+    return ivec2(round(block), hz_light.x);
+}
+"#;
+
 /// `ModelFeatureRenderer.prepareModel`: pose and colour before the cardinal shade, and
 /// coordinates relative to the actual `RenderType` entity image rather than to our packing.
 const ENTITY: Glue = Glue {
     inputs: INPUTS,
-    prelude: "layout(location=0) in vec3 hz_pos;
-              layout(location=1) in vec2 hz_uv;
-              layout(location=2) in uint hz_layer;
-              layout(location=3) in vec4 hz_tint;
-              layout(location=4) in uvec4 hz_light;
-              layout(location=5) in vec4 hz_normal;
-              layout(std140,set=0,binding=11) uniform HorizonTextureBounds { vec4 hz_rect; };",
+    prelude: WORLD_INPUTS,
     setup: "Position = hz_pos; Color = hz_tint; Normal = hz_normal.xyz;
             UV0 = (hz_uv - hz_rect.xy) / hz_rect.zw;
-            UV2 = ivec2(hz_light.y, hz_light.x);
+            UV2 = hz_light_coords();
             uint overlay = hz_layer & 65535u;
             UV1 = overlay == 1u ? ivec2(0, 3) : ivec2(overlay == 5u ? 15 :
                   (overlay >= 16u && overlay < 32u ? int(overlay) - 16 : 0), 10);",
@@ -55,7 +87,21 @@ const ENTITY: Glue = Glue {
     vertex_id: "int(gl_VertexIndex)",
 };
 
+/// `ItemFeatureRenderer` in the level (`RenderPipelines.ITEM_CUTOUT`): the quad's posed
+/// position, normal and tint before the cardinal shade, with UVs in the atlas the shader
+/// samples. `WorldSink` keeps the shade it baked into the colour in `glint_uv.x`.
+const ITEM_WORLD: Glue = Glue {
+    inputs: INPUTS,
+    prelude: WORLD_INPUTS,
+    setup: "Position = hz_pos; Normal = hz_normal.xyz; UV0 = hz_uv;
+            Color = vec4(min(hz_tint.rgb / max(hz_item.x, 1.0 / 255.0), vec3(1.0)), hz_tint.a);
+            UV1 = ivec2(0, 10); UV2 = hz_light_coords();",
+    finish: "",
+    vertex_id: "int(gl_VertexIndex)",
+};
+
 const WORLD_COLOR: FragmentGlue = FragmentGlue {
+    bottom_up: false,
     prelude: "layout(std140,set=0,binding=10) uniform HorizonModelFrame { vec4 hz_frame; };",
     // An `Rgba16Float` frame holds at most 65504; neither branch writes a negative colour.
     color: "hz_frame.x != 0.0 ? vec4(min(pow(max(hz_color.rgb, vec3(0.0)), vec3(2.2)), vec3(65504.0)), hz_color.a) : vec4(max(hz_color.rgb, vec3(0.0)), hz_color.a)",
@@ -64,14 +110,52 @@ const WORLD_COLOR: FragmentGlue = FragmentGlue {
 #[derive(Default)]
 pub struct ModelShaders {
     pub(crate) item: Option<CoreProgram>,
+    item_picture: Option<CoreProgram>,
+    world_item: Option<CoreProgram>,
     entity: Option<CoreProgram>,
     entity_cull: Option<CoreProgram>,
 }
 
 impl ModelShaders {
+    /// Whether a pack's `core/item` draws items in the level: `WorldSink` then tags the quads
+    /// it can hand over.
+    pub(crate) fn has_world_item(&self) -> bool {
+        self.world_item.is_some()
+    }
+
+    /// Whether a pack's `core/item` draws GUI items.
+    pub(crate) fn has_item(&self) -> bool {
+        self.item.is_some()
+    }
+
+    /// Whether a pack's `core/entity` draws entity models in the level.
+    pub(crate) fn has_entity(&self) -> bool {
+        self.entity.is_some() || self.entity_cull.is_some()
+    }
+
     pub(crate) fn load(root: &ResourceSource, defaults: &ResourceSource) -> Self {
+        let item = load(root, defaults, "item", &["ALPHA_CUTOUT 0.1"], &ITEM, None);
+        let item_picture = item.as_ref().and_then(|_| {
+            load(
+                root,
+                defaults,
+                "item",
+                &["ALPHA_CUTOUT 0.1"],
+                &ITEM_PICTURE,
+                Some(&ITEM_PICTURE_COLOR),
+            )
+        });
         Self {
-            item: load(root, defaults, "item", &["ALPHA_CUTOUT 0.1"], &ITEM, None),
+            item,
+            item_picture,
+            world_item: load(
+                root,
+                defaults,
+                "item",
+                &["ALPHA_CUTOUT 0.1"],
+                &ITEM_WORLD,
+                Some(&WORLD_COLOR),
+            ),
             entity: load(
                 root,
                 defaults,
@@ -95,7 +179,7 @@ impl ModelShaders {
 /// `ShaderManager.CompilationCache.getOrCompilePipeline`: both winning stages and their
 /// imports come from the same generation. A resolved index's omissions are pack filters;
 /// reading its underlay for a missing stage or include would undo those filters.
-fn load(
+pub(crate) fn load(
     root: &ResourceSource,
     defaults: &ResourceSource,
     name: &str,
@@ -159,8 +243,8 @@ fn load(
 }
 
 const OFFSETS: [u64; 6] = [0, 256, 512, 768, 1024, 1280];
-const SIZES: [u64; 6] = [48, 64, 160, 48, 32, 16];
-const WORDS: usize = 324;
+const SIZES: [u64; 6] = [48, 64, 160, 48, 32, ((WORDS - 320) * 4) as u64];
+const WORDS: usize = 324 + 4 * crate::dynamic_light::MAX;
 
 /// `DynamicUniforms.writeTransform`, `FogRenderer` and `Lighting` as std140 slices.
 pub(crate) struct Uniforms([f32; WORDS]);
@@ -189,6 +273,13 @@ impl Uniforms {
         Self(data)
     }
 
+    pub(super) fn with_dynamic_lights(mut self, lights: &[[f32; 4]]) -> Self {
+        let lights = &lights[..lights.len().min(crate::dynamic_light::MAX)];
+        self.0[321] = lights.len() as f32;
+        self.0[324..324 + lights.len() * 4].copy_from_slice(lights.as_flattened());
+        self
+    }
+
     pub(crate) fn bytes(&self) -> &[u8] {
         bytemuck::cast_slice(&self.0)
     }
@@ -209,7 +300,7 @@ fn uniform_entry(binding: u32, size: u64) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
-fn material_sampler(device: &wgpu::Device, flags: TextureFlags) -> wgpu::Sampler {
+pub(crate) fn material_sampler(device: &wgpu::Device, flags: TextureFlags) -> wgpu::Sampler {
     let address = if flags.clamp {
         wgpu::AddressMode::ClampToEdge
     } else {
@@ -247,7 +338,22 @@ pub(crate) fn texture(
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     })
+}
+
+/// Creates a 2D RGBA8 texture while catching out-of-memory and validation failures
+/// before callers invoke `create_view` or copy into an invalid handle.
+fn try_texture(device: &wgpu::Device, label: &str, size: [u32; 2]) -> Option<wgpu::Texture> {
+    let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let tex = texture(device, label, size);
+    let oom_err = pollster::block_on(oom.pop());
+    let validation_err = pollster::block_on(validation.pop());
+    if oom_err.is_some() || validation_err.is_some() {
+        return None;
+    }
+    Some(tex)
 }
 
 /// `OverlayTexture`'s neutral and hurt rows are material inputs, not the diffuse texture.
@@ -410,6 +516,19 @@ impl Resources {
         cull: bool,
         coverage: bool,
     ) -> Option<super::hud_coverage::Pipeline> {
+        self.pipeline_for(device, program, format, buffer, cull, coverage, false)
+    }
+
+    fn pipeline_for(
+        &self,
+        device: &wgpu::Device,
+        program: &CoreProgram,
+        format: wgpu::TextureFormat,
+        buffer: wgpu::VertexBufferLayout<'_>,
+        cull: bool,
+        coverage: bool,
+        picture: bool,
+    ) -> Option<super::hud_coverage::Pipeline> {
         let label = Some("Resource pack core model program");
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = |source: &naga::Module| {
@@ -419,7 +538,14 @@ impl Resources {
             })
         };
         let vertex = module(&program.vertex);
-        let fragment = module(&program.fragment);
+        // The GUI item pass has no depth attachment, so a fragment shader that writes
+        // gl_FragDepth would fail pipeline validation on wgpu. Strip that output when
+        // !self.world (matching GL, where writes without a depth buffer are ignored).
+        let stripped = (!self.world && !picture)
+            .then(|| strip_frag_depth(&program.fragment, "main"))
+            .flatten();
+        let fragment_module = stripped.as_ref().unwrap_or(&program.fragment);
+        let fragment = module(fragment_module);
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label,
             bind_group_layouts: &[Some(&self.layout)],
@@ -435,16 +561,21 @@ impl Resources {
                 buffers: &[Some(buffer)],
             },
             primitive: wgpu::PrimitiveState {
+                front_face: if picture {
+                    wgpu::FrontFace::Cw
+                } else {
+                    wgpu::FrontFace::Ccw
+                },
                 cull_mode: cull.then_some(wgpu::Face::Back),
                 ..Default::default()
             },
-            depth_stencil: self.world.then_some(wgpu::DepthStencilState {
+            depth_stencil: (self.world || picture).then_some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
                 depth_write_enabled: Some(true),
                 depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: wgpu::DepthBiasState {
-                    constant: 128,
+                    constant: if picture { 0 } else { 128 },
                     ..Default::default()
                 },
             }),
@@ -465,7 +596,7 @@ impl Resources {
         let result = super::hud_coverage::Pipeline::new(
             device,
             &desc,
-            wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(program.fragment.clone())),
+            wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(fragment_module.clone())),
             coverage,
         );
         if let Some(error) = pollster::block_on(scope.pop()) {
@@ -474,6 +605,142 @@ impl Resources {
         }
         result
     }
+}
+
+fn is_frag_depth(binding: Option<&naga::Binding>) -> bool {
+    matches!(
+        binding,
+        Some(naga::Binding::BuiltIn(naga::BuiltIn::FragDepth))
+    )
+}
+
+/// Drops `@builtin(frag_depth)` from a fragment entry point's struct return so pipelines
+/// without a depth attachment pass validation. Returns `None` when the shader does not
+/// write depth or when depth is its only output (no remaining color output).
+pub(crate) fn strip_frag_depth(source: &naga::Module, entry_name: &str) -> Option<naga::Module> {
+    let ep_idx = source
+        .entry_points
+        .iter()
+        .position(|e| e.stage == naga::ShaderStage::Fragment && e.name == entry_name)?;
+    let result = source.entry_points[ep_idx].function.result.clone()?;
+    let naga::TypeInner::Struct { members, span } = &source.types[result.ty].inner else {
+        return None;
+    };
+    if !members.iter().any(|m| is_frag_depth(m.binding.as_ref())) {
+        return None;
+    }
+    let kept_indices: Vec<usize> = members
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| !is_frag_depth(m.binding.as_ref()))
+        .map(|(i, _)| i)
+        .collect();
+    if kept_indices.is_empty() {
+        return None;
+    }
+    let kept_members: Vec<naga::StructMember> =
+        kept_indices.iter().map(|&i| members[i].clone()).collect();
+    let struct_span = *span;
+    let mut module = source.clone();
+    let ir_span = naga::Span::UNDEFINED;
+    let mut original = std::mem::take(&mut module.entry_points[ep_idx].function);
+    let wrapper_args = original.arguments.clone();
+    for arg in &mut original.arguments {
+        arg.binding = None;
+    }
+    original.result.as_mut()?.binding = None;
+    original.name = Some("color_with_depth".into());
+    let helper = module.functions.append(original, ir_span);
+    let (new_result, ret_expr) = {
+        let f = &mut module.entry_points[ep_idx].function;
+        f.arguments = wrapper_args;
+        let args: Vec<_> = (0..f.arguments.len())
+            .map(|i| {
+                f.expressions
+                    .append(naga::Expression::FunctionArgument(i as u32), ir_span)
+            })
+            .collect();
+        let call = f
+            .expressions
+            .append(naga::Expression::CallResult(helper), ir_span);
+        f.body.push(
+            naga::Statement::Call {
+                function: helper,
+                arguments: args,
+                result: Some(call),
+            },
+            ir_span,
+        );
+        let emit_start = f.expressions.len();
+        let (new_result, ret_expr) = if kept_indices.len() == 1 {
+            let member = &kept_members[0];
+            let value = f.expressions.append(
+                naga::Expression::AccessIndex {
+                    base: call,
+                    index: kept_indices[0] as u32,
+                },
+                ir_span,
+            );
+            (
+                naga::FunctionResult {
+                    ty: member.ty,
+                    binding: member.binding.clone(),
+                },
+                value,
+            )
+        } else {
+            let components: Vec<_> = kept_indices
+                .iter()
+                .map(|&i| {
+                    f.expressions.append(
+                        naga::Expression::AccessIndex {
+                            base: call,
+                            index: i as u32,
+                        },
+                        ir_span,
+                    )
+                })
+                .collect();
+            let out_ty = module.types.insert(
+                naga::Type {
+                    name: None,
+                    inner: naga::TypeInner::Struct {
+                        members: kept_members,
+                        span: struct_span,
+                    },
+                },
+                ir_span,
+            );
+            let value = f.expressions.append(
+                naga::Expression::Compose {
+                    ty: out_ty,
+                    components,
+                },
+                ir_span,
+            );
+            (
+                naga::FunctionResult {
+                    ty: out_ty,
+                    binding: None,
+                },
+                value,
+            )
+        };
+        f.body.push(
+            naga::Statement::Emit(f.expressions.range_from(emit_start)),
+            ir_span,
+        );
+        (new_result, ret_expr)
+    };
+    let f = &mut module.entry_points[ep_idx].function;
+    f.result = Some(new_result);
+    f.body.push(
+        naga::Statement::Return {
+            value: Some(ret_expr),
+        },
+        ir_span,
+    );
+    Some(module)
 }
 
 fn key([u, v]: [f32; 2]) -> [u32; 2] {
@@ -487,17 +754,34 @@ struct Variant {
 
 struct Material {
     groups: [Option<wgpu::BindGroup>; 2],
+    /// A downloaded skin's atlas slot (`hud::SKIN_SLOTS`), which takes another skin at run
+    /// time: its rect and the image a frame that draws it copies the slot into.
+    slot: Option<(Rect, wgpu::Texture)>,
+}
+
+/// What draws a run of the entity geometry: Horizon's own pipeline, the pack's `core/entity`
+/// with an entity image (its key and cull variant), or its `core/item` (cull variant).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Run {
+    Native,
+    Entity([u32; 2], usize),
+    Item(usize),
 }
 
 pub(super) struct World {
     variants: [Option<Variant>; 2],
     materials: HashMap<[u32; 2], Material>,
-    runs: Vec<(Range<u32>, Option<([u32; 2], usize)>)>,
+    /// `core/item` over the whole atlas, which `WorldSink`'s UVs index, without and with
+    /// back-face culling.
+    items: [Option<(Variant, wgpu::BindGroup)>; 2],
+    runs: Vec<(Range<u32>, Run)>,
+    /// The atlas the materials come from.
+    source: wgpu::Texture,
 }
 
 fn ordinary(layer: u32) -> bool {
     // Glows, OIT, enchantments and other special pipelines aren't equivalent to ENTITY_CUTOUT.
-    layer & !0xffff == 0 && matches!(layer & 65535, 0 | 1 | 5 | 16..=31)
+    layer & !(0xffff | super::BANNER_PATTERN) == 0 && matches!(layer & 65535, 0 | 1 | 5 | 16..=31)
 }
 
 impl World {
@@ -530,7 +814,46 @@ impl World {
                 pipeline,
             })
         });
-        if variants.iter().all(Option::is_none) {
+        let atlas_view = source.create_view(&Default::default());
+        let atlas_sampler = material_sampler(
+            device,
+            TextureFlags {
+                clamp: true,
+                blur: false,
+            },
+        );
+        let items = std::array::from_fn(|i| {
+            let program = shaders.world_item.as_ref()?;
+            let resources = Resources::new(device, queue, program, true);
+            let pipeline = resources.pipeline(
+                device,
+                program,
+                format,
+                wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<super::Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &super::ENTITY_ATTRIBUTES,
+                },
+                i != 0,
+                false,
+            )?;
+            let group = resources.group(
+                device,
+                &atlas_view,
+                &atlas_sampler,
+                lightmap,
+                Some([0.0, 0.0, 1.0, 1.0]),
+                0,
+            );
+            Some((
+                Variant {
+                    resources,
+                    pipeline,
+                },
+                group,
+            ))
+        });
+        if variants.iter().all(Option::is_none) && items.iter().all(Option::is_none) {
             return None;
         }
         let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
@@ -538,9 +861,11 @@ impl World {
             label: Some("Core entity textures"),
         });
         let mut materials = HashMap::new();
-        for (name, &rect) in &atlas.sprites {
+        let entities = variants.iter().any(Option::is_some);
+        for (name, &rect) in atlas.sprites.iter().filter(|_| entities) {
             let path = name.split_once(':').map_or(name.as_str(), |(_, p)| p);
-            if !(path.starts_with("entity/") || path.starts_with("skins/")) {
+            let slot = path.starts_with("horizon/skin");
+            if !(path.starts_with("entity/") || path.starts_with("skins/") || slot) {
                 continue;
             }
             let size = (atlas.width, atlas.height);
@@ -548,7 +873,10 @@ impl World {
             if w == 0 || h == 0 {
                 continue;
             }
-            let t = texture(device, "Core entity material", [w, h]);
+            let Some(t) = try_texture(device, "Core entity material", [w, h]) else {
+                let _ = pollster::block_on(oom.pop());
+                return None;
+            };
             copy_sprite(&mut encoder, source, rect, &t, [0, 0]);
             let view = t.create_view(&Default::default());
             let sampler =
@@ -560,7 +888,8 @@ impl World {
                         .group(device, &view, &sampler, lightmap, Some(bounds), 0)
                 })
             });
-            materials.insert(key([rect.u0, rect.v0]), Material { groups });
+            let slot = slot.then_some((rect, t));
+            materials.insert(key([rect.u0, rect.v0]), Material { groups, slot });
         }
         queue.submit([encoder.finish()]);
         if pollster::block_on(oom.pop()).is_some() {
@@ -569,19 +898,23 @@ impl World {
         Some(Self {
             variants,
             materials,
+            items,
             runs: Vec::new(),
+            source: source.clone(),
         })
     }
 
     pub(super) fn prepare(
         &mut self,
         queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
         uniforms: &Uniforms,
         skin: Option<&super::entity_skin::SkinFrame>,
         posed: u32,
         cpu: &[super::Vertex],
     ) {
-        for variant in self.variants.iter().flatten() {
+        let item_variants = self.items.iter().flatten().map(|(variant, _)| variant);
+        for variant in self.variants.iter().flatten().chain(item_variants) {
             queue.write_buffer(&variant.resources.uniform, 0, uniforms.bytes());
         }
         self.runs.clear();
@@ -589,7 +922,7 @@ impl World {
             let index = usize::from(cull);
             let id = key(uv);
             self.materials.get(&id)?.groups[index].as_ref()?;
-            Some((id, index))
+            Some(Run::Entity(id, index))
         };
         if let Some(skin) = skin.filter(|_| posed != 0) {
             for job in &skin.jobs {
@@ -600,20 +933,36 @@ impl World {
                 push_run(
                     &mut self.runs,
                     job.dst / 4..(job.dst + job.count) / 4,
-                    material,
+                    material.unwrap_or(Run::Native),
                 );
             }
         }
         for (i, quad) in cpu.as_chunks::<4>().0.iter().enumerate() {
             let v = &quad[0];
             let [u, tagged_v] = v.glint_uv;
-            let material = (tagged_v.is_sign_negative()
-                && ordinary(v.layer)
-                && v.normal[3].unsigned_abs() >= 126)
-                .then(|| lookup([u, -tagged_v], v.normal[3] == -126))
-                .flatten();
+            let material = if tagged_v == super::CORE_ITEM_QUAD && v.layer == 0 {
+                // WorldSink's plain item quad: w is 0, or CULL_BACK's 1 for a culling one.
+                let index = usize::from(v.normal[3] != 0);
+                self.items[index].as_ref().map(|_| Run::Item(index))
+            } else {
+                (tagged_v.is_sign_negative()
+                    && ordinary(v.layer)
+                    && v.normal[3].unsigned_abs() >= 126)
+                    .then(|| lookup([u, -tagged_v], v.normal[3] == -126))
+                    .flatten()
+            };
             let q = posed / 4 + i as u32;
-            push_run(&mut self.runs, q..q + 1, material);
+            push_run(&mut self.runs, q..q + 1, material.unwrap_or(Run::Native));
+        }
+        // A skin slot holds whichever skin took it last: copy the ones drawn this frame.
+        let mut copied = std::collections::HashSet::new();
+        for (_, run) in &self.runs {
+            if let Run::Entity(id, _) = run
+                && copied.insert(*id)
+                && let Some((rect, image)) = &self.materials[id].slot
+            {
+                copy_sprite(encoder, &self.source, *rect, image, [0, 0]);
+            }
         }
     }
 
@@ -640,11 +989,16 @@ impl World {
                 continue;
             }
             match material {
-                Some((key, i)) => {
+                Run::Entity(key, i) => {
                     pass.set_pipeline(self.variants[*i].as_ref().unwrap().pipeline.get(false));
                     pass.set_bind_group(0, self.materials[key].groups[*i].as_ref().unwrap(), &[]);
                 }
-                None => {
+                Run::Item(i) => {
+                    let (variant, items) = self.items[*i].as_ref().unwrap();
+                    pass.set_pipeline(variant.pipeline.get(false));
+                    pass.set_bind_group(0, items, &[]);
+                }
+                Run::Native => {
                     pass.set_pipeline(native);
                     pass.set_bind_group(0, group, &[]);
                 }
@@ -698,16 +1052,24 @@ const GUI_LIGHT_STRIDE: u64 = 1536;
 
 pub(crate) struct Gui {
     variant: Variant,
-    groups: [wgpu::BindGroup; 2],
+    picture_pipeline: Option<super::hud_coverage::Pipeline>,
     lights: [[Vec3; 2]; 2],
-    sheet: wgpu::Texture,
+    items: Sheet,
+    /// `Sheets.cutoutBlockItemSheet`, for sprites only the blocks atlas has.
+    blocks: Option<Sheet>,
+}
+
+/// One stitched atlas `core/item` samples, bound with each of the two GUI lightings.
+struct Sheet {
+    groups: [wgpu::BindGroup; 2],
+    texture: wgpu::Texture,
     animated: Vec<(Rect, [u32; 2])>,
 }
 
 impl Gui {
     /// `Sheets.cutoutItemSheet`: bind the stitched items image, not the GUI texture or an
     /// isolated sprite. Share the current sprite uploads with that sheet for animated icons.
-    #[allow(clippy::too_many_arguments)]
+    /// `layouts`: the items atlas, then the blocks atlas.
     pub(crate) fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -715,11 +1077,92 @@ impl Gui {
         coverage: bool,
         source: &wgpu::Texture,
         atlas: &HudAtlas,
-        layout: &HashMap<String, Rect>,
+        layouts: [&HashMap<String, Rect>; 2],
         lights: [[Vec3; 2]; 2],
         lightmap: (&wgpu::TextureView, &wgpu::Sampler),
-    ) -> Option<(Self, HashMap<String, Rect>)> {
+    ) -> Option<(Self, crate::hud::ItemSprites)> {
         let program = atlas.model_shaders.item.as_ref()?;
+        let resources = Resources::new(device, queue, program, false);
+        let vertex = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<crate::hud::HudVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0=>Float32x2,1=>Float32x2,2=>Unorm8x4,3=>Float32,4=>Float32x2],
+        };
+        let pipeline =
+            resources.pipeline(device, program, format, vertex.clone(), false, coverage)?;
+        let picture_pipeline = atlas
+            .blit_shader
+            .as_ref()
+            .and(atlas.model_shaders.item_picture.as_ref())
+            .and_then(|program| {
+                resources.pipeline_for(
+                    device,
+                    program,
+                    wgpu::TextureFormat::Rgba8Unorm,
+                    vertex,
+                    true,
+                    false,
+                    true,
+                )
+            });
+        let sheet = |layout| Sheet::new(device, queue, &resources, source, atlas, layout, lightmap);
+        let (items, item_sprites) = sheet(layouts[0])?;
+        let (blocks, block_sprites) = sheet(layouts[1]).unzip();
+        // `MaterialBaker.get`: the items atlas first, then the blocks atlas.
+        let mut sprites: crate::hud::ItemSprites = block_sprites
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, rect)| (name, (rect, true)))
+            .collect();
+        sprites.extend(
+            item_sprites
+                .into_iter()
+                .map(|(name, rect)| (name, (rect, false))),
+        );
+        Some((
+            Self {
+                variant: Variant {
+                    resources,
+                    pipeline,
+                },
+                picture_pipeline,
+                lights,
+                items,
+                blocks,
+            },
+            sprites,
+        ))
+    }
+
+    pub(crate) fn animate(&self, encoder: &mut wgpu::CommandEncoder, source: &wgpu::Texture) {
+        for sheet in std::iter::once(&self.items).chain(&self.blocks) {
+            for &(from, to) in &sheet.animated {
+                copy_sprite(encoder, source, from, &sheet.texture, to);
+            }
+        }
+    }
+
+    fn group(&self, material: crate::hud::ItemMaterial) -> &wgpu::BindGroup {
+        let sheet = self
+            .blocks
+            .as_ref()
+            .filter(|_| material.blocks)
+            .unwrap_or(&self.items);
+        &sheet.groups[usize::from(material.block_light)]
+    }
+}
+
+impl Sheet {
+    /// The sheet of `layout`, and the sprites of it that `atlas` could fill.
+    fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        resources: &Resources,
+        source: &wgpu::Texture,
+        atlas: &HudAtlas,
+        layout: &HashMap<String, Rect>,
+        lightmap: (&wgpu::TextureView, &wgpu::Sampler),
+    ) -> Option<(Self, HashMap<String, Rect>)> {
         let missing = layout.get("missingno")?;
         let size = [
             (missing.w as f32 / (missing.u1 - missing.u0)).round() as u32,
@@ -728,14 +1171,8 @@ impl Gui {
         if size.contains(&0) || size.into_iter().max()? > device.limits().max_texture_dimension_2d {
             return None;
         }
-        let resources = Resources::new(device, queue, program, false);
-        let pipeline = resources.pipeline(device, program, format, wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<crate::hud::HudVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0=>Float32x2,1=>Float32x2,2=>Unorm8x4,3=>Float32,4=>Float32x2],
-        }, false, coverage)?;
+        let sheet = try_texture(device, "Core item sheet", size)?;
         let oom = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let sheet = texture(device, "Core item sheet", size);
         let sampler = material_sampler(
             device,
             TextureFlags {
@@ -795,25 +1232,16 @@ impl Gui {
         }
         Some((
             Self {
-                variant: Variant {
-                    resources,
-                    pipeline,
-                },
                 groups,
-                lights,
-                sheet,
+                texture: sheet,
                 animated,
             },
             accepted,
         ))
     }
+}
 
-    pub(crate) fn animate(&self, encoder: &mut wgpu::CommandEncoder, source: &wgpu::Texture) {
-        for &(from, to) in &self.animated {
-            copy_sprite(encoder, source, from, &self.sheet, to);
-        }
-    }
-
+impl Gui {
     pub(crate) fn prepare(
         &self,
         uploads: &mut super::upload::Uploads,
@@ -822,13 +1250,29 @@ impl Gui {
         size: [u32; 2],
         scale: f32,
     ) {
-        if !batch
-            .blends
-            .iter()
-            .any(|(_, b)| matches!(b, crate::hud::Blend::ItemModel(_)))
-        {
+        if !batch.blends.iter().any(|(_, b)| {
+            matches!(
+                b,
+                crate::hud::Blend::ItemModel(_) | crate::hud::Blend::ItemPictureNative(..)
+            )
+        }) {
             return;
         }
+        for i in 0..2 {
+            self.prepare_projection(uploads, encoder, batch, size, scale, i, false);
+        }
+    }
+
+    pub(crate) fn prepare_projection(
+        &self,
+        uploads: &mut super::upload::Uploads,
+        encoder: &mut wgpu::CommandEncoder,
+        batch: &crate::hud::HudBatch,
+        size: [u32; 2],
+        scale: f32,
+        light: usize,
+        picture: bool,
+    ) {
         let mut globals = [0; 48];
         for (at, value) in [
             (12, batch.glint_alpha),
@@ -838,42 +1282,65 @@ impl Gui {
         ] {
             globals[at..at + 4].copy_from_slice(&value.to_ne_bytes());
         }
+        let [near, far] = if picture {
+            [1000.0, -1000.0]
+        } else {
+            [-1000.0, 1000.0]
+        };
         let projection = Mat4::orthographic_rh(
             0.0,
             size[0] as f32 / scale,
             size[1] as f32 / scale,
             0.0,
-            -1000.0,
-            1000.0,
+            near,
+            far,
         );
-        for (i, lights) in self.lights.into_iter().enumerate() {
-            let uniforms = Uniforms::new(
-                globals,
-                projection,
-                Mat4::IDENTITY,
-                [0.0; 4],
-                [f32::MAX; 6],
-                lights,
-                false,
-            );
-            uploads.buffer(
-                encoder,
-                &self.variant.resources.uniform,
-                i as u64 * GUI_LIGHT_STRIDE,
-                uniforms.bytes(),
-            );
-        }
+        let uniforms = Uniforms::new(
+            globals,
+            projection,
+            Mat4::IDENTITY,
+            [0.0; 4],
+            [f32::MAX; 6],
+            self.lights[light],
+            false,
+        );
+        uploads.buffer(
+            encoder,
+            &self.variant.resources.uniform,
+            light as u64 * GUI_LIGHT_STRIDE,
+            // The GUI has no world frame block and fits two sets at GUI_LIGHT_STRIDE.
+            &uniforms.bytes()[..OFFSETS[5] as usize],
+        );
+    }
+
+    pub(crate) fn supports_pictures(&self) -> bool {
+        self.picture_pipeline.is_some()
     }
 
     pub(crate) fn draw(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         range: Range<u32>,
-        block_light: bool,
+        material: crate::hud::ItemMaterial,
         coverage: bool,
     ) {
         pass.set_pipeline(self.variant.pipeline.get(coverage));
-        pass.set_bind_group(0, &self.groups[usize::from(block_light)], &[]);
+        pass.set_bind_group(0, self.group(material), &[]);
+        pass.draw(range, 0..1);
+    }
+
+    pub(crate) fn draw_picture(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        range: Range<u32>,
+        material: crate::hud::ItemMaterial,
+    ) {
+        let pipeline = self
+            .picture_pipeline
+            .as_ref()
+            .expect("checked picture pipeline");
+        pass.set_pipeline(pipeline.get(false));
+        pass.set_bind_group(0, self.group(material), &[]);
         pass.draw(range, 0..1);
     }
 }
@@ -924,5 +1391,105 @@ mod tests {
                 .item
                 .is_some()
         );
+    }
+
+    fn writes_frag_depth(module: &naga::Module) -> bool {
+        let Some(ep) = module
+            .entry_points
+            .iter()
+            .find(|e| e.stage == naga::ShaderStage::Fragment && e.name == "main")
+        else {
+            return false;
+        };
+        let Some(res) = ep.function.result.as_ref() else {
+            return false;
+        };
+        match &module.types[res.ty].inner {
+            naga::TypeInner::Struct { members, .. } => {
+                members.iter().any(|m| is_frag_depth(m.binding.as_ref()))
+            }
+            _ => is_frag_depth(res.binding.as_ref()),
+        }
+    }
+
+    fn parse_fragment(source: &str) -> naga::Module {
+        let options = naga::front::glsl::Options::from(naga::ShaderStage::Fragment);
+        let module = horizon_shaders::parse_glsl(&options, source).expect("parse glsl");
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("validate source");
+        module
+    }
+
+    #[test]
+    fn strip_frag_depth_drops_depth_for_pipelines_without_depth_attachment() {
+        let with_depth = parse_fragment(
+            "#version 450 core\n\
+             layout(location = 0) out vec4 fragColor;\n\
+             void main() { fragColor = vec4(1.0); gl_FragDepth = 0.25; }\n",
+        );
+        assert!(writes_frag_depth(&with_depth));
+        let stripped = strip_frag_depth(&with_depth, "main").expect("strip frag depth");
+        assert!(!writes_frag_depth(&stripped));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&stripped)
+        .expect("validate stripped");
+
+        let without_depth = parse_fragment(
+            "#version 450 core\n\
+             layout(location = 0) out vec4 fragColor;\n\
+             void main() { fragColor = vec4(1.0); }\n",
+        );
+        assert!(strip_frag_depth(&without_depth, "main").is_none());
+
+        let depth_only = parse_fragment(
+            "#version 450 core\n\
+             void main() { gl_FragDepth = 0.5; }\n",
+        );
+        assert!(strip_frag_depth(&depth_only, "main").is_none());
+
+        let with_extra_output = parse_fragment(
+            "#version 450 core\n\
+             layout(location = 0) out vec4 fragColor;\n\
+             layout(location = 1) out vec4 extra;\n\
+             void main() { fragColor = vec4(1.0); extra = vec4(0.5); gl_FragDepth = 0.25; }\n",
+        );
+        assert!(writes_frag_depth(&with_extra_output));
+        let stripped_extra =
+            strip_frag_depth(&with_extra_output, "main").expect("strip frag depth keeping extra");
+        assert!(!writes_frag_depth(&stripped_extra));
+        let ep = stripped_extra
+            .entry_points
+            .iter()
+            .find(|e| e.stage == naga::ShaderStage::Fragment && e.name == "main")
+            .expect("entry point");
+        let res = ep.function.result.as_ref().expect("result");
+        let naga::TypeInner::Struct { members, .. } = &stripped_extra.types[res.ty].inner else {
+            panic!("expected struct return keeping both color outputs");
+        };
+        assert_eq!(members.len(), 2);
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&stripped_extra)
+        .expect("validate stripped with extra output");
+    }
+
+    #[test]
+    fn try_texture_returns_none_instead_of_panicking_on_invalid_size() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((_adapter, device, _queue)) = crate::gfx::test_gpu::optional_device() else {
+            return;
+        };
+        let too_large = device.limits().max_texture_dimension_2d.saturating_add(1);
+        assert!(try_texture(&device, "Oversized core item sheet", [too_large, 16]).is_none());
+        assert!(try_texture(&device, "Zero core item sheet", [0, 16]).is_none());
     }
 }

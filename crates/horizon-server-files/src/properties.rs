@@ -29,6 +29,7 @@ pub struct ServerProperties {
     pub server_ip: String,
     pub allow_flight: bool,
     pub motd: String,
+    pub status_contact_details: String,
     pub code_of_conduct: bool,
     pub bug_report_link: String,
     pub force_game_mode: bool,
@@ -78,6 +79,7 @@ pub struct ServerProperties {
     pub region_file_compression: String,
     pub enable_jmx_monitoring: bool,
     pub enable_status: bool,
+    pub enable_legacy_status: bool,
     pub hide_online_players: bool,
     pub entity_broadcast_range_percentage: i32,
     pub text_filtering_config: String,
@@ -88,6 +90,10 @@ pub struct ServerProperties {
     pub enforce_secure_profile: bool,
     pub log_ips: bool,
     pub pause_when_empty_seconds: i32,
+    /// allowed-connection-ids: comma-separated ids a client must carry as the `_id` query of
+    /// its intention host (26.4; empty lets every connection through).
+    pub allowed_connection_ids: String,
+    pub key_rotation_period_seconds: i32,
     pub accepts_transfers: bool,
     pub level_seed: String,
     pub seed: i64,
@@ -117,7 +123,7 @@ pub trait Entropy {
 }
 /// RandomSource.create(): a fast stream seeded once from the operating system (the clock only
 /// if that fails). Never for secrets: one output gives away the rest of the stream, and the world
-/// seed is one of them. Secrets use [`OsEntropy`].
+/// seed is one of them. Secrets use [`generate_secret_key`].
 pub struct SystemEntropy(u64);
 impl Default for SystemEntropy {
     fn default() -> Self {
@@ -149,40 +155,35 @@ impl Entropy for SystemEntropy {
     }
 }
 
-/// SecureRandom: every draw straight from the operating system, for secrets (the management
-/// secret, the keystore password). Vanilla draws them from SecureRandom, never from the stream
-/// the world seed comes from: splitmix64's output is invertible, so a seed anyone can read
-/// (`/seed`, seed crackers) gave the secret's state back.
-pub struct OsEntropy;
-impl OsEntropy {
-    fn bytes<const N: usize>() -> [u8; N] {
-        let mut b = [0u8; N];
-        getrandom::fill(&mut b).expect("the operating system's random generator");
-        b
-    }
+const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+/// SecurityConfig.generateSecretKey draws from the OS independently of the world seed.
+/// A failure must stop setup before the credential is written to disk.
+pub fn generate_secret_key() -> Result<String, String> {
+    generate_secret_key_with(|bytes| {
+        getrandom::fill(bytes).map_err(|e| format!("Cannot generate management credential: {e}"))
+    })
 }
-impl Entropy for OsEntropy {
-    fn next_long(&mut self) -> i64 {
-        i64::from_le_bytes(Self::bytes())
-    }
-    fn next_int(&mut self, bound: u32) -> u32 {
-        // Rejection sampling: no modulo bias.
-        let zone = u32::MAX - u32::MAX % bound;
-        loop {
-            let v = u32::from_le_bytes(Self::bytes());
-            if v < zone {
-                return v % bound;
+
+fn generate_secret_key_with(
+    mut fill: impl FnMut(&mut [u8]) -> Result<(), String>,
+) -> Result<String, String> {
+    // Only accept complete groups of 62 so each character has the same probability.
+    let limit = 256 / ALPHABET.len() * ALPHABET.len();
+    let mut key = String::with_capacity(40);
+    let mut bytes = [0; 64];
+    loop {
+        fill(&mut bytes)?;
+        for b in bytes {
+            let n = usize::from(b);
+            if n < limit {
+                key.push(char::from(ALPHABET[n % ALPHABET.len()]));
+                if key.len() == 40 {
+                    return Ok(key);
+                }
             }
         }
     }
-}
-
-/// SecurityConfig.generateSecretKey.
-pub fn generate_secret_key(entropy: &mut dyn Entropy) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    (0..40)
-        .map(|_| char::from(ALPHABET[entropy.next_int(ALPHABET.len() as u32) as usize]))
-        .collect()
 }
 
 /// The JDK's name-based UUIDv3.
@@ -221,6 +222,19 @@ impl Reader {
         self.p.put(key, ser(&v));
         v
     }
+    fn management_secret(
+        &mut self,
+        generate: impl FnOnce() -> Result<String, String>,
+    ) -> Result<String, String> {
+        let key = "management-server-secret";
+        if let Some(secret) = self.raw(key) {
+            return Ok(secret);
+        }
+        let secret = generate()?;
+        self.p.put(key, secret.clone());
+        Ok(secret)
+    }
+
     fn string(&mut self, key: &str, default: &str) -> String {
         self.get(
             key,
@@ -242,13 +256,13 @@ impl Reader {
         self.p.remove(key)
     }
     fn permission(&mut self, key: &str, default: i32) -> i32 {
-        self.get(
-            key,
-            |s| parse_java_integer(s).map(|v| v.clamp(0, 4)),
-            i32::to_string,
-            default,
-        )
+        self.get(key, parse_permission_level, i32::to_string, default)
     }
+}
+
+/// The game's permission parser, also used by the stopped server's operator commands.
+pub fn parse_permission_level(value: &str) -> Option<i32> {
+    parse_java_integer(value).map(|v| v.clamp(0, 4))
 }
 
 impl ServerProperties {
@@ -279,6 +293,7 @@ impl ServerProperties {
         let server_ip = r.string("server-ip", "");
         let allow_flight = r.boolean("allow-flight", false);
         let motd = r.string("motd", "A Minecraft Server");
+        let status_contact_details = r.string("status-contact-details", "");
         let code_of_conduct = r.boolean("enable-code-of-conduct", false);
         let bug_report_link = r.string("bug-report-link", "");
         let force_game_mode = r.boolean("force-gamemode", false);
@@ -306,9 +321,7 @@ impl ServerProperties {
         let management_server_enabled = r.boolean("management-server-enabled", false);
         let management_server_host = r.string("management-server-host", "localhost");
         let management_server_port = r.int("management-server-port", 0);
-        // SecurityConfig.generateSecretKey draws from SecureRandom, apart from the seed's stream.
-        let secret = generate_secret_key(&mut OsEntropy);
-        let management_server_secret = r.string("management-server-secret", &secret);
+        let management_server_secret = r.management_secret(generate_secret_key)?;
         let management_server_tls_enabled = r.boolean("management-server-tls-enabled", true);
         let management_server_tls_keystore = r.string("management-server-tls-keystore", "");
         let management_server_tls_keystore_password =
@@ -328,7 +341,7 @@ impl ServerProperties {
         let op_permission_level = r.permission("op-permission-level", 4);
         let function_permission_level = r.permission("function-permission-level", 2);
         // Horizon's own key: read, and kept in the file only when it is there (vanilla writes
-        // 71 lines, and an unset handler adds none).
+        // 75 lines, and an unset handler adds none).
         let permission_handler = r.raw("permission-handler").unwrap_or_default();
         let max_tick_time = r.long("max-tick-time", 60_000);
         let max_chained_neighbor_updates = r.int("max-chained-neighbor-updates", 1_000_000);
@@ -351,6 +364,7 @@ impl ServerProperties {
         let region_file_compression = r.string("region-file-compression", "deflate");
         let enable_jmx_monitoring = r.boolean("enable-jmx-monitoring", false);
         let enable_status = r.boolean("enable-status", true);
+        let enable_legacy_status = r.boolean("enable-legacy-status", true);
         let hide_online_players = r.boolean("hide-online-players", false);
         // Its deserializer is not wrapped: a non-number throws out of the constructor.
         let entity_broadcast_range_percentage = match r.raw("entity-broadcast-range-percentage") {
@@ -373,6 +387,8 @@ impl ServerProperties {
         let enforce_secure_profile = r.boolean("enforce-secure-profile", true);
         let log_ips = r.boolean("log-ips", true);
         let pause_when_empty_seconds = r.int("pause-when-empty-seconds", 60);
+        let allowed_connection_ids = r.string("allowed-connection-ids", "");
+        let key_rotation_period_seconds = r.int("key-rotation-period-seconds", 60);
         let accepts_transfers = r.boolean("accepts-transfers", false);
         // The constructor body.
         let level_seed = r.string("level-seed", "");
@@ -427,6 +443,7 @@ impl ServerProperties {
             server_ip,
             allow_flight,
             motd,
+            status_contact_details,
             code_of_conduct,
             bug_report_link,
             force_game_mode,
@@ -471,6 +488,7 @@ impl ServerProperties {
             region_file_compression,
             enable_jmx_monitoring,
             enable_status,
+            enable_legacy_status,
             hide_online_players,
             entity_broadcast_range_percentage,
             text_filtering_config,
@@ -481,6 +499,8 @@ impl ServerProperties {
             enforce_secure_profile,
             log_ips,
             pause_when_empty_seconds,
+            allowed_connection_ids,
+            key_rotation_period_seconds,
             accepts_transfers,
             level_seed,
             seed,
@@ -496,6 +516,16 @@ impl ServerProperties {
         })
     }
 
+    /// The ids listed in `allowed-connection-ids`.
+    pub fn allowed_connection_id_list(&self) -> Vec<String> {
+        self.allowed_connection_ids
+            .split(',')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
     /// Settings.store: the file the server writes back.
     pub fn stored(&self, millis: i64) -> String {
         self.raw.store(
@@ -505,27 +535,14 @@ impl ServerProperties {
         )
     }
     /// Through a new file renamed over the old one: a crash or a full disk mid-write leaves the
-    /// old file, not a short one read as defaults (with a new management secret). A new file is
-    /// its owner's only, as it holds the RCON password and that secret; an existing one keeps its
-    /// permissions.
+    /// old file, not a short one read as defaults (with a new management secret). The temporary
+    /// file is made exclusively under a name of its own
+    /// ([`durable::write_private_preserving`](super::durable::write_private_preserving)), so a
+    /// link or file planted at a predictable temporary name is never written through. A new
+    /// file is its owner's only, as it holds the RCON password and that secret; an existing one
+    /// keeps its permissions.
     pub fn store(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let tmp = path.with_extension(format!("properties.{}.tmp", std::process::id()));
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let written = options.open(&tmp).and_then(|mut file| {
-            std::io::Write::write_all(&mut file, self.stored(now_millis()).as_bytes())?;
-            file.sync_all()?;
-            if let Ok(meta) = std::fs::metadata(path) {
-                std::fs::set_permissions(&tmp, meta.permissions())?;
-            }
-            std::fs::rename(&tmp, path)
-        });
-        if written.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        written
+        super::durable::write_private_preserving(path, self.stored(now_millis()).as_bytes())
     }
 
     /// MutableValue.update: change one key and re-read everything (the
@@ -624,8 +641,13 @@ fn parse_prompt(prompt: &str, warnings: &mut Vec<String>) -> Option<Json> {
 }
 fn is_component(v: &Json) -> bool {
     match v {
-        Json::String(_) | Json::Number(_) | Json::Bool(_) => true,
-        Json::Array(items) => !items.is_empty() && items.iter().all(is_component),
+        // Vanilla's component codec (`ComponentSerialization.CODEC`): a string is a
+        // literal component; a number or boolean is none of its shapes.
+        Json::String(_) => true,
+        // Vanilla's list-of-components decoding is lenient: an element that is not a
+        // component is dropped, so the list decodes when one element does (`[1, "hi"]`
+        // is the literal "hi" against vanilla 26.3; a list of none of them is refused).
+        Json::Array(items) => items.iter().any(is_component),
         Json::Object(m) => [
             "text",
             "translate",
@@ -637,7 +659,7 @@ fn is_component(v: &Json) -> bool {
         ]
         .iter()
         .any(|k| m.iter().any(|(n, _)| n == k)),
-        Json::Null => false,
+        Json::Number(_) | Json::Bool(_) | Json::Null => false,
     }
 }
 
@@ -667,7 +689,73 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The temporary file is made exclusively under a name of its own, so a link planted at
+    /// the old predictable `server.properties.<pid>.tmp` name is never written through, and
+    /// the stored file reads back whole.
+    #[cfg(unix)]
+    #[test]
+    fn store_does_not_write_through_a_link_at_the_old_tmp_name() {
+        let dir = crate::durable::scratch_dir("props-tmp-link");
+        let path = dir.join("server.properties");
+        let props = ServerProperties::from_file(&path, &mut Fixed).unwrap();
+        let elsewhere = dir.join("elsewhere.txt");
+        std::fs::write(&elsewhere, "untouched").unwrap();
+        let tmp = path.with_extension(format!("properties.{}.tmp", std::process::id()));
+        std::os::unix::fs::symlink(&elsewhere, &tmp).unwrap();
+        props.store(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "untouched");
+        assert!(
+            !std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the properties file is a plain file, not the planted link"
+        );
+        let reread = ServerProperties::from_file(&path, &mut Fixed).unwrap();
+        assert_eq!(
+            reread.management_server_secret,
+            props.management_server_secret
+        );
+        assert_eq!(reread.max_players, props.max_players);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use horizon_java_properties::line_separator;
+
+    /// `parseResourcePackPrompt` decodes the property as a component
+    /// (`ComponentSerialization.CODEC`): a string (a literal), a list holding a
+    /// component (vanilla's list decoding drops the rest), or an object with a
+    /// content field. A number, a boolean, an empty list or a list holding no
+    /// component is refused, with the same warning as unparseable JSON.
+    #[test]
+    fn only_component_shapes_parse_as_a_resource_pack_prompt() {
+        let prompt = |text: &str| {
+            let mut warnings = Vec::new();
+            let parsed = parse_prompt(text, &mut warnings);
+            (parsed, warnings)
+        };
+        for text in [
+            "\"hello\"",
+            "[\"hello\"]",
+            "[\"hello\", {\"text\": \"world\"}]",
+            "[1, \"hi\"]",
+            "{\"translate\": \"pack.prompt\"}",
+        ] {
+            let (parsed, warnings) = prompt(text);
+            assert!(parsed.is_some(), "{text}: {warnings:?}");
+            assert!(warnings.is_empty(), "{text}");
+        }
+        for text in ["123", "true", "[]", "[123]", "{}", "null"] {
+            let (parsed, warnings) = prompt(text);
+            assert_eq!(parsed, None, "{text}");
+            assert_eq!(
+                warnings,
+                [format!("Failed to parse resource pack prompt '{text}'")],
+                "{text}"
+            );
+        }
+    }
+
     struct Fixed;
     impl Entropy for Fixed {
         fn next_long(&mut self) -> i64 {
@@ -716,6 +804,31 @@ mod tests {
     }
 
     #[test]
+    fn a_configured_management_secret_needs_no_randomness() {
+        let mut r = Reader {
+            p: Properties::default(),
+        };
+        let unavailable = || generate_secret_key_with(|_| Err("unavailable".into()));
+        assert_eq!(r.management_secret(unavailable).unwrap_err(), "unavailable");
+        assert_eq!(r.p.get("management-server-secret"), None);
+        let configured = "a".repeat(40);
+        r.p.put("management-server-secret", configured.clone());
+        assert_eq!(r.management_secret(unavailable).unwrap(), configured);
+    }
+
+    #[test]
+    fn the_secret_discards_incomplete_groups_and_retries() {
+        let mut first = true;
+        let secret = generate_secret_key_with(|bytes| {
+            bytes.fill(if first { 248 } else { 247 });
+            first = false;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(secret, "9".repeat(40));
+    }
+
+    #[test]
     fn the_secret_never_comes_from_the_seed_stream() {
         // Two first starts from the same seed stream: the same world seed, never the same secret.
         let a = ServerProperties::new(Properties::default(), &mut SystemEntropy(42)).unwrap();
@@ -723,7 +836,10 @@ mod tests {
         assert_eq!(a.seed, b.seed);
         assert_ne!(a.management_server_secret, b.management_server_secret);
         // And not the first 40 draws of that stream either.
-        let from_stream = generate_secret_key(&mut SystemEntropy(42));
+        let mut stream = SystemEntropy(42);
+        let from_stream: String = (0..40)
+            .map(|_| char::from(ALPHABET[stream.next_int(ALPHABET.len() as u32) as usize]))
+            .collect();
         assert_ne!(a.management_server_secret, from_stream);
     }
 
@@ -742,9 +858,9 @@ mod tests {
         assert!(secret.bytes().all(|b| b.is_ascii_alphanumeric()));
         assert!(stored.contains(&format!("\nmanagement-server-secret={secret}\n")));
         assert!(stored.ends_with("\nview-distance=10\nwhite-list=true\n"));
-        // Vanilla's 71 lines: Horizon's `permission-handler` is written only when it is set.
+        // Vanilla's 75 lines: Horizon's `permission-handler` is written only when it is set.
         assert!(!stored.contains("permission-handler"));
-        assert_eq!(stored.lines().count(), 71);
+        assert_eq!(stored.lines().count(), 75);
         assert!(p.random_seed);
         assert_eq!(p.seed, 7);
     }
@@ -757,7 +873,24 @@ mod tests {
         assert_eq!(p.permission_handler, "garden.policy");
         let stored = p.stored(0).replace(line_separator(), "\n");
         assert!(stored.contains("\npermission-handler=garden.policy\n"));
-        assert_eq!(stored.lines().count(), 72);
+        assert_eq!(stored.lines().count(), 76);
+    }
+    /// `allowed-connection-ids` is a comma-separated allow list.
+    #[test]
+    fn allowed_connection_ids_are_parsed_and_kept() {
+        assert!(
+            ServerProperties::new(Properties::default(), &mut Fixed)
+                .unwrap()
+                .allowed_connection_id_list()
+                .is_empty()
+        );
+        let mut raw = Properties::default();
+        raw.put("allowed-connection-ids", "panel,play,lan".into());
+        let p = ServerProperties::new(raw, &mut Fixed).unwrap();
+        assert_eq!(p.allowed_connection_id_list(), ["panel", "play", "lan"]);
+        let stored = p.stored(0).replace(line_separator(), "\n");
+        assert!(stored.contains("\nallowed-connection-ids=panel,play,lan\n"));
+        assert_eq!(stored.lines().count(), 75);
     }
     #[test]
     fn parses_like_vanilla() {

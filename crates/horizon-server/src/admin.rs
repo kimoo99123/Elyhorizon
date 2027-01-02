@@ -73,6 +73,7 @@ impl Action {
                 .ok_or_else(|| "the body needs \"ip\": an IPv4 or IPv6 address".to_owned())
         };
         let reason = || match body["reason"].as_str().map(str::trim) {
+            None if !body["reason"].is_null() => Err("\"reason\" is a text".to_owned()),
             None | Some("") => Ok(String::new()),
             Some(r) if r.chars().count() <= MAX_REASON && !r.chars().any(char::is_control) => {
                 Ok(format!(" {r}"))
@@ -138,6 +139,11 @@ pub fn act(shared: &Shared, action: Action, body: &[u8]) -> Response {
         Err(response) => return response,
     };
     let _one = ACTING.lock().unwrap_or_else(|e| e.into_inner());
+    if action == Action::WhitelistAdd
+        && config::Config::load(&shared.dir).is_ok_and(|config| !config.server.online_mode)
+    {
+        return whitelist_offline(shared, &mut game, &line, &body);
+    }
     let read = |file: &str| std::fs::read(shared.dir.join(file)).ok();
     let before = match action.file() {
         Some(file) => read(file),
@@ -167,6 +173,31 @@ pub fn act(shared: &Shared, action: Action, body: &[u8]) -> Response {
     Response::json(
         200,
         &json!({ "changed": changed, "output": reply["output"] }),
+    )
+}
+
+/// `whitelist add` on a running offline server, as `horizon-server whitelist add` does it: the console's own
+/// lower-cases the name and takes the UUID of the account that owns it, and the offline player would be refused.
+fn whitelist_offline(
+    shared: &Shared,
+    game: &mut engine::Control,
+    line: &str,
+    body: &Value,
+) -> Response {
+    let name = body["name"].as_str().unwrap_or_default();
+    let edit = match crate::lists::add_offline_entry(&shared.dir, name) {
+        Ok(edit) => edit,
+        Err(e) => return Response::error(409, &e),
+    };
+    if edit.changed
+        && let Err(e) = game.ask("console whitelist reload")
+    {
+        return Response::error(409, &format!("the game didn't answer: {e}"));
+    }
+    crate::supervisor::note(shared, "INFO", &format!("Control API: {line}"));
+    Response::json(
+        200,
+        &json!({ "changed": edit.changed, "output": [edit.message] }),
     )
 }
 
@@ -310,7 +341,7 @@ pub fn players(shared: &Shared) -> Response {
             "max_players": game.as_ref().map(|g| g["max_players"].clone()),
             "ops": ops,
             "whitelist": {
-                "enabled": whitelist_on(dir),
+                "enabled": whitelist_on(dir, shared.phase() == crate::api::Phase::Stopped),
                 "players": white.entries().iter()
                     .map(|e| json!({ "name": e.user.name, "uuid": uuid(e.user.id) }))
                     .collect::<Vec<_>>(),
@@ -343,15 +374,22 @@ fn uuid(id: u128) -> String {
     )
 }
 
-/// Whether the whitelist is on: the game writes `white-list` to server.properties when `/whitelist on|off`
-/// changes it; server.toml catches up when it stops.
-fn whitelist_on(dir: &Path) -> bool {
-    std::fs::read(dir.join(config::PROPERTIES))
+/// Whether the whitelist is on: while the game runs, `white-list` in server.properties is live (the game
+/// writes it for `/whitelist on|off`). Once it is stopped that file is only the last run's copy, and the
+/// documented stopped edits (`horizon-server whitelist`, `PATCH /api/v1/config`) change server.toml alone,
+/// which the next start writes out: so a stopped server is read from the setting.
+fn whitelist_on(dir: &Path, stopped: bool) -> bool {
+    let properties = std::fs::read(dir.join(config::PROPERTIES))
         .ok()
         .and_then(|b| horizon_platform::java_properties::Properties::load_file(&b).ok())
-        .and_then(|p| p.get("white-list").map(|v| v == "true"))
-        .or_else(|| config::Config::load(dir).ok().map(|c| c.server.whitelist))
-        .unwrap_or(false)
+        .and_then(|p| p.get("white-list").map(|v| v == "true"));
+    let settings = config::Config::load(dir).ok().map(|c| c.server.whitelist);
+    if stopped {
+        settings.or(properties)
+    } else {
+        properties.or(settings)
+    }
+    .unwrap_or(false)
 }
 
 /// `GET /api/v1/metrics/prometheus`: the latest sample in Prometheus's text format, for any monitoring
@@ -689,6 +727,58 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The game's own `whitelist add` lower-cases the name and asks Mojang even in offline mode, as vanilla's
+    /// does, so its entry has another UUID than the offline player joins with.
+    #[test]
+    fn a_running_offline_server_whitelists_the_offline_profile() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-admin-offline-add-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(config::FILE), config::TEMPLATE).unwrap();
+        config::update(&dir, "server", "online_mode", toml::Value::Boolean(false)).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let path = launch::control_path(&dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            json!({ "port": listener.local_addr().unwrap().port(), "token": "t" }).to_string(),
+        )
+        .unwrap();
+        let game = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut lines = BufReader::new(socket.try_clone().unwrap()).lines();
+            assert_eq!(lines.next().unwrap().unwrap(), "auth t");
+            writeln!(socket, "{{\"ok\":true}}").unwrap();
+            let asked = lines.next().unwrap().unwrap();
+            writeln!(
+                socket,
+                "{}",
+                json!({ "output": ["Reloaded the whitelist"] })
+            )
+            .unwrap();
+            asked
+        });
+        let shared = Shared::with_install(&dir, None);
+        shared.set_phase(Phase::Running);
+
+        let response = act(&shared, Action::WhitelistAdd, br#"{"name":"Alex"}"#);
+        assert_eq!(game.join().unwrap(), "console whitelist reload");
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert_eq!(
+            serde_json::from_str::<Value>(&response.body).unwrap(),
+            json!({ "changed": true, "output": ["Added Alex to the whitelist"] })
+        );
+        let mut white = WhiteList::new(dir.join("whitelist.json"));
+        white.load().unwrap();
+        assert!(white.contains(&crate::lists::account("Alex", false).unwrap()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn build_record_is_only_provenance() {
         let none = built_with(None);
@@ -814,6 +904,33 @@ mod tests {
             assert!(body.get("mods").is_none());
         }
         peer.join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A stopped whitelist edit changes server.toml alone: the players reply
+    /// must not keep reporting the previous run's `white-list`.
+    #[test]
+    fn a_stopped_whitelist_edit_is_reported_from_server_toml() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-admin-whitelist-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("server.properties"), "white-list=true\n").unwrap();
+        std::fs::write(
+            dir.join(config::FILE),
+            config::TEMPLATE.replace("whitelist = true", "whitelist = false"),
+        )
+        .unwrap();
+        let shared = Shared::with_install(&dir, None);
+        shared.set_phase(crate::api::Phase::Stopped);
+        let read: Value = serde_json::from_str(&players(&shared).body).unwrap();
+        assert_eq!(read["whitelist"]["enabled"], false, "the stopped setting");
+        // While the game runs its own file is the live one.
+        shared.set_phase(crate::api::Phase::Running);
+        let read: Value = serde_json::from_str(&players(&shared).body).unwrap();
+        assert_eq!(read["whitelist"]["enabled"], true, "the game's live file");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

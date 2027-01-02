@@ -70,6 +70,14 @@ fn client_fields() -> Vec<Field> {
             max_players: Some(20),
             network_compression_threshold: Some(-1),
         }),
+        client_settings: Some(ClientSettings {
+            render_distance: Some(24),
+            simulation_distance: Some(10),
+            lod_distance: Some(128),
+            far_detail: Some("reduced".into()),
+            graphics_preset: Some("fabulous".into()),
+            horizon_preset: Some("ultra".into()),
+        }),
         mods: vec![
             Mod {
                 id: "alpha".into(),
@@ -106,6 +114,7 @@ fn client_fields() -> Vec<Field> {
             wall_ms: vec![3000.0 + 90.0 * block as f32, 450.0],
             cpu_ms: vec![2400.0, 300.0],
             seen: vec![300, 120],
+            cpu_unmeasured: Vec::new(),
         }));
     }
     for t in 0..10 {
@@ -124,6 +133,7 @@ fn client_fields() -> Vec<Field> {
         }));
     }
     fields.push(Field::Slow(SlowEvent {
+        redraw_gap: None,
         side: CLIENT,
         t: 4.0,
         unit: Unit::Frame as i32,
@@ -135,7 +145,9 @@ fn client_fields() -> Vec<Field> {
             wall_ms: 40.0,
             cpu_ms: 30.0,
             depth: 1,
+            cpu_unmeasured: false,
         }],
+        cpu_unmeasured: false,
     }));
     fields.push(Field::Stop(Stop {
         side: CLIENT,
@@ -185,6 +197,7 @@ fn watched_fields() -> Vec<Field> {
             ..Default::default()
         }),
         Field::Slow(SlowEvent {
+            redraw_gap: None,
             side: SERVER,
             t: 2.5,
             unit: Unit::Tick as i32,
@@ -205,6 +218,7 @@ fn watched_fields() -> Vec<Field> {
             ..Default::default()
         }),
         Field::Slow(SlowEvent {
+            redraw_gap: None,
             side: CLIENT,
             t: 2.6,
             unit: Unit::Frame as i32,

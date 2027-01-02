@@ -1,10 +1,11 @@
 //! Fluid surfaces following `FluidRenderer.tesselate`: corner heights, face
 //! occlusion against neighbour shapes, flow-rotated top UVs, the water overlay
 //! beside glass and leaves, back faces, cardinal shading and max(self, above)
-//! light.
+//! light. With smooth lighting, a `shaders/` pack shares those samples across
+//! water tops that meet at a corner.
 use super::{
-    Info, MeshTables, Padded, SectionMesh, TerrainVertex, as_fluid, lighting, pack_coords,
-    pack_rgb, part_tables::PartTables, pi,
+    Info, InfoTable, MeshTables, Padded, SectionMesh, TerrainVertex, as_fluid, lighting,
+    pack_coords, pack_rgb, part_tables::PartTables, pi,
 };
 use horizon_core::{
     geometry::{Axis, Direction, VoxelShape, trig},
@@ -162,7 +163,7 @@ fn atan2(mut y: f64, mut x: f64) -> f64 {
 /// The padded section as `FlowingFluid.getFlow` sees it (section-relative positions).
 struct FlowView<'a> {
     pad: &'a Padded,
-    info: &'a [Info],
+    info: &'a InfoTable,
 }
 impl FlowView<'_> {
     fn id(&self, p: BlockPos) -> u32 {
@@ -207,31 +208,128 @@ pub(super) fn splits_north_east(nw: f32, ne: f32, sw: f32, se: f32) -> bool {
     let (along_nw, along_ne) = ((nw - se).abs(), (ne - sw).abs());
     along_nw < along_ne || along_nw == 0.0
 }
+/// Precomputed `(raw, quantized)` shade pair for a fluid face.
+///
+/// `FluidRenderer.Output` carries the shade as a byte (`Math.round(shade * 255)`),
+/// so vertex colours scale by `round(raw * 255) / 255`. Precomputing the seven
+/// possible cardinal fluid shades at compile time avoids both a `roundf` libm
+/// call and a float division on every emitted fluid quad.
+#[derive(Clone, Copy)]
+struct FluidShade {
+    raw: f32,
+    quantized: f32,
+}
+
+impl FluidShade {
+    const fn new(raw: f32) -> Self {
+        let scaled = raw * 255.0;
+        let whole = scaled as u32;
+        let rounded = whole + (scaled - whole as f32 >= 0.5) as u32;
+        Self {
+            raw,
+            quantized: rounded as f32 / 255.0,
+        }
+    }
+}
+
+/// Compile-time fluid face shade for `(nether, shader_pack_lighting, face)`.
+#[inline(always)]
+const fn fluid_shade(nether: bool, shader_pack_lighting: bool, face: Direction) -> FluidShade {
+    use horizon_assets::model::Direction as D;
+    const OVERWORLD_UP: FluidShade = FluidShade::new(lighting::cardinal(false, D::Up));
+    const OVERWORLD_DOWN: FluidShade = FluidShade::new(lighting::cardinal(false, D::Down));
+    const OVERWORLD_NS: FluidShade =
+        FluidShade::new(lighting::cardinal(false, D::Up) * lighting::cardinal(false, D::North));
+    const OVERWORLD_EW: FluidShade =
+        FluidShade::new(lighting::cardinal(false, D::Up) * lighting::cardinal(false, D::West));
+    const NETHER_FLAT: FluidShade = FluidShade::new(lighting::pack_flat(true));
+    const NETHER_NS: FluidShade =
+        FluidShade::new(lighting::cardinal(true, D::Up) * lighting::cardinal(true, D::North));
+    const NETHER_EW: FluidShade =
+        FluidShade::new(lighting::cardinal(true, D::Up) * lighting::cardinal(true, D::West));
+
+    if shader_pack_lighting {
+        return if nether { NETHER_FLAT } else { OVERWORLD_UP };
+    }
+    match (nether, face) {
+        (true, Direction::Up | Direction::Down) => NETHER_FLAT,
+        (true, Direction::North | Direction::South) => NETHER_NS,
+        (true, Direction::West | Direction::East) => NETHER_EW,
+        (false, Direction::Up) => OVERWORLD_UP,
+        (false, Direction::Down) => OVERWORLD_DOWN,
+        (false, Direction::North | Direction::South) => OVERWORLD_NS,
+        (false, Direction::West | Direction::East) => OVERWORLD_EW,
+    }
+}
+
+/// A pack interpolates light across a water top. Give touching surfaces the same
+/// light at shared corners, keeping dry land out of the average. Two diagonally
+/// touching pools with dry banks between them don't light each other.
+fn water_light(center: u16, sample: impl Fn(isize) -> Option<u16>) -> [u16; 4] {
+    let [n, s, w, e] = [-P_STEP, P_STEP, -X_STEP, X_STEP].map(&sample);
+    let corner = |a: Option<u16>, b: Option<u16>, diagonal| {
+        if a.is_none() && b.is_none() {
+            return center;
+        }
+        let mut sky = center & 255;
+        let mut block = center >> 8;
+        let mut count = 1;
+        for v in [a, b, sample(diagonal)].into_iter().flatten() {
+            sky += v & 255;
+            block += v >> 8;
+            count += 1;
+        }
+        // At least one edge is wet. Keep the divisor constant for the
+        // four corners of every water block in an open sea.
+        let mean = |sum: u16| match count {
+            4 => sum / 4,
+            3 => sum / 3,
+            _ => sum / 2,
+        };
+        (mean(block) << 8) | mean(sky)
+    };
+    [
+        corner(w, n, -X_STEP - P_STEP),
+        corner(w, s, -X_STEP + P_STEP),
+        corner(e, s, X_STEP + P_STEP),
+        corner(e, n, X_STEP - P_STEP),
+    ]
+}
+
+/// Lighting and vertex data requested by the `Mesher` for this section.
+#[derive(Default)]
+pub(super) struct Shading {
+    pub(super) nether: bool,
+    /// The pack lights the faces. Keep the dimension's up-face brightness.
+    pub(super) shader_pack_lighting: bool,
+    pub(super) separate_ao: bool,
+    /// A `shaders/` pack reads this mesh. Split tops as Iris splits them
+    /// (`splits_north_east`) and keep its alpha (`mesher::for_shaders_format`).
+    pub(super) shader_pack: bool,
+    pub(super) looks: bool,
+    pub(super) smooth_lighting: bool,
+}
+
 /// Emits one fluid cell at section-relative `[x, y, z]`. `parts` holds the client `BlockPart`
 /// answers read here: a face a neighbour hides (`should_hide_adjacent_fluid_face`) is not drawn,
 /// and a side uses the overlay sprite where its neighbour says so (`should_display_fluid_overlay`).
-/// `(nether, shader_pack_lighting, separate_ao, shader_pack)`: the Nether's face shading, only the
-/// up-face value when a shader pack lights the faces (`Mesher::shader_pack_lighting`), whether to
-/// keep pure alpha for separate AO, and whether a `shaders/` pack draws the terrain
-/// (`Mesher::shader_pack`: tops split as Iris splits them, [`splits_north_east`], and the alpha
-/// as that path reads it, `mesher::for_shaders_format`).
 pub(super) fn tesselate(
     tables: &MeshTables,
     parts: &PartTables,
-    (nether, shader_pack_lighting, separate_ao, shader_pack, looks): (bool, bool, bool, bool, bool),
+    shading: Shading,
     pad: &Padded,
     water_color: impl FnOnce() -> u32,
     out: &mut SectionMesh,
     [x, y, z]: [i32; 3],
 ) {
-    use horizon_assets::model::Direction as D;
-    let cardinal = |d: D| {
-        if shader_pack_lighting {
-            lighting::pack_flat(nether)
-        } else {
-            lighting::cardinal(nether, d)
-        }
-    };
+    let Shading {
+        nether,
+        shader_pack_lighting,
+        separate_ao,
+        shader_pack,
+        looks,
+        smooth_lighting,
+    } = shading;
     let info = &tables.info;
     // The cell's own padded index: every other cell sampled here is a constant
     // step from it (`super::step_index`), so no `pi` per sample.
@@ -266,9 +364,14 @@ pub(super) fn tesselate(
         return;
     }
     // A mod's fluid draws as water does, with the sprites and tint of its own model.
-    let model = kind
-        .mod_fluid()
-        .and_then(|fluid| tables.mod_fluids.get(fluid.index()).copied().flatten());
+    // Vanilla's water and lava have one only where a mod restyles them.
+    let model = match kind {
+        FluidKind::Water | FluidKind::FlowingWater => tables.vanilla_water,
+        FluidKind::Lava | FluidKind::FlowingLava => tables.vanilla_lava,
+        _ => kind
+            .mod_fluid()
+            .and_then(|fluid| tables.mod_fluids.get(fluid.index()).copied().flatten()),
+    };
     let water = matches!(
         kind,
         FluidKind::Water | FluidKind::FlowingWater | FluidKind::Mod(_) | FluidKind::ModFlowing(_)
@@ -373,7 +476,8 @@ pub(super) fn tesselate(
     } else {
         (tables.lava_still, tables.lava_flow, None)
     };
-    let (target, target_looks, sprite_layers) = if water {
+    let translucent = water || model.is_some_and(|model| model.translucent);
+    let (target, target_looks, sprite_layers) = if translucent {
         (
             &mut out.translucent,
             &mut out.translucent_looks,
@@ -384,19 +488,19 @@ pub(super) fn tesselate(
     };
     let mut quad = |v: [([f32; 3], [f32; 2]); 4],
                     layer: u16,
-                    shade: f32,
-                    light: u16,
+                    shade: FluidShade,
+                    light: [u16; 4],
                     back: bool,
                     face: usize| {
         if tables.is_animated(layer) && !sprite_layers.contains(&layer) {
             sprite_layers.push(layer);
         }
         if looks {
-            let look = super::QuadLook::new(tint, shade, face as u32, [1.0; 4]);
+            let look = super::QuadLook::new(tint, shade.raw, face as u32, [1.0; 4]);
             target_looks.resize(target.len() / 4, super::QuadLook::default());
             target_looks.extend(std::iter::repeat_n(look, 1 + usize::from(back)));
         }
-        let color = color(shade);
+        let color = color(shade.quantized);
         let color = if separate_ao {
             color
         } else if shader_pack {
@@ -404,11 +508,10 @@ pub(super) fn tesselate(
         } else {
             as_fluid(color)
         };
-        let vertex = |(pos, uv)| TerrainVertex::new(pos, uv, layer, color, light);
-        let v0 = vertex(v[0]);
-        let v1 = vertex(v[1]);
-        let v2 = vertex(v[2]);
-        let v3 = vertex(v[3]);
+        let [v0, v1, v2, v3] = std::array::from_fn(|i| {
+            let (pos, uv) = v[i];
+            TerrainVertex::new(pos, uv, layer, color, light[i])
+        });
         target.extend_from_slice(&[v0, v1, v2, v3]);
         if back {
             target.extend_from_slice(&[v0, v3, v2, v1]);
@@ -472,16 +575,25 @@ pub(super) fn tesselate(
             ([fx + 1.0, fy + se, fz + 1.0], uv[2]),
             ([fx + 1.0, fy + ne, fz], uv[3]),
         ];
+        let center = *center_light.get_or_insert_with(|| light(0));
+        let mut top_light = if shader_pack && smooth_lighting && kind.same_family(FluidKind::Water)
+        {
+            water_light(center, |step| {
+                (same(at(step)) && !same(at(step + UP))).then(|| light(step))
+            })
+        } else {
+            [center; 4]
+        };
         // Starting from the south-west corner joins it to the north-east one (0 to 2), with the
         // same winding.
         if shader_pack && splits_north_east(nw, ne, sw, se) {
             corners.rotate_left(1);
+            top_light.rotate_left(1);
         }
-        let top_light = *center_light.get_or_insert_with(|| light(0));
         quad(
             corners,
             layer,
-            cardinal(D::Up),
+            fluid_shade(nether, shader_pack_lighting, Direction::Up),
             top_light,
             backward,
             Direction::Up as usize,
@@ -497,8 +609,8 @@ pub(super) fn tesselate(
                 ([fx, y0, fz + 1.0], [0.0, 1.0]),
             ],
             still,
-            cardinal(D::Down),
-            light(-UP),
+            fluid_shade(nether, shader_pack_lighting, Direction::Down),
+            [light(-UP); 4],
             false,
             Direction::Down as usize,
         );
@@ -507,7 +619,6 @@ pub(super) fn tesselate(
         return;
     }
     let side_light = *center_light.get_or_insert_with(|| light(0));
-    let up_shade = cardinal(D::Up);
     for (i, d) in [
         Direction::North,
         Direction::South,
@@ -546,14 +657,6 @@ pub(super) fn tesselate(
             }
             _ => (flow, false),
         };
-        // Vanilla's side is the up value times the side's; a shader pack's has no side factor.
-        let side = if shader_pack_lighting {
-            1.0
-        } else if matches!(d, Direction::North | Direction::South) {
-            cardinal(D::North)
-        } else {
-            cardinal(D::West)
-        };
         let (v0, v1) = ((1.0 - h0) * 0.5, (1.0 - h1) * 0.5);
         quad(
             [
@@ -563,8 +666,8 @@ pub(super) fn tesselate(
                 ([x0, fy + bottom, z0], [0.0, 0.5]),
             ],
             layer,
-            up_shade * side,
-            side_light,
+            fluid_shade(nether, shader_pack_lighting, d),
+            [side_light; 4],
             !is_overlay,
             d as usize,
         );
@@ -574,6 +677,66 @@ pub(super) fn tesselate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn smooth_pack_water_keeps_both_light_channels_continuous_across_a_section_edge() {
+        let tables = super::super::part_tables_tests::tables(false);
+        for (x, edge, flat) in [(15, 16., 0x10C0), (0, 0., 0x50D0)] {
+            let mut pad = Padded {
+                blocks: vec![0; super::super::P.pow(3)],
+                light: vec![0xFF; super::super::P.pow(3)],
+            };
+            // Four water cells, from west to east on each row. The north row
+            // borders dry land. Its two surfaces meet at sky 12.5, block 3.
+            // One step south all four meet at sky 11.5, block 3.5.
+            let west = if x == 15 { 15 } else { -1 };
+            for (dx, z, water, above) in [
+                (0, 0, 0xA1, 0xC0),
+                (1, 0, 0xD5, 0xB1),
+                (0, 1, 0x83, 0x94),
+                (1, 1, 0xC3, 0x14),
+            ] {
+                pad.blocks[pi(west + dx, 0, z)] = 1;
+                pad.light[pi(west + dx, 0, z)] = water;
+                pad.light[pi(west + dx, 1, z)] = above;
+            }
+            for (pack, smooth) in [(false, true), (true, false), (true, true)] {
+                let mut mesh = SectionMesh::default();
+                tesselate(
+                    &tables,
+                    &PartTables::NONE,
+                    Shading {
+                        shader_pack: pack,
+                        shader_pack_lighting: pack,
+                        smooth_lighting: smooth,
+                        ..Default::default()
+                    },
+                    &pad,
+                    || 0x3F76E4,
+                    &mut mesh,
+                    [x, 0, 0],
+                );
+                let tops = mesh
+                    .translucent
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .filter(|q| q.iter().all(|v| v.pos[1] > 0.5));
+                for (z, expected) in [(0., 0x30C8), (1., 0x38B8)] {
+                    let lights: Vec<_> = tops
+                        .clone()
+                        .flatten()
+                        .filter(|v| v.pos[0] == edge && v.pos[2] == z)
+                        .map(|v| v.light)
+                        .collect();
+                    // Front and underside must agree even when the pack splits the
+                    // top along the other diagonal.
+                    let want = if smooth && pack { expected } else { flat };
+                    assert_eq!(lights, [want; 2], "{x} {z} pack={pack} smooth={smooth}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn fluid_models_emit_distinct_layers_and_stale_tables_fall_back() {
         use super::super::{ModFluidLayers, Tint, mod_tint::ModTints};
@@ -613,6 +776,8 @@ mod tests {
             blocks_flow: false,
             ice: false,
             opaque_ice: false,
+            small_plant: false,
+            roots: false,
             sturdy: 0,
             face: [0; 6],
             cover: [0.0; 6],
@@ -625,7 +790,8 @@ mod tests {
                     overlay: true,
                     ..air
                 },
-            ],
+            ]
+            .into(),
             solid: vec![],
             full_faces: vec![],
             ao_info: vec![],
@@ -637,9 +803,12 @@ mod tests {
             lava_still: 21,
             lava_flow: 22,
             mod_fluids: vec![None; fluid.index() + 1],
+            vanilla_water: None,
+            vanilla_lava: None,
             animated_layers: vec![],
             mod_tints: ModTints::default(),
             section_geometry: std::sync::Arc::new([]),
+            face_pickers: Default::default(),
             colormaps: Vec::new(),
             water_colormap: None,
         };
@@ -654,15 +823,19 @@ mod tests {
             flow: 32,
             overlay: Some(33),
             tint: Some(0xFF0000),
+            translucent: true,
         };
         for kind in [FluidKind::Mod(fluid), FluidKind::Water, FluidKind::Lava] {
-            tables.info[1].fluid = FluidState::new(kind, 8, false);
+            tables.info.make_mut(1).fluid = FluidState::new(kind, 8, false);
             tables.mod_fluids[fluid.index()] = Some(model);
             let mut mesh = SectionMesh::default();
             tesselate(
                 &tables,
                 &PartTables::NONE,
-                (false, false, true, false, false),
+                Shading {
+                    separate_ao: true,
+                    ..Default::default()
+                },
                 &pad,
                 || 0x00FF00,
                 &mut mesh,
@@ -691,13 +864,16 @@ mod tests {
                 assert_eq!(vertices[0].color & 0xFFFFFF, 0x0000FF); // packed red
             }
         }
-        tables.info[1].fluid = FluidState::new(FluidKind::Mod(fluid), 8, false);
+        tables.info.make_mut(1).fluid = FluidState::new(FluidKind::Mod(fluid), 8, false);
         tables.mod_fluids.clear();
         let mut mesh = SectionMesh::default();
         tesselate(
             &tables,
             &PartTables::NONE,
-            (false, false, true, false, false),
+            Shading {
+                separate_ao: true,
+                ..Default::default()
+            },
             &pad,
             || 0x00FF00,
             &mut mesh,
@@ -723,9 +899,13 @@ mod tests {
         pad.blocks[pi(0, 0, 0)] = 1;
         for nether in [false, true] {
             for kind in [FluidKind::Water, FluidKind::Lava] {
-                tables.info[1].fluid = FluidState::new(kind, 8, false);
+                tables.info.make_mut(1).fluid = FluidState::new(kind, 8, false);
                 let mut mesh = SectionMesh::default();
-                let keys = (nether, false, false, false, true);
+                let keys = Shading {
+                    nether,
+                    looks: true,
+                    ..Default::default()
+                };
                 tesselate(
                     &tables,
                     &PartTables::NONE,
@@ -769,12 +949,16 @@ mod tests {
             (FluidKind::Water, 0, 0u32),
             (FluidKind::Lava, crate::mesher::hdr_tier("lava", 15), 15),
         ] {
-            tables.info[1].fluid = FluidState::new(kind, 8, false);
+            tables.info.make_mut(1).fluid = FluidState::new(kind, 8, false);
             let old = crate::mesher::emitting(0, tier) >> 24 | 0xF0;
             for shader_pack in [false, true] {
                 let mut mesh = SectionMesh::default();
                 // With looks, for each quad's face; the vertices are the same without.
-                let keys = (false, false, false, shader_pack, true);
+                let keys = Shading {
+                    shader_pack,
+                    looks: true,
+                    ..Default::default()
+                };
                 tesselate(
                     &tables,
                     &PartTables::NONE,
@@ -882,5 +1066,64 @@ mod tests {
         assert_eq!(coverage(&slab, Direction::South), 0.5);
         assert_eq!(coverage(&slab, Direction::Down), 1.0);
         assert_eq!(coverage(&slab, Direction::Up), 0.0);
+    }
+
+    #[test]
+    fn fluid_shade_constants_match_cardinal_rounding_bit_exact() {
+        use horizon_assets::model::Direction as D;
+        let faces = [
+            (Direction::Down, D::Down),
+            (Direction::Up, D::Up),
+            (Direction::North, D::North),
+            (Direction::South, D::South),
+            (Direction::West, D::West),
+            (Direction::East, D::East),
+        ];
+        for nether in [false, true] {
+            for shader_pack_lighting in [false, true] {
+                let cardinal = |d: D| {
+                    if shader_pack_lighting {
+                        lighting::pack_flat(nether)
+                    } else {
+                        lighting::cardinal(nether, d)
+                    }
+                };
+                let up_shade = cardinal(D::Up);
+                for (dir, asset_dir) in faces {
+                    let expected_raw = match dir {
+                        Direction::Up => cardinal(D::Up),
+                        Direction::Down => cardinal(D::Down),
+                        Direction::North | Direction::South => {
+                            let side = if shader_pack_lighting {
+                                1.0
+                            } else {
+                                cardinal(D::North)
+                            };
+                            up_shade * side
+                        }
+                        Direction::West | Direction::East => {
+                            let side = if shader_pack_lighting {
+                                1.0
+                            } else {
+                                cardinal(D::West)
+                            };
+                            up_shade * side
+                        }
+                    };
+                    let expected_quantized = (expected_raw * 255.0).round() / 255.0;
+                    let actual = fluid_shade(nether, shader_pack_lighting, dir);
+                    assert_eq!(
+                        actual.raw.to_bits(),
+                        expected_raw.to_bits(),
+                        "raw mismatch for nether={nether} pack={shader_pack_lighting} dir={dir:?} ({asset_dir:?})"
+                    );
+                    assert_eq!(
+                        actual.quantized.to_bits(),
+                        expected_quantized.to_bits(),
+                        "quantized mismatch for nether={nether} pack={shader_pack_lighting} dir={dir:?}"
+                    );
+                }
+            }
+        }
     }
 }

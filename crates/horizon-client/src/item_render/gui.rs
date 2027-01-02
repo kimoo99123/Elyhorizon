@@ -11,7 +11,13 @@ use crate::cit_glint::StackGlint;
 use crate::hud::cit_glint::{GlintTextures, layer_uv, vertex_color};
 use crate::hud::{HudBatch, Rect};
 use glam::{EulerRot, Mat4, Vec2, Vec3};
-use std::{collections::HashMap, f32::consts::PI, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    f32::consts::PI,
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
 
 mod depth;
 
@@ -102,11 +108,14 @@ fn clip_triangle(tri: [Point; 3], rect: [f32; 4]) -> Vec<Point> {
     poly
 }
 
-/// RGBA vertex colour of a lit quad: `minecraft_mix_light` on the tint.
+/// RGBA vertex colour of a lit quad: `minecraft_mix_light` on the tint. A cutout
+/// quad's tint alpha is dropped (vanilla's `item.fsh` tests texel alpha first and
+/// blends nothing, #22148); a translucent quad keeps it.
 pub fn lit_color(q: &ItemQuad, lights: (Vec3, Vec3)) -> u32 {
     let light = crate::block_entity_render::diffuse(q.normal, lights);
     let [a, r, g, b] = q.color.to_be_bytes();
     let c = |v: u8| (f32::from(v) * light) as u8;
+    let a = if q.translucent { a } else { 255 };
     crate::hud::rgba(c(r), c(g), c(b), a)
 }
 fn emit(batch: &mut HudBatch, fan: &[Point], color: impl Fn(Vec2) -> u32, glint: Option<&Glint>) {
@@ -178,7 +187,6 @@ fn emit_cit(batch: &mut HudBatch, fans: &[Vec<Point>], cit: CitDraw) {
 
 /// Submit, light, cull, sort and clip one item's quads into `batch` at GUI
 /// position `(x, y)`.
-#[allow(clippy::too_many_arguments)]
 pub fn draw(
     state: &ItemRenderState,
     renderer: &ItemRenderer,
@@ -198,14 +206,18 @@ pub fn draw(
     // take them instead of submitting, sorting and clipping its quads again.
     // The GUI model batch also carries material runs; the vertex-only cache is native.
     let key = (!renderer.core_gui_enabled())
-        .then(|| DrawnKey::of(state, renderer, sprites, x, y))
+        .then(|| DrawnKey::of(state, sprites, x, y))
         .flatten();
     if let Some(key) = &key
         && let Ok(drawn) = renderer.gui_drawn.lock()
-        && let Some(verts) = drawn.get(key)
     {
-        batch.vertices.extend_from_slice(verts);
-        return;
+        let epoch = renderer.baked_epoch();
+        if drawn.epoch == epoch
+            && let Some(verts) = drawn.entries.get(key)
+        {
+            batch.vertices.extend_from_slice(verts);
+            return;
+        }
     }
     let start = batch.vertices.len();
     draw_now(
@@ -224,18 +236,34 @@ pub fn draw(
     if let Some(key) = key
         && let Ok(mut drawn) = renderer.gui_drawn.lock()
     {
-        // GUI positions and items are few; a long scroll through every tab stays bounded.
-        if drawn.len() >= DRAWN_LIMIT {
-            drawn.clear();
+        let epoch = renderer.baked_epoch();
+        if drawn.epoch != epoch {
+            drawn.entries.clear();
+            drawn.epoch = epoch;
         }
-        drawn.insert(key, batch.vertices[start..].into());
+        // GUI positions and items share the atlas-derived cache budget so a long scroll
+        // through creative tabs or inventories stays bounded.
+        if drawn.entries.len() >= renderer.cache_capacity {
+            drawn.entries.clear();
+        }
+        drawn.entries.insert(key, batch.vertices[start..].into());
     }
+}
+
+/// Whether [`draw`] takes `state`'s vertices from its cache: no glint, no animation, no special
+/// renderer and no core shader, so the item draws the same wherever it is drawn again at the same
+/// position.
+pub fn is_static(
+    state: &ItemRenderState,
+    renderer: &ItemRenderer,
+    sprites: &HashMap<String, Rect>,
+) -> bool {
+    !renderer.core_gui_enabled() && DrawnKey::of(state, sprites, 0.0, 0.0).is_some()
 }
 
 /// [`draw`] clipped to `scissor` (`[x0, y0, x1, y1]`) as well as the item's slot:
 /// a list's scissor cuts the item of a half-visible row exactly. Not cached, the
 /// scissor is not part of the cache key.
-#[allow(clippy::too_many_arguments)]
 pub fn draw_scissored(
     state: &ItemRenderState,
     renderer: &ItemRenderer,
@@ -264,8 +292,22 @@ pub fn draw_scissored(
     );
 }
 
-/// Entries of `ItemRenderer::gui_drawn` before it starts over.
-const DRAWN_LIMIT: usize = 8192;
+/// Cached drawn GUI vertices, paired with the renderer's `baked_epoch`. Each key also retains
+/// its baked models, so evicting another cache cannot recycle a pointer still used by an entry.
+#[derive(Default)]
+pub(crate) struct GuiDrawnCache {
+    pub(crate) epoch: u64,
+    pub(crate) entries: crate::fast_hash::FxHashMap<DrawnKey, Arc<[crate::hud::HudVertex]>>,
+}
+impl GuiDrawnCache {
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 /// Tint values for one cached GUI item layer: up to 2 tints inline without heap
 /// allocation (covering untinted, single-tint, and 2-tint items), spilling to a
@@ -295,23 +337,40 @@ impl DrawnTints {
     }
 }
 
+/// A baked model retained by a GUI key. Equality and hashing use allocation identity, while the
+/// `Arc` keeps that identity from being recycled for the lifetime of the cached vertices.
+#[derive(Clone, Debug)]
+struct DrawnModel(Arc<horizon_assets::item_bake::BakedItemModel>);
+
+impl PartialEq for DrawnModel {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for DrawnModel {}
+
+impl Hash for DrawnModel {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.0) as usize).hash(state);
+    }
+}
+
 /// One static baked layer in a [`DrawnKey`].
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 struct DrawnLayer {
-    baked: usize,
+    baked: DrawnModel,
     tints: DrawnTints,
     matrix: [u32; 16],
-    uses_block_light: bool,
 }
 impl DrawnLayer {
     fn of(layer: &super::LayerRender) -> Option<Self> {
         match &layer.geometry {
             super::LayerGeometry::Quads(baked) if layer.foil == super::FoilType::None => {
                 Some(Self {
-                    baked: Arc::as_ptr(baked) as usize,
+                    baked: DrawnModel(Arc::clone(baked)),
                     tints: DrawnTints::of(&layer.tints),
                     matrix: layer.matrix.to_cols_array().map(f32::to_bits),
-                    uses_block_light: layer.uses_block_light,
                 })
             }
             _ => None,
@@ -345,22 +404,21 @@ impl DrawnLayers {
     }
 }
 
-/// What a GUI item's vertices depend on: its layers' baked models (kept for the
-/// renderer's life, so their addresses name them), tints and transforms, the
-/// atlas, and the exact position. None for items whose drawing changes with time
+/// What a GUI item's vertices depend on: its layers' baked models (retained by the key and
+/// invalidated via `baked_epoch` if the baked cache resets), tints and transforms, GUI lighting
+/// mode, the atlas, and the exact position. None for items whose drawing changes with time
 /// or the host: a glint, or a special model renderer.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct DrawnKey {
-    renderer: usize,
     sprites: (usize, usize),
     at: [u32; 2],
     oversized: bool,
+    uses_block_light: bool,
     layers: DrawnLayers,
 }
 impl DrawnKey {
     fn of(
         state: &ItemRenderState,
-        renderer: &ItemRenderer,
         sprites: &HashMap<String, Rect>,
         x: f32,
         y: f32,
@@ -370,17 +428,16 @@ impl DrawnKey {
         }
         let layers = DrawnLayers::of(&state.layers)?;
         Some(Self {
-            renderer: std::ptr::from_ref(renderer) as usize,
             sprites: (std::ptr::from_ref(sprites) as usize, sprites.len()),
             at: [x.to_bits(), y.to_bits()],
             oversized: state.oversized_in_gui,
+            uses_block_light: state.uses_block_light(),
             layers,
         })
     }
 }
 
 /// [`draw`] without the cache.
-#[allow(clippy::too_many_arguments)]
 fn draw_now(
     state: &ItemRenderState,
     renderer: &ItemRenderer,
@@ -396,7 +453,9 @@ fn draw_now(
 ) {
     let pose = Mat4::from_translation(Vec3::new(x + 8.0, y + 8.0, 0.0))
         * Mat4::from_scale(Vec3::new(16.0, -16.0, 16.0));
-    let mut quads: Vec<ItemQuad> = Vec::new();
+    // Kept between items: growing a new list for each one reallocated it several times.
+    let mut quads = QUADS.take();
+    quads.clear();
     state.submit(renderer, sprites, host, pose, &mut quads);
     let block_light = state.uses_block_light();
     let lights = if block_light {
@@ -404,7 +463,8 @@ fn draw_now(
     } else {
         items_flat_lights()
     };
-    let rect = if state.oversized_in_gui {
+    let bounds = oversized_bounds(state, x, y);
+    let rect = if bounds.is_some() {
         [
             f32::NEG_INFINITY,
             f32::NEG_INFINITY,
@@ -439,15 +499,59 @@ fn draw_now(
         rules: &models.rules.rules,
         millis: time * 1000.0,
     });
-    draw_quads_with(
-        &quads,
-        lights,
-        batch,
-        rect,
-        glint.as_ref(),
-        cit,
-        renderer.core_gui_enabled().then_some(block_light),
-    );
+    let pack_light = renderer.core_gui_enabled().then_some(block_light);
+    let draw = |batch: &mut HudBatch| {
+        draw_quads_with(&quads, lights, batch, rect, glint.as_ref(), cit, pack_light);
+    };
+    if pack_light.is_some()
+        && state.cit_glint.is_none()
+        && let Some(bounds) = bounds
+        && quads
+            .iter()
+            .all(|q| q.gui_glint_uv.is_some() && q.foil == Foil::None)
+    {
+        let faces = quads.iter().map(|q| {
+            let [a, r, g, b] = q.color.to_be_bytes();
+            (
+                q.pos.map(|p| p.to_array()),
+                q.gui_glint_uv.expect("checked core item UVs"),
+                q.normal.to_array(),
+                crate::hud::rgba(r, g, b, if q.translucent { a } else { 255 }),
+                crate::hud::ItemMaterial {
+                    block_light,
+                    blocks: q.gui_blocks,
+                },
+            )
+        });
+        batch.item_picture(bounds, scissor, faces, draw);
+    } else {
+        draw(batch);
+    }
+    QUADS.set(quads);
+}
+
+thread_local! {
+    /// [`draw_now`]'s quad list, for its capacity.
+    static QUADS: std::cell::Cell<Vec<ItemQuad>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// `GuiItemRenderState.calculateOversizedItemBounds`: the span is rounded up independently
+/// of the origin. Do not expand to the union of the model and its slot.
+fn oversized_bounds(state: &ItemRenderState, x: f32, y: f32) -> Option<[f32; 4]> {
+    if !state.oversized_in_gui {
+        return None;
+    }
+    let (min, max) = state.bounding_box();
+    let size = ((max - min) * 16.0).ceil();
+    if !size.is_finite() || size.x <= 0.0 || size.y <= 0.0 || (size.x <= 16.0 && size.y <= 16.0) {
+        return None;
+    }
+    Some([
+        x + (min.x * 16.0).floor() + 8.0,
+        y - (max.y * 16.0).floor() + 8.0,
+        size.x,
+        size.y,
+    ])
 }
 
 /// Lights, culls, sorts far to near and clips `quads` (GUI positions) to
@@ -462,7 +566,7 @@ fn draw_quads(
     draw_quads_with(quads, lights, batch, rect, glint, None, None);
 }
 
-/// [`draw_quads`], then a stack's CIT glint layers over every face.
+/// [`draw_quads`], then a stack's CIT glint over its own faces only.
 fn draw_quads_with(
     quads: &[ItemQuad],
     lights: (Vec3, Vec3),
@@ -474,32 +578,39 @@ fn draw_quads_with(
 ) {
     // The faces the CIT layers go over once the item is drawn.
     let mut fans = Vec::new();
+    let mut points = Vec::new();
+    let [left, top, right, bottom] = rect;
+    let inside = |v: &Point| v.p.x >= left && v.p.x <= right && v.p.y >= top && v.p.y <= bottom;
     for face in depth::sort(quads) {
         let q = &quads[face.quad];
-        let points: Vec<_> = face
-            .corners
-            .iter()
-            .map(|v| Point {
-                p: v.pos.truncate(),
-                z: v.pos.z,
-                uv: v.uv,
-                glint_uv: v.glint_uv,
-                cit_uv: v.cit_uv,
-            })
-            .collect();
+        let apply_cit = cit.is_some() && !q.nested;
+        points.clear();
+        points.extend(face.corners.iter().map(|v| Point {
+            p: v.pos.truncate(),
+            z: v.pos.z,
+            uv: v.uv,
+            glint_uv: v.glint_uv,
+            cit_uv: v.cit_uv,
+        }));
         let color = lit_color(q, lights);
         for i in 1..points.len().saturating_sub(1) {
             let tri = [points[0], points[i], points[i + 1]];
-            let fan = clip_triangle(tri, rect);
+            // Nearly every face is inside the slot: nothing to cut, nothing to allocate.
+            let fan = if tri.iter().all(inside) {
+                Cow::Borrowed(&tri[..])
+            } else {
+                Cow::Owned(clip_triangle(tri, rect))
+            };
             if fan.len() < 3 {
                 continue;
             }
             if let Some(block_light) = pack_light
-                && cit.is_none()
+                && !apply_cit
                 && q.foil == Foil::None
                 && q.gui_glint_uv.is_some()
             {
                 let [a, red, green, blue] = q.color.to_be_bytes();
+                let a = if q.translucent { a } else { 255 };
                 let tint = crate::hud::rgba(red, green, blue, a);
                 for j in 1..fan.len() - 1 {
                     let corners = [fan[0], fan[j], fan[j + 1], fan[j + 1]];
@@ -508,7 +619,10 @@ fn draw_quads_with(
                         corners.map(|v| v.glint_uv),
                         q.normal.to_array(),
                         tint,
-                        block_light,
+                        crate::hud::ItemMaterial {
+                            block_light,
+                            blocks: q.gui_blocks,
+                        },
                     );
                 }
             } else {
@@ -517,8 +631,8 @@ fn draw_quads_with(
             if q.foil != Foil::None {
                 emit(batch, &fan, |_| color, glint);
             }
-            if cit.is_some() {
-                fans.push(fan);
+            if apply_cit {
+                fans.push(fan.into_owned());
             }
         }
     }
@@ -685,13 +799,16 @@ mod tests {
             uv: [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
             foil_uv: [[0.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
             gui_glint_uv: None,
+            gui_blocks: false,
             normal: Vec3::Z,
             color,
             foil: Foil::None,
+            nested: false,
             light_emission: 0,
             cull_back: false,
             translucent: false,
             oit: false,
+            entity_sprite: None,
         }
     }
 
@@ -731,6 +848,20 @@ mod tests {
             None,
         );
         assert_eq!(color_at(&batch, Vec2::new(4.0, 0.5)), Some(u32::MAX));
+    }
+
+    /// #22148: a bare-RGB dye tint (alpha 0) on a cutout GUI quad is opaque, as
+    /// vanilla's cutout item pipeline draws it; a translucent quad keeps its alpha.
+    #[test]
+    fn cutout_gui_quads_drop_the_tints_alpha_translucent_ones_keep_it() {
+        let mut cutout = face(0.0, 8.0, |_| 0.0, 0x00FF_FFFF);
+        let mut translucent = face(0.0, 8.0, |_| 0.0, 0x00FF_FFFF);
+        translucent.translucent = true;
+        let alpha = |q: &ItemQuad| lit_color(q, (Vec3::Z, Vec3::Z)) >> 24;
+        assert_eq!(alpha(&cutout), 255);
+        assert_eq!(alpha(&translucent), 0);
+        cutout.translucent = true;
+        assert_eq!(alpha(&cutout), 0);
     }
 
     #[test]
@@ -827,8 +958,10 @@ mod tests {
         batch.glint_alpha = 0.5;
         let mut quad = face(0.0, 8.0, |_| 0.0, 0xFFFF_FFFF);
         quad.gui_glint_uv = Some([[42.0, 42.0]; 4]);
+        let mut nested = face(8.0, 16.0, |_| 0.0, 0xFFFF_FFFF);
+        nested.nested = true;
         draw_quads_with(
-            &[quad],
+            &[quad, nested],
             (Vec3::Z, Vec3::Z),
             &mut batch,
             [0.0, 0.0, 16.0, 16.0],
@@ -836,13 +969,14 @@ mod tests {
             Some(cit),
             None,
         );
-        // The square's two triangles, then the one layer over both: six vertices a triangle.
-        assert_eq!(batch.vertices.len(), 24);
+        // Both squares draw, but only the outer item's two triangles get the CIT overlay.
+        assert_eq!(batch.vertices.len(), 36);
         assert_eq!(
             batch.runs(),
-            [(0..12, Blend::Alpha), (12..24, Blend::CitGlint(1))]
+            [(0..24, Blend::Alpha), (24..36, Blend::CitGlint(1))]
         );
-        for v in &batch.vertices[12..] {
+        for v in &batch.vertices[24..] {
+            assert!(v.pos[1] <= 8.0);
             // Slot 1 in red; full intensity at half the glint strength in alpha.
             assert_eq!(v.color.to_le_bytes(), [1, 0, 0, 128]);
             assert_eq!(v.glint_uv, v.pos, "CIT retains the sprite-local UVs");
@@ -957,6 +1091,7 @@ mod tests {
         super::super::LayerRender {
             geometry: super::super::LayerGeometry::Quads(baked),
             tints,
+            nested: false,
             foil: super::super::FoilType::None,
             matrix,
             particle: String::new(),
@@ -977,6 +1112,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn oversized_picture_uses_model_span_not_distance_from_slot() {
+        let baked = test_baked_quad_model("minecraft:item/apple", 0, 0.0);
+        let mut layer = test_layer(baked, vec![], Mat4::IDENTITY, false);
+        layer.extents = Arc::new(vec![Vec3::new(1.02, -0.5, 0.0), Vec3::new(2.07, 0.26, 0.0)]);
+        let mut state = test_state(vec![layer]);
+        // The flag is required even if one dimension exceeds a slot.
+        assert_eq!(oversized_bounds(&state, 10.0, 20.0), None);
+        state.oversized_in_gui = true;
+        // floor(min_x * 16) = 16, floor(max_y * 16) = 4; ceil(spans) = (17, 13).
+        assert_eq!(
+            oversized_bounds(&state, 10.0, 20.0),
+            Some([34.0, 24.0, 17.0, 13.0])
+        );
+        state.layers[0].extents = Arc::new(vec![Vec3::X, Vec3::new(2.0, 1.0, 0.0)]);
+        assert_eq!(
+            oversized_bounds(&state, 10.0, 20.0),
+            None,
+            "16-by-16 uses the normal item atlas, even when translated"
+        );
+    }
+
     fn hash_of(value: &impl std::hash::Hash) -> u64 {
         use std::hash::Hasher;
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -986,7 +1143,6 @@ mod tests {
 
     #[test]
     fn drawn_key_equality_hashing_and_bypass_cover_multi_layer_items() {
-        let renderer = test_item_renderer();
         let sprites = HashMap::new();
         let baked_a = test_baked_quad_model("minecraft:item/apple", 0, 0.0);
         let baked_b = test_baked_quad_model("minecraft:item/stick", 1, 0.1);
@@ -1030,10 +1186,10 @@ mod tests {
             test_layer(baked_b.clone(), vec![4], Mat4::IDENTITY, false),
             test_layer(baked_c.clone(), vec![], Mat4::IDENTITY, true),
         ]);
-        let k0 = DrawnKey::of(&s0, &renderer, &sprites, 10.0, 20.0).unwrap();
-        let k1 = DrawnKey::of(&s1, &renderer, &sprites, 10.0, 20.0).unwrap();
-        let k2 = DrawnKey::of(&s2, &renderer, &sprites, 10.0, 20.0).unwrap();
-        let k3 = DrawnKey::of(&s3, &renderer, &sprites, 10.0, 20.0).unwrap();
+        let k0 = DrawnKey::of(&s0, &sprites, 10.0, 20.0).unwrap();
+        let k1 = DrawnKey::of(&s1, &sprites, 10.0, 20.0).unwrap();
+        let k2 = DrawnKey::of(&s2, &sprites, 10.0, 20.0).unwrap();
+        let k3 = DrawnKey::of(&s3, &sprites, 10.0, 20.0).unwrap();
 
         let keys = [&k0, &k1, &k2, &k3];
         for (i, left) in keys.iter().enumerate() {
@@ -1044,55 +1200,40 @@ mod tests {
 
         // Recomputing the key produces identical equality and hash.
         for (state, key) in [(&s0, &k0), (&s1, &k1), (&s2, &k2), (&s3, &k3)] {
-            let again = DrawnKey::of(state, &renderer, &sprites, 10.0, 20.0).unwrap();
+            let again = DrawnKey::of(state, &sprites, 10.0, 20.0).unwrap();
             assert_eq!(*key, again);
             assert_eq!(hash_of(key), hash_of(&again));
         }
 
         // Position, oversized flag, tints (single- and multi-tint), lighting, and transform
         // all differentiate keys.
-        assert_ne!(
-            k1,
-            DrawnKey::of(&s1, &renderer, &sprites, 11.0, 20.0).unwrap()
-        );
+        assert_ne!(k1, DrawnKey::of(&s1, &sprites, 11.0, 20.0).unwrap());
         let mut s1_oversized = s1.clone();
         s1_oversized.oversized_in_gui = true;
         assert_ne!(
             k1,
-            DrawnKey::of(&s1_oversized, &renderer, &sprites, 10.0, 20.0).unwrap()
+            DrawnKey::of(&s1_oversized, &sprites, 10.0, 20.0).unwrap()
         );
         let mut s1_tinted = s1.clone();
         s1_tinted.layers[0].tints = vec![0x998877];
-        assert_ne!(
-            k1,
-            DrawnKey::of(&s1_tinted, &renderer, &sprites, 10.0, 20.0).unwrap()
-        );
+        assert_ne!(k1, DrawnKey::of(&s1_tinted, &sprites, 10.0, 20.0).unwrap());
         let mut s3_tinted = s3.clone();
         s3_tinted.layers[0].tints = vec![1, 2, 99];
-        assert_ne!(
-            k3,
-            DrawnKey::of(&s3_tinted, &renderer, &sprites, 10.0, 20.0).unwrap()
-        );
+        assert_ne!(k3, DrawnKey::of(&s3_tinted, &sprites, 10.0, 20.0).unwrap());
         let mut s1_lit = s1.clone();
         s1_lit.layers[0].uses_block_light = true;
-        assert_ne!(
-            k1,
-            DrawnKey::of(&s1_lit, &renderer, &sprites, 10.0, 20.0).unwrap()
-        );
+        assert_ne!(k1, DrawnKey::of(&s1_lit, &sprites, 10.0, 20.0).unwrap());
         let mut s1_moved = s1.clone();
         s1_moved.layers[0].matrix = Mat4::from_translation(Vec3::X);
-        assert_ne!(
-            k1,
-            DrawnKey::of(&s1_moved, &renderer, &sprites, 10.0, 20.0).unwrap()
-        );
+        assert_ne!(k1, DrawnKey::of(&s1_moved, &sprites, 10.0, 20.0).unwrap());
 
         // Dynamic / animated / foil / special items return None (bypass cache).
         let mut animated = s1.clone();
         animated.animated = true;
-        assert!(DrawnKey::of(&animated, &renderer, &sprites, 10.0, 20.0).is_none());
+        assert!(DrawnKey::of(&animated, &sprites, 10.0, 20.0).is_none());
         let mut foiled = s1.clone();
         foiled.layers[0].foil = super::super::FoilType::Standard;
-        assert!(DrawnKey::of(&foiled, &renderer, &sprites, 10.0, 20.0).is_none());
+        assert!(DrawnKey::of(&foiled, &sprites, 10.0, 20.0).is_none());
         let mut special = s1;
         special.layers[0].geometry = super::super::LayerGeometry::Special {
             model: horizon_assets::item_model::SpecialModel {
@@ -1100,7 +1241,32 @@ mod tests {
             },
             argument: serde_json::Value::Null,
         };
-        assert!(DrawnKey::of(&special, &renderer, &sprites, 10.0, 20.0).is_none());
+        assert!(DrawnKey::of(&special, &sprites, 10.0, 20.0).is_none());
+    }
+
+    #[test]
+    fn drawn_key_keeps_its_baked_model_alive() {
+        let sprites = HashMap::new();
+        let baked = test_baked_quad_model("minecraft:item/apple", 0, 0.0);
+        let weak = Arc::downgrade(&baked);
+        let state = test_state(vec![test_layer(
+            baked.clone(),
+            vec![],
+            Mat4::IDENTITY,
+            false,
+        )]);
+        let key = DrawnKey::of(&state, &sprites, 10.0, 20.0).unwrap();
+        drop(state);
+        drop(baked);
+        assert!(
+            weak.upgrade().is_some(),
+            "a GUI key must retain its baked model"
+        );
+        drop(key);
+        assert!(
+            weak.upgrade().is_none(),
+            "dropping the GUI key releases its baked model"
+        );
     }
 
     #[test]

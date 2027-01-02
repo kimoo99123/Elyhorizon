@@ -23,7 +23,7 @@ impl Launcher {
         )
     }
 
-    /// The version Play starts. A Horizon instance with a missing pin has no playable build.
+    /// The version Play starts. A KNG Client instance with a missing pin has no playable build.
     pub(crate) fn selected(&self) -> Option<&String> {
         match self.selected_instance().filter(|i| i.java.is_none()) {
             Some(instance) => self.version_of(instance),
@@ -31,10 +31,9 @@ impl Launcher {
         }
     }
 
-    /// The launcher's default resolution for screens that need a Horizon build without an instance.
+    /// The launcher's default resolution for screens that need a KNG Client build without an instance.
     pub(crate) fn launcher_version(&self) -> Option<&String> {
         let version = horizon_launcher::nightly::latest_for(
-            instances::Channel::Nightly,
             &self.installed,
             self.settings.selected.as_deref(),
         )?;
@@ -50,8 +49,12 @@ impl Launcher {
     pub(crate) fn install(&mut self, release: &Release) {
         if release.asset.is_none()
             || (self.installing.is_some()
-                && !self.prepare_tag.as_deref().is_some_and(|tag| {
-                    prepare_overlaps_install(tag, &backend::prepared_in(tag), &release.tag)
+                && !self.prepare_job.as_ref().is_some_and(|job| {
+                    prepare_overlaps_install(
+                        &job.tag,
+                        &backend::prepared_in(&job.tag),
+                        &release.tag,
+                    )
                 }))
             || self.removing.contains(&release.tag)
         {
@@ -62,7 +65,7 @@ impl Launcher {
             .map_or_else(|| instances::DEFAULT.into(), |i| i.id.clone());
         match instances::manual_install_target(id) {
             Ok(target) => self.queue_install(release.clone(), InstallSource::Manual(target)),
-            Err(e) => self.install_error = Some((release.tag.clone(), e)),
+            Err(e) => self.record_install_error(release.tag.clone(), e),
         }
     }
 
@@ -77,27 +80,27 @@ impl Launcher {
     }
 
     pub(super) fn start_next_install(&mut self) {
-        if self.installing.is_some() || self.install_queue.is_empty() {
+        if self.picker.builds.busy() || self.installing.is_some() || self.install_queue.is_empty() {
             return;
         }
         let preparing = self
-            .prepare_tag
-            .as_deref()
-            .map(|tag| (tag, backend::prepared_in(tag)));
+            .prepare_job
+            .as_ref()
+            .map(|job| (job.tag.clone(), backend::prepared_in(&job.tag)));
         while let Some(QueuedInstall { release, source }) = take_next_install(
             &mut self.install_queue,
             &self.removing,
-            preparing.as_ref().map(|(tag, base)| (*tag, base.as_str())),
+            preparing
+                .as_ref()
+                .map(|(tag, base)| (tag.as_str(), base.as_str())),
         ) {
             match source {
                 InstallSource::Instance => {
                     // A different window may already have supplied an instance's queued build.
                     if backend::is_installed(&release.tag) {
                         if !self.installed.contains(&release.tag) {
-                            self.installed = backend::installed();
+                            self.refresh_installed();
                         }
-                        self.stable_install
-                            .take_if(|stable| stable.tag == release.tag);
                         continue;
                     }
                     self.instance_install = Some(release.tag.clone());
@@ -117,35 +120,11 @@ impl Launcher {
         self.install_started = Some(Instant::now());
         self.bar = (0., 0.);
         clear_install_error_for(&mut self.install_error, &tag);
-        let stable = self
-            .stable_install
-            .as_ref()
-            .is_some_and(|r| r.tag == release.tag);
         std::thread::spawn(move || {
-            let install = |r: &Release| {
-                backend::install(r, |p| {
-                    let _ = tx.send(Msg::Progress(r.tag.clone(), p));
-                })
-            };
-            if !stable {
-                let result = install(&release);
-                let _ = tx.send(Msg::Installed(tag, result));
-                return;
-            }
-            // Home's Stable update: one press, even when `nightly` moved on since the offer.
-            let (done, result) = horizon_launcher::nightly::install_stable(
-                release,
-                backend::releases_from_network,
-                |list, next| {
-                    let _ = tx.send(Msg::ReleasesFromNetwork(list));
-                    if let Some(next) = next {
-                        let _ = tx.send(Msg::StableRetry(next.clone()));
-                    }
-                },
-                |tag| backend::installed().iter().any(|t| t == tag),
-                install,
-            );
-            let _ = tx.send(Msg::Installed(done.tag, result));
+            let result = backend::install(&release, |p| {
+                let _ = tx.send(Msg::Progress(tag.clone(), p));
+            });
+            let _ = tx.send(Msg::Installed(tag, result));
         });
     }
 
@@ -166,6 +145,7 @@ impl Launcher {
         self.install_error = None;
         self.removing.push(tag.to_string());
         self.installed.retain(|t| t != tag);
+        self.disk.invalidate();
         self.settings.keep_installed_selection(&self.installed);
         let (tag, tx) = (tag.to_string(), self.tx.clone());
         std::thread::spawn(move || {
@@ -358,7 +338,7 @@ impl Launcher {
                                 .child(tr("Import an unsigned build?")),
                         )
                         .child(div().font_weight(FontWeight::BOLD).child(file))
-                        .child(tr("Nothing signed this program: Horizon can't check where it came from. It runs with your rights, so it can read and change your files. Import it only if you trust who built it."))
+                        .child(tr("Nothing signed this program: KNG Client can't check where it came from. It runs with your rights, so it can read and change your files. Import it only if you trust who built it."))
                         .child(
                             div()
                                 .flex()
@@ -414,8 +394,9 @@ impl Launcher {
             return true;
         };
         self.installed = installed;
+        self.disk.invalidate();
         if self.settings_save_error.is_none() {
-            self.settings.selection_from(&Settings::load());
+            self.use_saved_selection(&Settings::load());
         }
         self.settings.keep_installed_selection(&self.installed);
         backend::forget_prepared();
@@ -432,6 +413,7 @@ impl Launcher {
         match backend::installed_again(&release.tag) {
             Some(installed) => {
                 self.installed = installed;
+                self.disk.invalidate();
                 self.settings.keep_installed_selection(&self.installed);
                 backend::forget_prepared();
             }
@@ -439,10 +421,40 @@ impl Launcher {
         }
     }
 
+    /// The game refused `tag`'s prepared resources: they are marked stale and prepared again,
+    /// then `instance` (the run that crashed) starts once that ends well. False when the
+    /// preparation didn't start (another job owns it, or the version is gone).
+    pub(crate) fn prepare_again(&mut self, tag: String, instance: Option<String>) -> bool {
+        // A blocked recovery must leave the current preparation's manifest intact.
+        if self.preparation_busy(&tag) {
+            return false;
+        }
+        let line = match backend::unprepare(&tag) {
+            Ok(()) => format!(
+                "Horizon launcher: the game refused the prepared resources of {tag}, so they are prepared again"
+            ),
+            Err(e) => format!("Horizon launcher: the prepared resources of {tag} weren't reset: {e}"),
+        };
+        eprintln!("{line}");
+        // Starting a preparation clears the log: the line goes in after.
+        let started = self.prepare_version(tag.clone(), backend::MinecraftFrom::Install);
+        crate::console_page::keep_line(&mut self.prepare_log, &mut self.log_revision, line);
+        if !started {
+            return false;
+        }
+        self.crash = None;
+        self.client_error = None;
+        if let Some(instance) = instance {
+            self.play_when_prepared = Some((tag, instance));
+        }
+        true
+    }
+
     pub(super) fn prepare_and_play(&mut self) {
         if self.pending_build_import.is_some() || self.play_blocked_by_migration() {
             return;
         }
+        self.reconcile_accounts();
         let Some((tag, instance)) = self
             .selected()
             .cloned()
@@ -460,19 +472,20 @@ impl Launcher {
         }
     }
 
+    fn preparation_busy(&self, tag: &str) -> bool {
+        self.picker.builds.busy()
+            || self.preparing
+            || self.installing.as_ref().is_some_and(|(install, _)| {
+                prepare_overlaps_install(tag, &backend::prepared_in(tag), install)
+            })
+    }
+
     /// [`Self::prepare`] for `tag` rather than the selected version. False when it didn't start:
     /// another job owns the preparation or its files, or the version is gone.
     pub(crate) fn prepare_version(&mut self, tag: String, from: backend::MinecraftFrom) -> bool {
-        if self.preparing
-            || self.installing.as_ref().is_some_and(|(install, _)| {
-                prepare_overlaps_install(&tag, &backend::prepared_in(&tag), install)
-            })
-            || !self.version_still_installed(&tag)
-        {
+        if self.preparation_busy(&tag) || !self.version_still_installed(&tag) {
             return false;
         }
-        self.prepare_tag = Some(tag.clone());
-        horizon_launcher::mojang::CANCEL.store(false, Ordering::Relaxed);
         let minecraft = self
             .settings
             .minecraft_dir
@@ -483,43 +496,26 @@ impl Launcher {
         self.prepare_fix = None;
         self.prepare_log
             .push_back("Checking Java and your Minecraft install".into());
-        let tx = self.tx.clone();
-        // The checks may download the server jar, so they run on the thread too.
-        std::thread::spawn(move || {
-            let log = |line| {
-                let _ = tx.send(Msg::Line(Job::Prepare, line));
-            };
-            // A native build reads its base's files: those are the ones prepared.
-            let tag = backend::prepared_in(&tag);
-            let result = backend::preparer(&tag, &minecraft, from, &log)
-                .inspect(|(_, minecraft)| backend::sounds(&tag, minecraft, &log))
-                .map(|(p, _)| {
-                    backend::set_prepare_step(backend::PrepareStep::Prepare);
-                    p
-                })
-                .and_then(|p| match p {
-                    backend::Preparer::Process(cmd) => {
-                        backend::spawn(Job::Prepare, cmd, tx.clone()).map(|_running| false)
-                    }
-                    backend::Preparer::InProcess(options) => {
-                        backend::prepare_in_process(&options, &log).map(|_| true)
-                    }
-                });
-            match result {
-                // A process sends its own Exit when it ends.
-                Ok(false) => {}
-                Ok(true) => {
-                    let _ = tx.send(Msg::Exit(Job::Prepare, Ok(())));
-                }
-                Err(e) => {
-                    let _ = tx.send(Msg::Exit(Job::Prepare, Err(e)));
-                }
-            }
-        });
+        self.prepare_job = Some(backend::prepare_job::Preparation::start(
+            tag,
+            minecraft,
+            from,
+            self.tx.clone(),
+        ));
         self.preparing = true;
         self.prepare_started = Some(Instant::now());
         self.download_seen = None;
         true
+    }
+
+    pub(super) fn cancel_preparation(&mut self) {
+        if let Some(job) = &self.prepare_job {
+            job.cancel();
+            self.play_when_prepared = None;
+            if self.native_prepare_first.is_some() {
+                self.cancel_dependent_build(&backend::prepared_in(&job.tag));
+            }
+        }
     }
 
     pub(crate) fn play(&mut self) {
@@ -538,15 +534,15 @@ impl Launcher {
             }
         };
         if instance.java.is_some() {
-            // Mojang's game: no Horizon version or preparation, only no game already running.
-            // It joins a server; a friend's code and opening a world are Horizon's.
+            // Mojang's game: no KNG Client version or preparation, only no game already running.
+            // It joins a server; a friend's code and opening a world are KNG Client's.
             self.joining = None;
             let server = self
                 .quick_play
                 .take()
                 .filter(|(flag, _)| *flag == "--server")
                 .map(|(_, ip)| ip);
-            if self.client.is_some() || self.starting_client.is_some() {
+            if self.selected_game_busy() {
                 return;
             }
             self.starting_pack = None;
@@ -567,7 +563,7 @@ impl Launcher {
             return;
         }
         if !self.can_start(&tag) {
-            if !self.preparing && self.client.is_none() && self.starting_client.is_none() {
+            if !self.preparing && !self.selected_game_busy() {
                 self.client_error =
                     Some(tr("This version needs to be prepared before it can play.").into());
             }
@@ -588,6 +584,7 @@ impl Launcher {
         self.crash = None;
         self.client_stop_pressed = false;
         self.prepare_log.clear();
+        self.client_log_incomplete = false;
         self.client_started =
             Some(std::time::SystemTime::now() - std::time::Duration::from_secs(2));
         self.starting_client = Some(instance.id.clone());
@@ -607,22 +604,42 @@ impl Launcher {
                     vars,
                 ))
             });
-            let _ = tx.send(Msg::JavaGame(instance.id, instance.home, cmd));
+            // Started here, not in the window (#17333): see the Horizon start's thread.
+            let started = cmd.and_then(|(cmd, vars)| {
+                backend::start_game(cmd, &stop, &tx).map(|started| (started, vars))
+            });
+            let (started, vars) = match started {
+                Ok((started, vars)) => (Ok(started), vars),
+                Err(e) => (Err(e), Vec::new()),
+            };
+            backend::hand_over(started, |started| {
+                let game = started.map(|launched| (launched, vars));
+                play_step::send_now(&tx, Msg::JavaGame(instance.id, instance.home, game))
+            });
         });
     }
 
     /// Whether the start under way can be stopped for its instance's pre-launch command, which
-    /// Windows runs to its end before the game.
+    /// Windows runs to its end before the game: until its thread goes on to create the game's
+    /// process (#17333).
     pub(crate) fn pre_launch_stoppable(&self) -> bool {
-        self.pre_launch_stop.is_some()
+        (self.pre_launch_stop.as_ref()).is_some_and(|stop| !backend::has_started(stop))
     }
 
     /// Stops the start under way, its pre-launch command with what it started; once that
-    /// succeeded, the game still does not start.
+    /// succeeded, the game still does not start. Once its thread has gone on to create the
+    /// game's process, the game is stopped as soon as the window takes it
+    /// ([`Self::take_pre_launch_stop`]).
     pub(crate) fn stop_pre_launch(&self) {
         if let Some(stop) = &self.pre_launch_stop {
-            stop.store(true, Ordering::Relaxed);
+            backend::stop_unless_started(stop);
         }
+    }
+
+    /// Lets the start's Stop go as the window takes its result: whether Stop was pressed after
+    /// its thread went on to create the game's process, so the game it took is to be stopped.
+    pub(crate) fn take_pre_launch_stop(&mut self) -> bool {
+        (self.pre_launch_stop.take()).is_some_and(|stop| backend::take_late_stop(&stop))
     }
 
     /// The Stop for a start with `launch`, handed to the start's thread; the window keeps it
@@ -634,31 +651,30 @@ impl Launcher {
         let stop = std::sync::Arc::default();
         self.pre_launch_stop = (cfg!(windows) && !launch.pre_launch.trim().is_empty())
             .then(|| std::sync::Arc::clone(&stop));
+        play_step::track(&stop);
         stop
     }
 
     /// How the running or starting game relates to the currently selected instance.
     pub(crate) fn selected_game_state(&self) -> SelectedGameState<'_> {
-        selected_game_state(
-            self.selected_instance().map(|i| i.id.as_str()),
-            self.client.is_some(),
-            self.client_run.as_ref(),
-            self.starting_client.is_some(),
-            self.starting_instance.as_deref(),
-        )
+        self.game_state_of(self.selected_instance().map(|i| i.id.as_str()))
+    }
+
+    /// Whether a running or starting game keeps the selected instance from starting.
+    pub(crate) fn selected_game_busy(&self) -> bool {
+        self.selected_game_state() != SelectedGameState::Idle
     }
 
     /// Whether `tag` can start now ([`starts_now`]): prepared, no preparation under way, no game
-    /// running or starting.
+    /// in the selected instance's way.
     pub(crate) fn can_start(&self, tag: &str) -> bool {
-        let running = self.client.is_some() || self.starting_client.is_some();
         self.settings.instance_versions_migrated
             && self.pending_build_import.is_none()
             && starts_now(backend::is_prepared(tag), self.preparing, running)
     }
 
     /// Whether the selected instance's version can start now, from a shortcut (a server's Join,
-    /// a world's Play, a friend's code): Horizon's only, never a Java instance.
+    /// a world's Play, a friend's code): KNG Client's only, never a Java instance.
     pub(crate) fn can_start_selected(&self) -> bool {
         self.selected_instance().is_none_or(|i| i.java.is_none())
             && self.selected().is_some_and(|tag| self.can_start(tag))
@@ -673,8 +689,8 @@ impl Launcher {
         }
         let start_busy = self.preparing
             || self.pre_launch_stoppable()
-            || self.starting_client.is_some()
-            || self.client.is_some();
+            || (self.play_when_prepared.as_ref())
+                .is_some_and(|(_, id)| self.game_state_of(Some(id)) != SelectedGameState::Idle);
         let install_overlaps = |tag: &str| {
             let base = backend::prepared_in(tag);
             self.installing
@@ -710,13 +726,13 @@ impl Launcher {
     }
 
     /// Whether a server's Join starts the selected instance now: a Java instance too, as Play
-    /// would (no game running or starting).
+    /// would (no game in its way).
     pub(crate) fn can_join_selected(&self) -> bool {
         if self.pending_build_import.is_some() {
             return false;
         }
         match self.selected_instance() {
-            Some(i) if i.java.is_some() => self.client.is_none() && self.starting_client.is_none(),
+            Some(i) if i.java.is_some() => !self.selected_game_busy(),
             _ => self.can_start_selected(),
         }
     }
@@ -753,18 +769,29 @@ impl Launcher {
             return;
         }
         // The folder this start reads, a pack's carried mods among it: never one being ported.
-        let work = self.starting_pack.clone().or_else(|| {
-            self.instances
-                .list
-                .iter()
-                .find(|i| Some(&i.id) == instance_id.as_ref())
-                .map(|i| i.work.clone())
-        });
-        if let Some(why) = work.as_deref().and_then(|w| self.pack_folder_busy(w)) {
-            self.client_error = Some(tr(why).into());
+        let instance = (instance_id.as_deref())
+            .and_then(|id| self.instances.list.iter().find(|i| i.matches_home_id(id)));
+        let work = (self.starting_pack.clone()).or_else(|| instance.map(|i| i.work.clone()));
+        let refused = match work.as_deref().and_then(|w| self.pack_folder_busy(w)) {
+            Some(why) => Some(tr(why).into()),
+            None => instance
+                .is_some_and(|i| self.plays_in(&i.home))
+                .then(folder_in_use),
+        };
+        if let Some(why) = refused {
+            self.client_error = Some(why);
             self.starting_pack = None;
             self.joining = None;
             self.quick_play = None;
+            return;
+        }
+        // Last: a refused start leaves the running game in front.
+        if !self.put_game_behind() {
+            // It just ended, and its end is read before this start is tried again. One without an
+            // instance can't go behind: that start is dropped.
+            if self.client_run.is_some() {
+                self.play_when_prepared = instance_id.map(|id| (tag, id));
+            }
             return;
         }
         self.starting_work = work;
@@ -773,29 +800,52 @@ impl Launcher {
         self.client_stop_pressed = false;
         self.prepare_log.clear();
         // A little earlier than the spawn: file times can be coarse.
+        self.client_log_incomplete = false;
         self.client_started =
             Some(std::time::SystemTime::now() - std::time::Duration::from_secs(2));
-        // What the resources lack (built-in packs, panorama, sounds) and the session (a network
-        // round trip when the token needs renewing) come first; `drain` starts the game when the
-        // session arrives.
+        // What the resources lack (built-in packs, panorama, sounds), the registry's updates,
+        // the session (a network round trip when the token needs renewing), the instance's
+        // profile and its Java jars, all on one thread with what Play needs from the window
+        // taken now; `drain` starts the game when that thread ends.
         self.starting_client = Some(tag.clone());
         self.client_build = Some(tag.clone());
         self.starting_instance = instance_id.clone();
         self.play_pressed = Some(Instant::now());
         let tx = self.tx.clone();
-        let auto = self
+        let selected = self
             .instances
             .list
             .iter()
-            .find(|i| Some(&i.id) == instance_id.as_ref())
-            .filter(|_| self.starting_pack.is_none())
-            .map(|i| mods_page::AutoTarget {
-                instance: i.clone(),
-            });
+            .find(|i| {
+                instance_id
+                    .as_deref()
+                    .is_some_and(|id| i.matches_home_id(id))
+            })
+            .filter(|_| self.starting_pack.is_none());
+        let auto = selected.map(|i| mods_page::AutoTarget {
+            instance: i.clone(),
+        });
+        // The Stop is registered from the same launch the start's thread resolves
+        // (`developer_play::command`): a pack's own launch, not the default, so its saved
+        // pre-launch command can be stopped from the window on Windows too.
+        let launch = match &self.starting_pack {
+            Some(work) => horizon_launcher::instances::pack_for_launch(work)
+                .map(|i| i.launch)
+                .unwrap_or_default(),
+            None => selected.map(|i| i.launch.clone()).unwrap_or_default(),
+        };
+        let stop = self.pre_launch_stop_for(&launch);
+        let launched = instance_id.clone();
+        let plan = developer_play::Plan {
+            tag: tag.clone(),
+            instance_id,
+            pack: self.starting_pack.clone(),
+            joining: self.joining.clone(),
+            quick_play: self.quick_play.clone(),
+        };
         let mods_tx = self.mods.tx.clone();
         let auto_enabled = self.settings.auto_updates_mods();
         let pack = self.starting_pack.clone();
-        let launched = instance_id.clone();
         std::thread::spawn(move || {
             // One step at a time, timed on stderr and shown in the window.
             let step = play_step::begin(
@@ -889,6 +939,17 @@ impl Launcher {
             .request(&self.accounts.accounts, resources, &self.tx);
     }
 
+    /// Reads accounts changed by another process (selection, name or skin) before an explicit
+    /// action, so the window shows the player Play will use. Status-only results leave the file
+    /// unread on the UI thread.
+    pub(crate) fn reconcile_accounts(&mut self) {
+        let saved = Accounts::load();
+        if saved != self.accounts {
+            self.replace_accounts(saved);
+            self.load_profile_heads();
+        }
+    }
+
     pub(crate) fn begin_auth_job(&mut self, uuid: &str) -> Option<u64> {
         if self.auth_busy.contains_key(uuid) {
             return None;
@@ -900,36 +961,182 @@ impl Launcher {
         Some(self.auth_next)
     }
 
+    /// Asks the keychain whether an account here owns the game. It can block (D-Bus), so not on
+    /// this thread.
+    pub(crate) fn read_owner(&self) {
+        let tx = self.tx.clone();
+        let accounts = self.accounts.clone();
+        std::thread::spawn(move || {
+            let store = account::store();
+            let _ = tx.send(Msg::Keychain(account::no_keychain(&accounts.accounts)));
+            let _ = tx.send(Msg::Owner(accounts.has_owner(store)));
+        });
+    }
+
+    /// The keychain answered after the launcher had given up on it (a wallet unlocked later than
+    /// [`account::KEYCHAIN_WAIT`]): the sign-ins it couldn't read are read again, without a restart.
+    /// Once a run, so a keychain that asks for every read can't keep the player in a loop.
+    pub(crate) fn read_after_late_keychain(&mut self) {
+        if self.late_keychain_read || account::late_answers() == 0 || !self.auth_busy.is_empty() {
+            return;
+        }
+        self.late_keychain_read = true;
+        self.read_owner();
+        self.load_auth_statuses(true);
+    }
+
     /// Only workers read the keychain or contact authentication services. Cached public status
     /// keeps drawing independent of keychain prompts, network timeouts and refresh operations.
+    /// `renew_due`: renew a token with less than [`account::RENEW_AHEAD`] left, ahead of Play.
     pub(crate) fn load_auth_statuses(&mut self, renew_due: bool) {
         self.auth_checked = Some(Instant::now());
+        let mut jobs = Vec::new();
         for account in self.accounts.accounts.clone() {
             let Some(generation) = self.begin_auth_job(&account.uuid) else {
                 continue;
             };
-            let tx = self.tx.clone();
-            std::thread::spawn(move || {
-                let progress = |phase| {
-                    let _ = tx.send(Msg::AccountProgress(
-                        account.uuid.clone(),
-                        generation,
-                        phase,
-                    ));
-                };
-                progress(account::session::Phase::Keychain);
-                let store = account::store();
-                let mut status =
-                    account::session::status_with_progress(store, &account.uuid, &progress);
-                if renew_due && status.state == account::session::State::NeedsRefresh {
-                    if let Ok(renewed) =
-                        account::session::refresh_with_progress(&account.uuid, &progress)
-                    {
-                        status = renewed;
+            jobs.push((account, generation));
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let store = account::store();
+            let uuids: Vec<String> = jobs.iter().map(|(a, _)| a.uuid.clone()).collect();
+            let generations: HashMap<String, u64> = jobs
+                .iter()
+                .map(|(a, generation)| (a.uuid.clone(), *generation))
+                .collect();
+            for (account, generation) in &jobs {
+                let _ = tx.send(Msg::AccountProgress(
+                    account.uuid.clone(),
+                    *generation,
+                    account::session::Phase::Keychain,
+                ));
+            }
+            let statuses =
+                account::session::statuses_with_progress(store, &uuids, &|uuid, phase| {
+                    if let Some(&generation) = generations.get(uuid) {
+                        let _ = tx.send(Msg::AccountProgress(uuid.to_string(), generation, phase));
                     }
+                });
+            let now = account::session::now_secs();
+            for ((account, generation), status) in jobs.into_iter().zip(statuses) {
+                if renew_due && account::session::renew_ahead(&status, now) {
+                    let renewal_tx = tx.clone();
+                    let uuid = account.uuid.clone();
+                    let progress_uuid = account.uuid.clone();
+                    let fallback_uuid = account.uuid.clone();
+                    let fallback = account::session::Refreshed {
+                        status: status.clone(),
+                        profile_changed: false,
+                    };
+                    let spawned = std::thread::Builder::new()
+                        .name("account-renewal".into())
+                        .spawn(move || {
+                            let progress = |phase| {
+                                let _ = renewal_tx.send(Msg::AccountProgress(
+                                    progress_uuid.clone(),
+                                    generation,
+                                    phase,
+                                ));
+                            };
+                            let refreshed = match account::session::refresh_with_progress_tracked(
+                                &uuid, &progress,
+                            ) {
+                                Ok(refreshed) => refreshed,
+                                Err(_) => account::session::Refreshed {
+                                    status,
+                                    profile_changed: false,
+                                },
+                            };
+                            let _ = renewal_tx
+                                .send(account_status_message(uuid, generation, refreshed, false));
+                        });
+                    // A failed spawn still completes the reservation for the accounts
+                    // after it, as the old per-account threads did: without this send the
+                    // account and every later one stay `auth_busy` for the run.
+                    if spawned.is_err() {
+                        let _ = tx.send(account_status_message(
+                            fallback_uuid,
+                            generation,
+                            fallback,
+                            false,
+                        ));
+                    }
+                } else {
+                    let _ = tx.send(account_status_message(
+                        account.uuid,
+                        generation,
+                        account::session::Refreshed {
+                            status,
+                            profile_changed: false,
+                        },
+                        false,
+                    ));
                 }
-                let _ = tx.send(Msg::AccountStatus(account.uuid, generation, status));
-            });
+            }
+        });
+    }
+
+    /// Asks the services again whether `uuid` owns the game, after a Play that started on its kept
+    /// answer: the game runs meanwhile, and a "no" blocks only the next Play.
+    pub(crate) fn recheck_ownership(&mut self, uuid: String) {
+        let Some(generation) = self.begin_auth_job(&uuid) else {
+            // Another job for this account is running (a status read that asked nothing about
+            // ownership): keep the recheck and run it when that job ends
+            // ([`Self::retry_pending_recheck`]), or a fresh "no" never blocks the next Play.
+            self.pending_recheck = Some(uuid);
+            return;
+        };
+        if self.pending_recheck.as_deref() == Some(uuid.as_str()) {
+            self.pending_recheck = None;
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let progress = |phase| {
+                let _ = tx.send(Msg::AccountProgress(uuid.clone(), generation, phase));
+            };
+            let message = match account::session::recheck_with_progress_tracked(&uuid, &progress) {
+                Ok(refreshed) => account_status_message(uuid.clone(), generation, refreshed, false),
+                Err(_) => Msg::AccountStatus(
+                    uuid.clone(),
+                    generation,
+                    account::session::status(account::store(), &uuid),
+                ),
+            };
+            let _ = tx.send(message);
+        });
+    }
+
+    /// Runs a recheck kept back by a busy account job ([`Self::recheck_ownership`]), called as
+    /// a job ends: if its account is busy with another job still, it is kept again.
+    pub(crate) fn retry_pending_recheck(&mut self) {
+        if let Some(uuid) = self.pending_recheck.take() {
+            self.recheck_ownership(uuid);
+        }
+    }
+
+    /// Renews tokens ahead of Play: every few minutes when a token kept in the last statuses is
+    /// due ([`account::session::renew_ahead`]), and at once after the computer slept (the
+    /// message loop's wall clock jumped), when tokens may have run out meanwhile.
+    pub(crate) fn renew_ahead_of_play(&mut self) {
+        let wall = std::time::SystemTime::now();
+        let slept = woke_from_sleep(self.drained_at, wall);
+        self.drained_at = wall;
+        let periodic = self
+            .renew_checked
+            .is_none_or(|at| at.elapsed() >= RENEW_CHECK_EVERY);
+        if !slept && !periodic {
+            return;
+        }
+        self.renew_checked = Some(Instant::now());
+        let now = account::session::now_secs();
+        let due =
+            (self.auth_status.values()).any(|status| account::session::renew_ahead(status, now));
+        if slept || due {
+            self.load_auth_statuses(true);
         }
     }
 
@@ -943,8 +1150,12 @@ impl Launcher {
                 let _ = tx.send(Msg::AccountProgress(uuid.clone(), generation, phase));
             };
             progress(account::session::Phase::Keychain);
-            if let Ok(status) = account::session::refresh_with_progress(&uuid, &progress) {
-                let _ = tx.send(Msg::AccountStatus(uuid, generation, status));
+            if let Ok(refreshed) = account::session::refresh_with_progress_tracked(&uuid, &progress)
+            {
+                // An explicit Refresh reconciles the window's profile with disk even when this
+                // run saved nothing: another process may have saved a new name or skin since
+                // the window loaded.
+                let _ = tx.send(account_status_message(uuid, generation, refreshed, true));
             } else {
                 // It may have been removed through the CLI while this window was open.
                 let _ = tx.send(Msg::AccountRemoved(
@@ -989,12 +1200,35 @@ impl Launcher {
         self.sign_in_state = Some(SignInState::Starting);
     }
 
+    /// Whether the sign-in failed because this launcher's files were replaced while it runs: its
+    /// button restarts the launcher instead of trying again.
+    pub(crate) fn sign_in_needs_restart(&self) -> bool {
+        matches!(&self.sign_in_state, Some(SignInState::Done(Err(e))) if account::needs_launcher_restart(e))
+    }
+
+    /// Restarts for [`Self::sign_in_needs_restart`], as Update does: a running game and the
+    /// servers started here go on. Why it couldn't is said by [`Self::sign_in_error`], and the
+    /// button stays.
+    pub(crate) fn restart_for_sign_in(&mut self, cx: &mut App) {
+        self.sign_in_restart_failed = None;
+        self.apply_launcher_update(cx);
+    }
+
+    /// The failed sign-in's `error` as the player reads it.
+    pub(crate) fn sign_in_error(&self, error: &str) -> String {
+        match &self.sign_in_restart_failed {
+            Some(why) => format!("{}\n{why}", tr(error)),
+            None => tr(error).to_string(),
+        }
+    }
+
     pub(crate) fn cancel_sign_in(&mut self) {
         if let Some(old) = self.sign_in.take() {
             old.cancel();
         }
         self.sign_in_state = None;
         self.sign_in_target = None;
+        self.sign_in_restart_failed = None;
     }
 
     pub(crate) fn choose_folder(&mut self, cx: &mut Context<Self>) {
@@ -1017,6 +1251,32 @@ impl Launcher {
         })
         .detach();
     }
+}
+
+/// How often the window looks whether a token is due for its renewal ahead of Play.
+const RENEW_CHECK_EVERY: Duration = Duration::from_secs(5 * 60);
+
+/// The message for a finished account job: routine status jobs reload accounts.json only when
+/// the job saved a changed profile, while an explicit Refresh also reconciles a profile another
+/// process saved since the window loaded.
+fn account_status_message(
+    uuid: String,
+    generation: u64,
+    refreshed: account::session::Refreshed,
+    explicit_refresh: bool,
+) -> Msg {
+    if explicit_refresh || refreshed.profile_changed {
+        Msg::AccountRefreshed(uuid, generation, refreshed.status)
+    } else {
+        Msg::AccountStatus(uuid, generation, refreshed.status)
+    }
+}
+
+/// Whether the message loop, which runs every 80 ms, found the wall clock this far ahead of its
+/// last run: the computer slept (the monotonic clock stands still meanwhile on Linux and macOS).
+fn woke_from_sleep(last: std::time::SystemTime, now: std::time::SystemTime) -> bool {
+    now.duration_since(last)
+        .is_ok_and(|gap| gap > Duration::from_secs(60))
 }
 
 fn clear_install_error_for(error: &mut Option<(String, String)>, tag: &str) {
@@ -1063,6 +1323,10 @@ enum QueuedPlay {
     MissingFiles(String),
 }
 
+fn folder_in_use() -> String {
+    tr("A running game uses the same folder. Close it before you play this instance.").into()
+}
+
 /// Keep the request while another start or an install owns the files it needs.
 fn take_queued_play(
     queued: &mut Option<(String, String)>,
@@ -1084,9 +1348,36 @@ fn take_queued_play(
 #[cfg(test)]
 mod tests {
     use super::{
-        clear_install_error_for, enqueue_install, take_next_install, take_queued_play,
-        InstallSource, QueuedInstall, QueuedPlay, Release, VecDeque,
+        account_status_message, clear_install_error_for, enqueue_install, take_next_install,
+        take_queued_play, InstallSource, QueuedInstall, QueuedPlay, Release, VecDeque,
     };
+    use crate::account::session::{Refreshed, State, Status};
+    use crate::backend::Msg;
+
+    #[test]
+    fn explicit_refresh_reconciles_a_profile_even_when_nothing_was_saved() {
+        let status = Status {
+            state: State::Ready,
+            expires_at: None,
+            message: "Ready for online play".into(),
+        };
+        let refreshed = |profile_changed| Refreshed {
+            status: status.clone(),
+            profile_changed,
+        };
+        assert!(matches!(
+            account_status_message("u".into(), 7, refreshed(false), true),
+            Msg::AccountRefreshed(uuid, 7, _) if uuid == "u"
+        ));
+        assert!(matches!(
+            account_status_message("u".into(), 7, refreshed(false), false),
+            Msg::AccountStatus(uuid, 7, _) if uuid == "u"
+        ));
+        assert!(matches!(
+            account_status_message("u".into(), 7, refreshed(true), false),
+            Msg::AccountRefreshed(uuid, 7, _) if uuid == "u"
+        ));
+    }
 
     fn queued() -> Option<(String, String)> {
         Some(("nightly-2026-11-19".into(), "instance-1".into()))
@@ -1100,8 +1391,10 @@ mod tests {
             date: String::new(),
             time: String::new(),
             asset: Some(("fixture".into(), 1)),
+            withdrawn: false,
             prerelease: false,
             nightly: None,
+            minecraft: None,
         };
         QueuedInstall { release, source }
     }

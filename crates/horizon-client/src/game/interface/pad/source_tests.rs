@@ -2,7 +2,7 @@
 //! nothing meanwhile (spec #14205 step 1).
 
 use super::super::Game;
-use super::super::event_loop::EventLoopCtl;
+use super::super::event_loop::NoEventLoop;
 use super::parity_tests::{pad_press, playing};
 use horizon_client::actions::Action;
 use horizon_client::gamepad::Button;
@@ -10,10 +10,23 @@ use horizon_client::held::Source;
 use horizon_client::input_source::{InputHost, InputSource};
 use horizon_client::motion::PlayerMotion;
 use horizon_core::geometry::Vec3;
-use std::cell::Cell;
-use std::rc::Rc;
-use winit::event_loop::ControlFlow;
+use std::sync::Arc;
 use winit::keyboard::{KeyCode, ModifiersState};
+
+/// `std::cell::Cell` over a lock, so a source that shares it with the test is `Send` as `InputSource` asks.
+#[derive(Default)]
+struct Cell<T>(std::sync::Mutex<T>);
+impl<T: Copy> Cell<T> {
+    fn get(&self) -> T {
+        *self.0.lock().unwrap()
+    }
+    fn set(&self, value: T) {
+        *self.0.lock().unwrap() = value;
+    }
+    fn replace(&self, value: T) -> T {
+        std::mem::replace(&mut *self.0.lock().unwrap(), value)
+    }
+}
 
 /// What a test sets a source to answer, and what it saw. Shared with the test, since the game
 /// owns the source.
@@ -29,7 +42,7 @@ struct Script {
     stack_drop: Cell<bool>,
 }
 
-struct Probe(Rc<Script>);
+struct Probe(Arc<Script>);
 
 impl InputSource for Probe {
     fn frame(&mut self, _host: &dyn InputHost) {
@@ -53,8 +66,8 @@ impl InputSource for Probe {
     }
 }
 
-fn install(game: &mut Game) -> Rc<Script> {
-    let script = Rc::new(Script::default());
+fn install(game: &mut Game) -> Arc<Script> {
+    let script = Arc::new(Script::default());
     game.input_source = Some(Box::new(Probe(script.clone())));
     script
 }
@@ -109,25 +122,18 @@ fn a_registered_source_answers_in_the_pads_place() {
     });
 }
 
-struct Loop;
-
-impl EventLoopCtl for Loop {
-    fn exit(&self) {}
-    fn set_control_flow(&self, _flow: ControlFlow) {}
-}
-
 #[test]
 #[ignore = "daily"]
 fn the_pad_acts_on_nothing_while_a_source_drives() {
     playing(|game| {
         game.pad.inject_button(Button::South, true);
-        game.poll_pads(&Loop);
+        game.poll_pads(&NoEventLoop);
         assert!(game.keys.held(Action::Jump), "with no source the pad jumps");
     });
     playing(|game| {
         install(game);
         game.pad.inject_button(Button::South, true);
-        game.poll_pads(&Loop);
+        game.poll_pads(&NoEventLoop);
         assert!(
             !game.keys.held(Action::Jump),
             "the source drives, not the pad"
@@ -193,5 +199,36 @@ fn a_scripted_run_leaves_the_source_unread() {
         game.input_frame();
         assert_eq!(script.frames.get(), 0, "the source isn't driven");
         assert!(game.input_source.is_some(), "it stays registered");
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn the_hud_facts_read_the_keyboard_jump_a_source_does_not_hold() {
+    playing(|game| {
+        // A registered source holds nothing, and no pad button is down: only
+        // the keyboard holds jump.
+        install(game);
+        game.keys.press(KeyCode::Space, Source::Keyboard);
+        assert!(
+            !game.input_holds("key.jump"),
+            "the source and pad do not hold jump"
+        );
+        let facts = game.hud_status_facts(
+            false,
+            true,
+            true,
+            false,
+            false,
+            horizon_client::hud_layout::ContextualBar::JumpableVehicle,
+        );
+        assert!(
+            facts.jump_key_down,
+            "the keyboard jump reaches the HUD facts"
+        );
+        assert!(
+            !facts.jump_charging,
+            "with no jump scale the vehicle is not charging"
+        );
     });
 }

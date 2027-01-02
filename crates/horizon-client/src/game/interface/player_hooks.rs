@@ -18,8 +18,13 @@ use horizon_hooks::players::{
 use std::sync::Arc;
 
 /// Registers the hooks of the Horizon parts still in this crate (cosmetics: spec #14091 step 5
-/// moves them out), and the key mappings those parts bind. Before the hooks are sealed.
+/// moves them out), the key mappings those parts bind, and auto-reconnect on the connection
+/// hooks (`connecting`, `joined`, `left`, `ended`: `horizon_client::reconnect`). Before the hooks
+/// are sealed.
 pub(crate) fn register() {
+    if let Err(e) = horizon_king_menus::register() {
+        log::error!("King menus: registered too late: {e}");
+    }
     if let Err(e) = super::cosmetics::register() {
         log::error!("Cosmetics: their hooks came too late: {e}");
     }
@@ -28,6 +33,11 @@ pub(crate) fn register() {
         &[("key.fullbright", "key.keyboard.unknown", "misc")];
     if let Err(e) = horizon_hooks::actions::register(FULLBRIGHT) {
         log::error!("Fullbright key: its mapping came too late: {e}");
+    }
+    if cfg!(feature = "horizon-extras")
+        && let Err(e) = horizon_hooks::register(&horizon_client::reconnect::HOOKS)
+    {
+        log::error!("Auto-reconnect: its hooks came too late: {e}");
     }
 }
 
@@ -273,16 +283,11 @@ impl PlayerDraw for DrawPlayer<'_, '_> {
 
     fn motion(&self) -> Motion {
         let (m, a) = (self.m, self.alpha);
-        let t = f64::from(a);
-        let (p, n) = (m.previous, m.position);
-        let feet = [
-            p.x + (n.x - p.x) * t,
-            p.y + (n.y - p.y) * t,
-            p.z + (n.z - p.z) * t,
-        ];
+        let feet = m.presentation_pose().position(a).components();
         let turn = horizon_client::mobs::living::wrap(m.head_yaw - m.previous_head_yaw);
         let yaw = m.previous_head_yaw + turn * a;
-        let pitch = m.previous_head_pitch + (m.head_pitch - m.previous_head_pitch) * a;
+        let [head, previous] = m.posed_head_pitch();
+        let pitch = previous + (head - previous) * a;
         let asleep = m.extra.avatar_pose == horizon_client::pose::Pose::Sleeping;
         let swimming = m.extra.swim.amount(a) > 0.0;
         Motion::new(feet, yaw, pitch).poses(
@@ -365,7 +370,8 @@ impl PlayerDraw for DrawPlayer<'_, '_> {
         if self.gpu {
             let mut models = self.game.skin_models.borrow_mut();
             let mut frame = self.game.skin_frame.borrow_mut();
-            let mut skin = horizon_client::mobs::skin::Skin::new(&mut models, &mut frame);
+            let mut skin = horizon_client::mobs::skin::Skin::new(&mut models, &mut frame)
+                .with_bounds(self.game.needs_skinned_bounds());
             skin.bounds = self.bounds;
             let paint = horizon_client::mobs::skin::Paint {
                 uv,
@@ -408,7 +414,6 @@ impl PlayerDraw for DrawPlayer<'_, '_> {
 impl Game<'_> {
     /// What crates draw on player model `m` in the world pass (`creatures.rs`): see
     /// [`DrawPlayer`]. The bounds of what went to the GPU.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn player_layers_geometry(
         &self,
         m: &Mob,
@@ -446,7 +451,6 @@ impl Game<'_> {
 
     /// What crates draw on the window's own model `m`: the world body (`Pass::World`) or
     /// its inventory picture (`Pass::Picture`). `offset` translates all submitted vertices.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn own_layers_geometry(
         &self,
         m: &Mob,

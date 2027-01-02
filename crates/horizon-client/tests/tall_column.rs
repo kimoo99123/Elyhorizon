@@ -72,11 +72,11 @@ fn a_tall_column_streams_lights_and_meshes_to_its_top() {
             ))
             .unwrap(),
     );
-    let facts = BlockFacts::load(&root, assets.registry).unwrap();
-    let visibility = models::load_visibility(&root, assets.registry).unwrap();
+    let facts = BlockFacts::load(&root, &assets.registry).unwrap();
+    let visibility = models::load_visibility(&root, &assets.registry).unwrap();
     let context = Arc::new(WorkerContext {
         tables: Arc::new(MeshTables::new(&assets, &render, &facts, visibility, None).unwrap()),
-        light: Arc::new(LightTables::load(&root, assets.registry, &facts).unwrap()),
+        light: Arc::new(LightTables::load(&root, &assets.registry, &facts).unwrap()),
         biomes: Arc::new(
             Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
                 root.to_path_buf(),
@@ -151,6 +151,7 @@ fn a_tall_column_streams_lights_and_meshes_to_its_top() {
             cutout_leaves: true,
             opaque_ice: false,
             translucent_layers: &[],
+            model_data: &[],
             leaf_culling: LeafCullingMode::Off,
             assets: &context.assets,
             render: &context.render,

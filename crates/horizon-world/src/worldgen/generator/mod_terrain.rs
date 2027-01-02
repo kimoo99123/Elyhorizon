@@ -4,8 +4,11 @@
 //! rule and the carvers run after it as `buildTerrain` runs them after its fill, and the
 //! structures and features as the base `ChunkGenerator` runs them.
 use super::*;
-use crate::worldgen::mod_generators::{ChunkAccess, ModChunkGenerator, VanillaStages};
+use crate::worldgen::mod_generators::{
+    ChunkAccess, ChunkBiomes, ModChunkGenerator, VanillaStages, write_pending,
+};
 use crate::worldgen::terrain::TerrainError;
+use std::borrow::Cow;
 
 /// A mod's terrain and the stages its level runs. `stages.structures` is off when the world's
 /// structures are.
@@ -46,9 +49,21 @@ impl ModTerrain {
         stages.structures &= self.stages.structures;
         stages
     }
-    /// Whether the chunk at `pos` is one a declining generator owns and that runs no features.
-    pub(super) fn owned_without_features(&self, pos: ChunkPos) -> bool {
-        self.declines && self.owns(pos) && !self.owned_stages_at(pos).features
+    /// Per-chunk restrictions for FEATURES. A generator owning the entire level already
+    /// selected its stages when the pipeline was built. Declined chunks keep vanilla's pass.
+    pub(super) fn decoration_stages(
+        &self,
+        alias: &LevelAlias,
+        pos: ChunkPos,
+    ) -> Option<VanillaStages> {
+        if !self.declines {
+            return None;
+        }
+        // A neighbour across an aliased edge stands at its image during decoration.
+        // Its generator built the stored chunk and chose that chunk's stages.
+        let (x, z) = alias.chunk(pos.x, pos.z);
+        let stored = ChunkPos::new(x, z);
+        self.owns(stored).then(|| self.owned_stages_at(stored))
     }
     /// Whether the chunk at `pos` gets vanilla's creature packs for a new chunk: always one the
     /// mod declines, and one it owns when it asks for them.
@@ -61,48 +76,110 @@ impl ModTerrain {
         self.declines
     }
 
+    /// `ChunkGenerator.createBiomes`: let the generator fill the chunk's biome cells after the
+    /// level's biome source has filled them. Fails if the generator names an unknown biome.
+    pub(super) fn create_biomes(
+        &self,
+        biomes: &mut BiomeChunk<BiomeId>,
+        data: &GeneratorData,
+    ) -> Result<(), String> {
+        let mut filling = FillingBiomes {
+            biomes,
+            data,
+            level: &self.level,
+            seed: self.seed,
+            error: None,
+        };
+        self.generator.create_biomes(&mut filling);
+        match filling.error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     /// The fill of `buildTerrain`: the mod's blocks in `chunk`, which is air, within the noise's
-    /// `min_y` and `height` as the noise fill writes, and the worldgen heightmaps the noise fill
-    /// keeps (`ChunkStatus.NOISE`'s), which the material rule and the carvers read.
+    /// `min_y` and `height` as the noise fill writes.
     pub(super) fn fill(
         &self,
-        chunk: &mut TerrainChunk<'_, GenBlockStates>,
-        registry: &'static BlockRegistry,
-        seed: i64,
+        chunk: &mut TerrainChunk<GenBlockStates>,
+        block_entities: &mut Vec<([i32; 3], horizon_core::nbt::Compound)>,
         [min_y, height]: [i32; 2],
         biomes: &BiomeChunk<BiomeId>,
         data: &GeneratorData,
     ) -> Result<(), TerrainError> {
         self.generator.build_terrain(&mut Filling {
             chunk,
+            block_entities,
             biomes,
             data,
-            registry,
             level: &self.level,
-            seed,
+            seed: self.seed,
             min_y,
             height,
         });
-        chunk.prime_heightmaps(&[HeightmapType::OceanFloorWg, HeightmapType::WorldSurfaceWg])
+        Ok(())
+    }
+}
+
+/// The chunk's biome cells as a mod's generator fills them at the biome step.
+struct FillingBiomes<'a> {
+    biomes: &'a mut BiomeChunk<BiomeId>,
+    data: &'a GeneratorData,
+    level: &'a str,
+    seed: i64,
+    error: Option<String>,
+}
+
+impl ChunkBiomes for FillingBiomes<'_> {
+    fn pos(&self) -> ChunkPos {
+        self.biomes.position()
+    }
+    fn level(&self) -> &str {
+        self.level
+    }
+    fn seed(&self) -> i64 {
+        self.seed
+    }
+    fn min_y(&self) -> i32 {
+        self.biomes.min_y()
+    }
+    fn height(&self) -> i32 {
+        self.biomes.height()
+    }
+    fn fill_biomes_from_noise(&mut self, resolver: &mut dyn FnMut([i32; 3]) -> Cow<'static, str>) {
+        if self.error.is_some() {
+            return;
+        }
+        let min = self.biomes.min_y();
+        let max = min + self.biomes.height() - 1;
+        let ids = &self.data.biome_ids;
+        if let Err(error) = self.biomes.fill(min, max, |quart| {
+            let name = resolver(quart);
+            ids.get(name.as_ref())
+                .copied()
+                .ok_or_else(|| format!("unknown biome {name}"))
+        }) {
+            self.error = Some(error.to_string());
+        }
     }
 }
 
 /// The proto chunk as a mod's generator writes it: its noise range only.
-struct Filling<'a, 'r> {
-    chunk: &'a mut TerrainChunk<'r, GenBlockStates>,
+struct Filling<'a> {
+    chunk: &'a mut TerrainChunk<GenBlockStates>,
+    block_entities: &'a mut Vec<([i32; 3], horizon_core::nbt::Compound)>,
     /// The chunk's biome cells, filled before the terrain.
     biomes: &'a BiomeChunk<BiomeId>,
     data: &'a GeneratorData,
-    registry: &'static BlockRegistry,
     level: &'a str,
     seed: i64,
     min_y: i32,
     height: i32,
 }
 
-impl ChunkAccess for Filling<'_, '_> {
-    fn registry(&self) -> &'static BlockRegistry {
-        self.registry
+impl ChunkAccess for Filling<'_> {
+    fn registry(&self) -> &BlockRegistry {
+        self.data.registry()
     }
     fn pos(&self) -> ChunkPos {
         self.chunk.position()
@@ -120,10 +197,10 @@ impl ChunkAccess for Filling<'_, '_> {
         self.height
     }
     fn state(&self, name: &str) -> BlockStateId {
-        super::super::structure::legacy::block_state(self.registry, name, &[])
+        super::super::structure::legacy::block_state(self.data.registry(), name, &[])
     }
     fn state_with(&self, name: &str, properties: &[(&str, &str)]) -> BlockStateId {
-        super::super::structure::legacy::block_state(self.registry, name, properties)
+        super::super::structure::legacy::block_state(self.data.registry(), name, properties)
     }
     fn set_block(&mut self, [x, y, z]: [i32; 3], state: BlockStateId) -> bool {
         let pos = self.chunk.position();
@@ -131,6 +208,15 @@ impl ChunkAccess for Filling<'_, '_> {
             && z >> 4 == pos.z
             && (self.min_y..self.min_y + self.height).contains(&y)
             && self.chunk.set_block_raw(x, y, z, state).is_ok()
+    }
+    fn set_block_entity_nbt(&mut self, nbt: horizon_core::nbt::Compound) {
+        write_pending(
+            self.block_entities,
+            self.chunk.position(),
+            self.min_y,
+            self.height,
+            nbt,
+        );
     }
     fn biome_at(&self, [x, y, z]: [i32; 3]) -> Option<String> {
         let pos = self.chunk.position();
@@ -148,6 +234,31 @@ impl<R: RandomSource + 'static> Pipeline<R>
 where
     R::Positional: Clone + Send + Sync,
 {
+    /// Let a mod generator fill the chunk's biome cells when it owns `pos`.
+    pub(super) fn apply_mod_biomes(
+        &self,
+        pos: ChunkPos,
+        chunk: &mut BiomeChunk<BiomeId>,
+    ) -> Result<(), String> {
+        if let Some(terrain) = &self.mod_terrain
+            && terrain.owns(pos)
+        {
+            terrain.create_biomes(chunk, &self.data)?;
+        }
+        Ok(())
+    }
+    /// Fill `chunk` with the mod generator when it owns `pos`, returning `None` for vanilla noise.
+    pub(super) fn try_fill_mod_terrain(
+        &self,
+        pos: ChunkPos,
+        chunk: &mut TerrainChunk<GenBlockStates>,
+        block_entities: &mut Vec<([i32; 3], horizon_core::nbt::Compound)>,
+        range: [i32; 2],
+        biomes: &BiomeChunk<BiomeId>,
+    ) -> Option<Result<(), TerrainError>> {
+        let terrain = self.mod_terrain.as_ref().filter(|t| t.owns(pos))?;
+        Some(terrain.fill(chunk, block_entities, range, biomes, &self.data))
+    }
     /// Keeps the inputs the level was built from, when it has no mod terrain.
     pub(super) fn with_recipe(self, recipe: Option<Arc<Recipe>>) -> Self {
         if let Some(recipe) = recipe {
@@ -271,7 +382,20 @@ impl OverworldGenerator {
             owned_stages,
             declines,
         };
-        Self::from_stem(data, seed, stem, stages.structures, None, Some(terrain))
+        // The level's map moves the vanilla stages the mod keeps (biomes, surface, aquifers,
+        // carvers), as it does for a noise level.
+        let coordinate_map = crate::worldgen::coordinate_map::coordinate_map_for(level, seed);
+        Ok(Self::from_stem(
+            data,
+            seed,
+            stem,
+            stages.structures,
+            None,
+            Some(terrain),
+            coordinate_map,
+            Some(level),
+        )?
+        .with_chunk_shaper(level, seed))
     }
 }
 
@@ -358,6 +482,65 @@ mod tests {
         ] {
             assert_eq!(chunk.block_name(0, y, 0), block, "y {y}");
         }
+    }
+
+    /// A chunk shaper's runs land in the finished chunk, cut to it, over what generated there.
+    #[test]
+    #[ignore = "daily"]
+    fn a_chunk_shaper_lays_its_runs_over_the_chunk() {
+        #[derive(Debug)]
+        struct Shaper;
+        impl horizon_core::chunk_shape::ChunkShaper for Shaper {
+            fn shape(
+                &self,
+                _: i32,
+                _: i32,
+                fill: &mut dyn FnMut(horizon_core::chunk_shape::ShapedRun<'_>),
+            ) {
+                use horizon_core::chunk_shape::ShapedRun;
+                fill(ShapedRun {
+                    x: 3,
+                    z: 5,
+                    y: -64,
+                    height: 384,
+                    block: "minecraft:air",
+                });
+                fill(ShapedRun {
+                    x: 3,
+                    z: 5,
+                    y: 70,
+                    height: 2,
+                    block: "minecraft:gold_block",
+                });
+                // Outside the chunk: left out.
+                fill(ShapedRun {
+                    x: 20,
+                    z: 5,
+                    y: 70,
+                    height: 1,
+                    block: "minecraft:gold_block",
+                });
+            }
+        }
+        let level = level(VanillaStages {
+            surface: true,
+            ..Default::default()
+        });
+        let mut chunk = level.worker().generate_proto(ChunkPos::new(0, 0)).unwrap();
+        assert_eq!(chunk.block_name(3, 60, 5), "minecraft:stone");
+        // Block entity data in the air the first run lays again (its block comes back unchanged)
+        // goes; data where no run reaches stays.
+        assert_eq!(chunk.block_name(3, 90, 5), "minecraft:air");
+        chunk.block_entities.push(([3, 90, 5], Default::default()));
+        chunk.block_entities.push(([4, 90, 5], Default::default()));
+        chunk.shape(&Shaper);
+        let kept: Vec<[i32; 3]> = chunk.block_entities.iter().map(|(p, _)| *p).collect();
+        assert_eq!(kept, [[4, 90, 5]]);
+        assert_eq!(chunk.block_name(3, 60, 5), "minecraft:air");
+        assert_eq!(chunk.block_name(3, 70, 5), "minecraft:gold_block");
+        assert_eq!(chunk.block_name(3, 71, 5), "minecraft:gold_block");
+        assert_eq!(chunk.block_name(3, 72, 5), "minecraft:air");
+        assert_eq!(chunk.block_name(4, 60, 5), "minecraft:stone");
     }
 
     /// A carver cuts the mod's stone at seed 12345, the aquifer of the Overworld's noise filling
@@ -538,13 +721,149 @@ mod tests {
         assert!(!partial.owns(ChunkPos::new(1, 5)));
         assert_eq!(partial.stages_at(ChunkPos::new(0, 5)), surface);
         assert!(partial.stages_at(ChunkPos::new(1, 5)).features);
-        assert!(partial.owned_without_features(ChunkPos::new(0, 5)));
-        assert!(!partial.owned_without_features(ChunkPos::new(1, 5)));
+        assert_eq!(
+            partial.decoration_stages(&LevelAlias::NONE, ChunkPos::new(0, 5)),
+            Some(surface)
+        );
+        assert_eq!(
+            partial.decoration_stages(&LevelAlias::NONE, ChunkPos::new(1, 5)),
+            None
+        );
+        let ring = LevelAlias::new(Some(Arc::new(horizon_core::chunk_alias::RepeatX(4))));
+        assert_eq!(
+            partial.decoration_stages(&ring, ChunkPos::new(4, 5)),
+            Some(surface)
+        );
+        assert_eq!(partial.decoration_stages(&ring, ChunkPos::new(-1, 5)), None);
         // Without declining, the generator owns everything and is never asked.
         let whole = terrain(false, surface);
         assert!(whole.owns(ChunkPos::new(1, 5)));
         assert_eq!(whole.stages_at(ChunkPos::new(1, 5)), surface);
-        assert!(!whole.owned_without_features(ChunkPos::new(0, 5)));
+        assert_eq!(
+            whole.decoration_stages(&LevelAlias::NONE, ChunkPos::new(0, 5)),
+            None
+        );
+    }
+
+    /// The centre (1, 0) is vanilla. In the mixed case the slab west of it
+    /// keeps structures and the slab north of it keeps biome features.
+    struct Border {
+        mixed: bool,
+    }
+    impl ModChunkGenerator for Border {
+        fn build_terrain(&self, chunk: &mut dyn ChunkAccess) {
+            Slab(VanillaStages::default()).build_terrain(chunk);
+        }
+        fn declines_chunks(&self) -> bool {
+            true
+        }
+        fn owns_chunk(&self, _: &str, _: i64, pos: ChunkPos) -> bool {
+            pos != ChunkPos::new(1, 0)
+        }
+        fn stages_at(&self, _: &str, _: i64, pos: ChunkPos) -> VanillaStages {
+            VanillaStages {
+                structures: self.mixed && pos == ChunkPos::new(0, 0),
+                features: self.mixed && pos == ChunkPos::new(1, -1),
+                ..Default::default()
+            }
+        }
+    }
+
+    /// The ruined portal in (1, 0) spreads netherrack west and north, where the
+    /// plains' ores also cross the border. Only the destination's stages count.
+    #[test]
+    #[ignore = "daily"]
+    fn an_owned_chunk_keeps_no_writes_from_its_neighbours() {
+        let generate = |mixed| {
+            let level = OverworldGenerator::for_mod(
+                data(),
+                12345,
+                "minecraft:overworld",
+                &stem(Value::from("minecraft:overworld")),
+                Arc::new(Border { mixed }),
+                true,
+            )
+            .unwrap();
+            complete(&mut level.worker(), ChunkPos::new(1, 0), 0..9)
+        };
+        let [before, after] = generate(false);
+        for i in (0..9).filter(|i| *i != 4) {
+            assert!(before[i] == after[i], "decoration leaked into chunk {i}");
+        }
+
+        // Prove the same pass really does write into the neighbours when allowed.
+        let [before, after] = generate(true);
+        let portal = data()
+            .registry()
+            .default_state("minecraft:netherrack")
+            .unwrap();
+        assert!(after[3].blocks.contains(&portal), "west keeps the portal");
+        assert!(!after[1].blocks.contains(&portal), "north clips the portal");
+        assert!(before[1].blocks != after[1].blocks, "north keeps features");
+        for i in [0, 2, 5, 6, 7, 8] {
+            assert!(before[i] == after[i], "decoration leaked into chunk {i}");
+        }
+    }
+
+    /// A lake and a spring each ask for deferred work even when their writes fail.
+    /// Place both inside the stone of two neighbours, only one of which keeps features.
+    #[test]
+    fn clipped_features_leave_no_ticks_or_postprocessing() {
+        use serde_json::json;
+
+        let mut fixture = super::super::tests::build_synthetic_reuse_data();
+        let (_, resources) =
+            fixture.set_features("minecraft:plains", json!([["test:lake", "test:spring"]]));
+        let lake = json!({
+            "type": "minecraft:lake",
+            "fluid": {"type": "minecraft:simple", "state": "minecraft:lava"},
+            "barrier": {"type": "minecraft:simple", "state": "minecraft:air"},
+            "can_place_feature": {"type": "minecraft:true"},
+            "can_replace_with_air_or_fluid": {"type": "minecraft:true"},
+            "can_replace_with_barrier": {"type": "minecraft:true"}
+        });
+        let spring = json!({
+            "type": "minecraft:spring_feature",
+            "state": {"id": "minecraft:water"},
+            "valid_blocks": "minecraft:stone", "rock_count": 5, "hole_count": 0
+        });
+        // The fixed positions must start in (1, 0). Move them into (0, -1) and (1, -1).
+        for (name, y, feature) in [("test:lake", 16, lake), ("test:spring", 32, spring)] {
+            let placed = json!({
+                "feature": feature,
+                "placement": [
+                    {"type": "minecraft:fixed_placement", "positions": [[16, y, 8], [31, y, 8]]},
+                    {"type": "minecraft:offset", "x": -8, "y": 0, "z": -16}
+                ]
+            });
+            resources.placed.insert(name.into(), placed.to_string());
+        }
+        let level = OverworldGenerator::for_mod(
+            fixture.data,
+            12345,
+            "minecraft:overworld",
+            &stem(Value::from("minecraft:synthetic_overworld")),
+            Arc::new(Border { mixed: true }),
+            false,
+        )
+        .unwrap();
+        let mut worker = level.worker();
+        let mut region = std::array::from_fn(|i| {
+            let i = i as i32;
+            worker
+                .generate_proto(ChunkPos::new(i % 3, i / 3 - 1))
+                .unwrap()
+        });
+        worker.decorate(&mut region).unwrap();
+
+        let kept = &region[1].terrain;
+        assert!(kept.block_ticks().count() > 0);
+        assert!(kept.fluid_ticks().count() > 0);
+        assert!(kept.postprocessing().iter().any(|marks| !marks.is_empty()));
+        let blocked = &region[0].terrain;
+        assert_eq!(blocked.block_ticks().count(), 0);
+        assert_eq!(blocked.fluid_ticks().count(), 0);
+        assert!(blocked.postprocessing().iter().all(Vec::is_empty));
     }
 
     /// The mod writes within the noise range, as the noise fill does: an Overworld-shaped level
@@ -731,7 +1050,7 @@ mod tests {
 
     /// What a proto chunk holds: its blocks, the biome of every quart cell, the structure
     /// starts it owns and those it refers to (sorted, so their order does not matter), its
-    /// status and whether it is decorated.
+    /// status, decoration flag, block entities, entities and deferred work.
     #[derive(PartialEq)]
     struct Snapshot {
         blocks: Vec<BlockStateId>,
@@ -740,6 +1059,11 @@ mod tests {
         references: Vec<Start>,
         stage: PreLightChunkStage,
         decorated: bool,
+        block_entities: Vec<([i32; 3], horizon_core::nbt::Compound)>,
+        entities: Vec<horizon_core::nbt::Compound>,
+        postprocessing: Vec<Vec<u16>>,
+        block_ticks: Vec<horizon_core::ticks::SavedTick>,
+        fluid_ticks: Vec<horizon_core::ticks::SavedTick>,
     }
 
     fn snapshot(chunk: &ProtoChunk) -> Snapshot {
@@ -774,6 +1098,11 @@ mod tests {
             references,
             stage: chunk.terrain.generation_stage(),
             decorated: chunk.is_decorated(),
+            block_entities: chunk.block_entities.clone(),
+            entities: chunk.entities.clone(),
+            postprocessing: chunk.terrain.postprocessing().to_vec(),
+            block_ticks: chunk.terrain.block_ticks().pack(0).to_vec(),
+            fluid_ticks: chunk.terrain.fluid_ticks().pack(0).to_vec(),
         }
     }
 

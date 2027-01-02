@@ -20,7 +20,7 @@ use horizon_client_render::{
     assets::{Assets, RenderAssets},
     biome::Biomes,
     blocks::BlockFacts,
-    chunk::{BIOME_STRATEGY, Chunk, ColumnLayout, Light, block_strategy},
+    chunk::{BIOME_STRATEGY, BLOCK_BIOME_STRATEGY, Chunk, ColumnLayout, Light, block_strategy},
     fast_hash::{FxHashMap, FxHashSet},
     gfx::{
         PreparedTextures, Renderer, ScreenshotRequest,
@@ -228,7 +228,6 @@ fn replay(window: Arc<Window>) -> Result<(), Box<dyn std::error::Error>> {
         Some(prepared),
         None,
         settings.graphics_api(),
-        settings.translucent_batching,
         (false, false),
         // HDR off, as the replays draw.
         &horizon_client_render::graphics::Graphics::default(),
@@ -597,8 +596,8 @@ fn remesh(
     leaf_culling: LeafCullingMode,
     keys: &[[i32; 3]],
 ) -> Result<FxHashMap<[i32; 3], SectionMesh>, Box<dyn std::error::Error>> {
-    let facts = BlockFacts::load(root, assets.registry)?;
-    let visibility = models::load_visibility(root, assets.registry)?;
+    let facts = BlockFacts::load(root, &assets.registry)?;
+    let visibility = models::load_visibility(root, &assets.registry)?;
     let tables = MeshTables::new(assets, render, &facts, visibility, None)?;
     let biomes = Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
         root.to_path_buf(),
@@ -661,7 +660,7 @@ fn remesh(
                             })
                             .and_then(|record| record.nbt(Limits::default()).ok());
                         if let Some(chunk) =
-                            root.and_then(|root| decode(&root, assets.registry, &biomes))
+                            root.and_then(|root| decode(&root, &assets.registry, &biomes))
                         {
                             out.push(((x, z), chunk));
                         }
@@ -708,6 +707,7 @@ fn remesh(
                         leaf_culling,
                         hidden_states: &[],
                         part_tables: Default::default(),
+                        model_data: &[],
                     };
                     let mut scratch = MeshScratch::default();
                     let mut out = Vec::new();
@@ -772,7 +772,9 @@ fn decode(root: &NamedTag, registry: &BlockRegistry, biomes: &Biomes) -> Option<
         Some(Tag::String(s)) => Some(s.to_string_lossy().to_string()),
         _ => None,
     };
-    if text(tag.get("Status")).is_some_and(|s| s != "minecraft:full" && s != "full") {
+    if text(tag.get("status").or_else(|| tag.get("Status")))
+        .is_some_and(|s| s != "minecraft:full" && s != "full")
+    {
         return None;
     }
     if tag.get("isLightOn") != Some(&Tag::Byte(1)) {
@@ -840,8 +842,13 @@ fn decode(root: &NamedTag, registry: &BlockRegistry, biomes: &Biomes) -> Option<
                 })
                 .collect();
             let data = longs(b.get("data"));
+            let strategy = if matches!(tag.get("DataVersion"), Some(Tag::Int(5116..))) {
+                BLOCK_BIOME_STRATEGY
+            } else {
+                BIOME_STRATEGY
+            };
             if let Ok(container) =
-                PalettedContainer::from_packed(BIOME_STRATEGY, palette, data.as_deref())
+                PalettedContainer::from_packed(strategy, palette, data.as_deref())
             {
                 target.biomes = container;
             }
@@ -870,7 +877,7 @@ fn decode(root: &NamedTag, registry: &BlockRegistry, biomes: &Biomes) -> Option<
             }
         }
         let section = Arc::make_mut(&mut chunk.sections[si]);
-        section.light = Light::Full(data);
+        section.light = Light::from_slice(&data);
         section.compact();
     }
     chunk.lit = true;

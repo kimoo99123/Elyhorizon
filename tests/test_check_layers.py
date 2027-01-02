@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 from tools import check_layers, merge_base
+from tests.environment import patched_environment
 
 CONFIG = {
     "may_depend": {"engine": ["engine"], "platform": ["engine", "platform"], "horizon": ["platform", "horizon"]},
@@ -135,6 +136,46 @@ class CheckLayersTests(unittest.TestCase):
         # Vendored crates (third_party/) and test fixtures have no layer.
         self.assertEqual(run(package("game", "naga")), ([], []))
 
+    def test_independent_crates_may_not_depend_on_each_other(self):
+        config = dict(CONFIG, independent=[{"crates": ["core", "game"], "reason": "must stay split"}])
+        self.assertEqual(check_layers.check(config, check_layers.edges([package("core"), package("game")])), ([], []))
+        self.assertEqual(
+            check_layers.check(config, check_layers.edges([package("core", ("game", "dev")), package("game")])),
+            ([], []),
+        )
+        for src, dst in (("core", "game"), ("game", "core")):
+            with self.subTest(edge=f"{src} -> {dst}"):
+                problems, _ = check_layers.check(config, check_layers.edges([package(src, dst), package(dst)]))
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn(f"{src} -> {dst}: independent crates may not depend on each other (must stay split)",
+                              problems[0])
+                # Build deps count too, and allowed/optional do not excuse independent edges.
+                build_problems, _ = check_layers.check(
+                    dict(config, allowed=[f"{src} -> {dst}"], optional=[{"edge": f"{src} -> {dst}", "reason": "x"}]),
+                    check_layers.edges([package(src, (dst, "build")), package(dst)]),
+                    optional=frozenset({f"{src} -> {dst}"}),
+                )
+                self.assertEqual(len(build_problems), 1, build_problems)
+                self.assertIn(f"{src} -> {dst}: independent crates may not depend on each other", build_problems[0])
+
+    def test_unknown_crate_in_independent_group_fails(self):
+        config = dict(CONFIG, independent=[{"crates": ["core", "missing"], "reason": "split"}])
+        problems, _ = check_layers.check(config, check_layers.edges([package("core")]))
+        self.assertEqual(problems, [f"missing: listed in 'independent' in {check_layers.CONFIG_PATH}, but has no layer there"])
+
+    def test_repository_gameplay_side_crates_are_mutually_independent(self):
+        config = check_layers.load_config()
+        for src, dst in (
+            ("horizon-gameplay", "horizon-client-gameplay"),
+            ("horizon-client-gameplay", "horizon-gameplay"),
+        ):
+            with self.subTest(edge=f"{src} -> {dst}"):
+                problems, _ = check_layers.check(config, check_layers.edges([package(src, dst), package(dst)]))
+                self.assertTrue(
+                    any(f"{src} -> {dst}: independent crates may not depend on each other" in p for p in problems),
+                    problems,
+                )
+
     def test_portable_crates_depend_only_on_each_other_and_no_desktop_library(self):
         config = dict(CONFIG, portable={"crates": ["core"], "forbidden": ["wgpu"]})
         clean = {"name": "core", "dependencies": [
@@ -184,6 +225,51 @@ class CheckLayersTests(unittest.TestCase):
         self.assertIn("core -> mod-api: listed in 'optional'", problems[0])
         self.assertIn("no longer optional", problems[0])
 
+    def test_an_optional_exception_ends_when_a_default_feature_turns_the_dependency_on(self):
+        config = dict(CONFIG, portable={"crates": ["core"], "forbidden": []},
+                      optional=[{"edge": "core -> mod-api", "reason": "behind a feature"}])
+        plain = {"name": "mod-api", "kind": None, "path": "/x/mod-api", "optional": True}
+        renamed = dict(plain, rename="api")
+        # Not local, so neither check reports them.
+        others = [{"name": "b", "kind": None, "path": None, "optional": True}, {"name": "c", "kind": None, "path": None}]
+        for name, dep, features, on in (
+            ("no default", plain, {"index": ["dep:mod-api"]}, False),
+            ("default without it", plain, {"default": ["std"], "std": [], "index": ["dep:mod-api"]}, False),
+            ("weak", plain, {"default": ["mod-api?/std"], "index": ["dep:mod-api"]}, False),
+            ("dep:", plain, {"default": ["dep:mod-api"]}, True),
+            ("through features", plain, {"default": ["a"], "a": ["b"], "b": ["a", "dep:mod-api"]}, True),
+            ("implicit feature", plain, {"default": ["mod-api"], "mod-api": ["dep:mod-api"]}, True),
+            ("a feature of it", plain, {"default": ["mod-api/std"], "mod-api": ["dep:mod-api"]}, True),
+            ("the feature of another", plain, {"default": ["b/std"], "b": ["dep:b", "dep:mod-api"]}, True),
+            ("the feature named like a mandatory one", plain, {"default": ["c/std"], "c": ["dep:mod-api"]}, False),
+            ("renamed", renamed, {"default": ["index"], "index": ["dep:api"]}, True),
+            ("another one of its name", renamed, {"default": ["dep:mod-api"]}, False),
+        ):
+            with self.subTest(name):
+                packages = [{"name": "core", "dependencies": [dep, *others], "features": features}]
+                problems, _ = check_layers.check(config, check_layers.edges(packages), None,
+                                                 check_layers.optional_edges(packages))
+                self.assertEqual(len(problems), on, problems)
+                self.assertEqual(len(check_layers.portable(config, packages)), on)
+                if on:
+                    self.assertIn("a default feature turns it on", problems[0])
+
+    @unittest.skipUnless(shutil.which("cargo"), "requires Cargo")
+    def test_cargo_reports_the_features_that_turn_an_optional_dependency_on(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("core", "mod-api"):
+                (root / name / "src").mkdir(parents=True)
+                (root / name / "src/lib.rs").touch()
+                (root / name / "Cargo.toml").write_text(f'[package]\nname = "{name}"\nedition = "2021"\n')
+            (root / "Cargo.toml").write_text('[workspace]\nmembers = ["core", "mod-api"]\nresolver = "2"\n')
+            manifest = root / "core/Cargo.toml"
+            text = (f'{manifest.read_text()}[dependencies]\n'
+                    'api = { path = "../mod-api", package = "mod-api", optional = true }\n')
+            for features, expected in (("", {"core -> mod-api"}), ('default = ["api"]', set())):
+                manifest.write_text(f"{text}[features]\n{features}\n")
+                self.assertEqual(check_layers.optional_edges(check_layers.metadata(root / "Cargo.toml")), expected)
+
     def test_an_optional_exception_excuses_no_other_edge(self):
         config = dict(CONFIG, optional=[{"edge": "core -> mod-api", "reason": "behind a feature"}])
         packages = [{"name": "game", "dependencies": [
@@ -227,6 +313,10 @@ class CheckLayersTests(unittest.TestCase):
         self.assertEqual(optional & set(allowed), set(), "an edge is in both 'allowed' and 'optional'")
         for row in config.get("optional", []):
             self.assertTrue(row.get("reason"), f"{row['edge']}: an 'optional' row needs a reason")
+        for group in config.get("independent", []):
+            crates = group.get("crates", [])
+            self.assertGreaterEqual(len(set(crates)), 2, "an 'independent' group needs at least two distinct crates")
+            self.assertTrue(group.get("reason"), f"{crates}: an 'independent' group needs a reason")
         for workspace in config["workspaces"]:
             self.assertTrue((check_layers.ROOT / workspace).is_file(), workspace)
 
@@ -388,9 +478,8 @@ class UpstreamLayerRestorationTests(unittest.TestCase):
         self.git("commit", "-q", "-m", "fork")
         self.git("merge", "-q", "--no-edit", "upstream")
         for patch in (mock.patch.object(merge_base, "ROOT", self.root),
-                      mock.patch.dict(os.environ, {"HORIZON_UPSTREAM_URL": str(remote)})):
-            patch.start()
-            self.addCleanup(patch.stop)
+                      patched_environment({"HORIZON_UPSTREAM_URL": str(remote)})):
+            self.enterContext(patch)
 
     def git(self, *args):
         return subprocess.run(["git", *args], cwd=self.root, check=True,

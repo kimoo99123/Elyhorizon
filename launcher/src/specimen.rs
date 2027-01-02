@@ -2,7 +2,7 @@
 //! itself, for checking the effects in the real renderer before the pages take them
 //! (`HORIZON_LAUNCHER_PAGE=specimen`; not a page players reach). Hover everything: the point of
 //! this page is what happens under the pointer.
-use crate::glass_ui::{self as ui};
+use crate::glass_ui::{self as ui, CutStraight as _};
 use crate::theme::Theme;
 use gpui::{div, prelude::*, px, FontWeight};
 use horizon_theme::glass::{ink, radius, Glass};

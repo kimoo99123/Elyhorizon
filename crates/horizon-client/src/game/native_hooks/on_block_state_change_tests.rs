@@ -92,7 +92,7 @@ fn a_part_hears_a_state_change_after_the_neighbours_shapes_settled() {
             game.world
                 .chunks
                 .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry;
             let [fence, stone, dirt] = ["minecraft:oak_fence", "minecraft:stone", "minecraft:dirt"]
                 .map(|name| registry.default_state(name).unwrap());
             game.world.set(1, 64, 0, fence).unwrap();
@@ -145,10 +145,8 @@ fn a_client_hears_each_block_the_server_sends_and_each_write_of_a_piston_replay(
             let spawn = SpawnInfo {
                 dimension_type: 0,
                 dimension: "minecraft:overworld".into(),
-                seed: 0,
                 game_type: 1,
                 previous_game_type: None,
-                debug: false,
                 flat: true,
                 last_death: None,
                 portal_cooldown: 0,
@@ -159,7 +157,7 @@ fn a_client_hears_each_block_the_server_sends_and_each_write_of_a_piston_replay(
             game.world
                 .chunks
                 .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
-            let registry = game.pack.assets.registry;
+            let registry = &game.pack.assets.registry.clone();
             let stone = registry.default_state("minecraft:stone").unwrap();
             // One BlockUpdate, one notice, on the client side.
             game.handle_packet(C::BlockUpdate(play::BlockUpdate {

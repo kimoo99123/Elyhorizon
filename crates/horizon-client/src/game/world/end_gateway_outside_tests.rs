@@ -16,7 +16,8 @@ use std::sync::Arc;
 #[test]
 #[ignore = "daily"]
 fn an_item_in_a_gateway_outside_the_end_still_enters_it() {
-    let mut game = server_game();
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
     game.dim = Dim::Overworld;
     game.settings.simulation_distance = 4;
     game.settings.render_distance = 12;
@@ -51,13 +52,17 @@ fn an_item_in_a_gateway_outside_the_end_still_enters_it() {
         "the item went into the gateway outside the End and started its cooldown"
     );
     // Entity.handlePortal next tick sets the item's cooldown without an exit.
-    game.handle_end_gateway_portals();
+    game.handle_item_gateway_portals();
     assert!(
-        game.end.arrivals.is_empty(),
+        game.end.travel.arrivals.is_empty(),
         "no destination outside the End"
     );
     assert!(
-        game.end.gateways.get(&1).is_some_and(|t| t.cooldown() > 0),
+        game.end
+            .travel
+            .travellers
+            .get(&1)
+            .is_some_and(|t| t.cooldown() > 0),
         "the item's portal cooldown is set even without a destination"
     );
     assert_eq!(
@@ -70,7 +75,8 @@ fn an_item_in_a_gateway_outside_the_end_still_enters_it() {
 #[test]
 #[ignore = "daily"]
 fn a_data_less_gateway_in_the_outer_end_searches_outward() {
-    let mut game = server_game();
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
     game.dim = Dim::End;
     let (job, target) = game.gateway_job([702, 100, 0]);
     assert_eq!(
@@ -93,11 +99,12 @@ fn a_data_less_gateway_in_the_outer_end_searches_outward() {
 #[test]
 #[ignore = "daily"]
 fn a_worldgen_return_gateway_on_an_outer_island_leads_to_the_spawn_island() {
-    let mut game = server_game();
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
     game.dim = Dim::End;
     let data = horizon_world::worldgen::generator::GeneratorData::load(
         &game.options.resources.join("worldgen"),
-        game.pack.assets.registry,
+        &game.pack.assets.registry,
     )
     .unwrap();
     let json: serde_json::Value = serde_json::from_str(
@@ -135,7 +142,8 @@ fn a_worldgen_return_gateway_on_an_outer_island_leads_to_the_spawn_island() {
 #[test]
 #[ignore = "daily"]
 fn a_non_exact_exit_outside_the_end_searches_the_levels_own_height() {
-    let mut game = server_game();
+    let mut resources = None;
+    let mut game = server_game(&mut resources);
     game.dim = Dim::Overworld;
     // findExitPosition reads 5 blocks around the exit: chunks (12, -1) and (12, 0).
     for c in [(12, -1), (12, 0)] {

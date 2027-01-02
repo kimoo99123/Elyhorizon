@@ -1,9 +1,15 @@
 # Horizon launcher
 
-A small desktop app that installs Horizon builds, prepares them from your own copy of
-Minecraft, and starts the client or a dedicated server. Built with [GPUI Fast](https://github.com/longbridge/gpui-fast),
-a fork of Zed's UI framework [GPUI](https://www.gpui.rs) that draws unchanged views from the last frame;
-it has its own Cargo workspace and is not part of the game's builds.
+A desktop app and CLI that installs Horizon builds, prepares resources from your own copy of
+Minecraft: Java Edition (currently 26.4.1; older Horizon builds use the version pinned in each
+build's `research-lock.json`), manages instances and mods, and starts the client or a dedicated
+server. Built with [GPUI Fast](https://github.com/longbridge/gpui-fast), a fork of Zed's UI
+framework [GPUI](https://www.gpui.rs) that reuses unchanged views across frames; it lives in its
+own Cargo workspace and is built independently from the game.
+
+For the full CLI and MCP reference, see [docs/launcher-commands.md](../docs/launcher-commands.md).
+For mod discovery and installation, see [docs/mod-browser.md](../docs/mod-browser.md) and
+[docs/mods.md](../docs/mods.md).
 
 ![Play](docs/play.png)
 
@@ -35,12 +41,12 @@ The opening, then Play ([clip](docs/opening.webm)):
   absolute pointer file for portable installations. Nonempty `HORIZON_LAUNCHER_HOME` and `HORIZON_HOME`
   still override their respective roots; remove these overrides before using Move. A missing destination
   fails explicitly instead of silently creating empty data in the default location.
-- **Play**: prepares resources as `PLAY.txt` describes (your launcher's 26.3 install, the
-  26.3 server jar from that version's own json, and Java 25) and copies its sounds from your
+- **Play**: prepares resources as `PLAY.txt` describes (your launcher's Minecraft install, the
+  server jar from that version's own json, and Java 25) and copies its sounds from your
   launcher's asset store (`horizon-prepare sounds`; a launcher install without them only
-  leaves the game silent), then starts the client. Preparing is
-  horizon-prepare: linked into the launcher, used in-process when a version ships the same
-  preparer sources, else that version's own `horizon-prepare`; versions released before it
+  leaves the game silent), then starts the client. Cancel or close the launcher to stop
+  preparation, including its Java processes. A version with matching preparer sources uses
+  the launcher's copy of `horizon-prepare`, else that version's own; versions released before it
   still prepare with their Python script and need Python 3.10+. Before importing,
   preparation reuses checksum-verified game jars and libraries from the current
   or another installed Horizon version, so the original Minecraft install is
@@ -58,12 +64,10 @@ The opening, then Play ([clip](docs/opening.webm)):
   starts the game. With no install on the computer the Play page offers the download alone and the
   Minecraft folder row says none is needed. Without an owner,
   the Play page asks to sign in first. `horizon-launcher prepare --download`.
-- **Mods**: tabs for Mods, Modpacks, Resource packs, Shader packs and Data packs. Mods, Modpacks,
-  Resource packs and Data packs (into the world picked there) search Horizon's own registry, with
-  its categories as filters, or Modrinth (CurseForge support is coming soon); Shader packs search
-  the registry. A Java
-  instance's files come from Modrinth for its version and loader; on a Horizon instance, Modrinth's
-  Java mods are listed too, each marked Works, Partly or Doesn't run in Horizon. Install puts a file in
+- **Mods**: tabs for Mods, Modpacks, Resource packs, Shader packs and Data packs search Horizon's
+  registry and Modrinth, depending on the tab and selected instance
+  ([source matrix](../docs/mod-browser.md#the-mods-page)). Java instances search Modrinth for mods
+  and resource packs for their version and loader. Install puts a file in
   the game folder only after its SHA-512 matches, and a
   modpack goes to the Modpacks page; installed packs show their source and checksum, with Update,
   **Update all** and Remove ([docs/mod-browser.md](../docs/mod-browser.md)).
@@ -74,7 +78,7 @@ The opening, then Play ([clip](docs/opening.webm)):
   gets the jars of what this computer can port today (content mods with data and assets only)
   the player's own way: copied from a folder they have, or downloaded from the pack's own links
   or the same file on Modrinth's CDN, hash checked; files only CurseForge has come from your
-  installed instance (CurseForge downloads are coming soon). It carries them over for the selected version, and
+  installed instance; downloads from CurseForge are unavailable. It carries them over for the selected version, and
   **Play** starts the game as the pack's own profile (`ports/<pack>/home/` in the game's home:
   its own saves and options) with those mods. Nothing is uploaded or shared: mod jars and ports
   stay on this computer.
@@ -88,7 +92,8 @@ The opening, then Play ([clip](docs/opening.webm)):
   web panel**, and four tabs: **Overview**; **Players** (online players with Make operator, Kick
   and Ban; who may join, with Friends only, Let in and Remove; Unban); **Settings** (the message
   in the server list, game mode, difficulty, PvP, most players, view and simulation distance,
-  port, account checks, **Run in the background and at login**); **Backups** (Back up now, the
+  port, account checks, **Run in the background and at login**, your own commands before and
+  after the game, a wrapper and environment variables); **Backups** (Back up now, the
   list with dates and sizes, Restore with a confirmation, Back up automatically, and **Updates**:
   Check for updates, Update now with its automatic rollback, and how many older versions to
   keep). Changes the running game can take apply at once, the others say "Restart to apply".
@@ -102,11 +107,27 @@ The opening, then Play ([clip](docs/opening.webm)):
   installed and signed in (with Install, Sign in and Check again; signing in is always yours, in
   Tailscale's own app or page), shows this computer's Tailscale name and address with **Copy**,
   and invites a friend to this one computer: in the admin console, or here with an access token
-  you make there (kept in the system keychain), which also lists invitations with Withdraw /
+  you make there. Horizon saves the token in its encrypted secrets file on macOS and uses the
+  system keychain elsewhere. The panel also lists invitations with Withdraw /
   Stop sharing and offers **Limit them to Minecraft**: when your tailnet has Tailscale's default
   access controls, one click changes them so friends you share with reach only the server's
   port (Remove the limit undoes it); custom access controls are never rewritten, the page gives
   the rule to add instead. Horizon never turns on Funnel.
+  **Open the router port by itself** (on Overview, off by default) asks the router to forward a
+  running server's port to this computer, with the same code Play with Friends uses (PCP, then
+  NAT-PMP, then UPnP; `crates/horizon-friends/src/portmap.rs`). The address it forwards to is that
+  of this computer's connection to the internet, so behind a VPN that carries all traffic it can
+  be the VPN's. The port is opened once the Servers page has seen the server
+  running, renewed while the server runs, asked for again a minute after a failure, and
+  removed when the server stops, the switch goes off or the launcher closes normally. Removal is
+  best effort: closing waits up to 30 seconds for it, and a router that does not answer in that
+  time keeps the mapping until its lease ends, as after a crash. Closing normally includes closing to update: the server keeps running through the update, and its port is opened
+  again when the new launcher's Servers page sees it. Only the launcher window does this, so a
+  server run from the command line, or in the background while the launcher is closed, has no
+  mapping. After a crash the router's lease (an hour) ends the mapping; on a router that only
+  gives permanent UPnP leases the port is not opened, since nothing would end it. The page says which method opened it and at which address and
+  port, or why the router did not; what the router answered is not proof that friends can join.
+  It is `router_port` in `settings.json`.
 - **Instances**: separate game folders, each with its own worlds, options and packs. The game's
   folder stays the first one, "Horizon", exactly where it was; imported and registry modpacks are
   instances too, in their own folders as before; new ones go to `instances/<name>/` in the game's
@@ -117,10 +138,12 @@ The opening, then Play ([clip](docs/opening.webm)):
   answer and No AI. In the window, **+** beside Instances makes one, the sidebar lists them by
   group (click one to play it), and Home's Instance row has Edit (name, group, icon), Copy and
   Open folder. The Instance row shows its play time and when it was last played: every run started
-  from the window or `horizon-launcher play` adds to it (`instance list` shows it too). Each
-  instance plays the launcher's version, which follows updates, unless the Play page's version
-  picker keeps it on another installed one (to keep an old world on the version it was made
-  with); picking the version marked "auto-update" lets it follow again.
+  from the window or `horizon-launcher play` adds to it (`instance list` shows it too). Once
+  others were played too, Home and `instance list` add the time across all instances, which keeps
+  that of deleted ones. A Horizon instance on **Latest** follows the newest installed Nightly.
+  Pick a specific build in **Installation** to keep an instance and its worlds on that version.
+  Choose **Latest** again to resume updates. `horizon-launcher instance list` shows which build
+  each instance follows or keeps.
 - **Export**: Home's Instance row has **Export…**: the selected instance (or a port) as a `.mrpack`
   (Modrinth's modpack format: resource packs the browser installed from Modrinth are listed by
   their download, the rest is in `overrides/`) or a `.zip` of the game folder's layout, with the
@@ -167,20 +190,20 @@ The opening, then Play ([clip](docs/opening.webm)):
   (`horizon_launcher::shortcut`). **Remove shortcut** moves it to the trash; it is found by the
   instance id inside it, so a rename doesn't lose it. `horizon-launcher instance shortcut
   [instance] [--remove]`; `HORIZON_LAUNCHER_DESKTOP` points it at another folder.
+  For an existing Steam shortcut, clear `--steam-launcher` from its launch options to open the
+  launcher. To play an instance directly, replace `play --steam-instance=…` with
+  `play --instance "My Instance"`, using the actual instance name or ID in place of the old
+  encoded value.
 - **Accounts and quick switch**: the top bar's account chip opens a menu of the signed-in
   Microsoft accounts. Picking one plays as it from the next Play; that account must own the game
   ([Microsoft accounts](#microsoft-accounts)). There are no offline names: the project decided
   that Horizon plays only with a Microsoft account that owns Minecraft: Java Edition. The
   Console's Share log takes the account names out of the log. `horizon-launcher account select
   <name>`.
-- **Accent and Home background**: on top of Dark, Light or System, Settings > Launcher picks an
-  accent (Horizon's violet, blue, teal, green, amber, red or pink, any hue, or any colour typed as
-  hex in the dark look) and a picture of the player's own behind Home (PNG, JPEG or WebP, cropped
-  to fill; **Landscape** brings Horizon's back). The dark look wears the colour as is, as the
-  mockup does; in the light look an accent turns the violet tokens to its hue, then darkens or
-  lightens them just enough to keep white on the Play button at 4.5:1 and the accent at 3:1 on
-  every background (a test holds every accent in both looks to it). The picture is copied into the
-  data folder. `horizon-launcher settings accent NAME|#rrggbb|DEGREES`,
+- **Appearance** in Settings lets you choose a theme and accent, adjust glass and blur, change
+  motion and effects, and set a picture behind Home. Each theme has its own look. The launcher
+  copies a custom background (PNG, JPEG or WebP) into its data folder. From the command line use
+  `horizon-launcher settings accent NAME|#rrggbb|DEGREES` or
   `settings background PATH|default`.
 - **Language**: 87 languages (English plus 86 translation tables in `launcher/lang/<code>.json`).
   The window follows the system's language unless the player picks one in Settings → Launcher
@@ -188,9 +211,10 @@ The opening, then Play ([clip](docs/opening.webm)):
   ([docs/translations.md](../docs/translations.md)); a test fails when
   the code asks `tr("…")` for a string a table lacks, or a table keeps one the code dropped.
   `horizon-launcher settings language system|<code>` (for example `en`, `fr`, `de`, `zh`, `pt-br`).
-- **Console**: Home's Console shows the game's output of this run as it comes: a search (every
-  word, any case), Follow to keep the newest line in view, Copy, and Open logs folder. Warnings
-  and errors stand out. **Share log…** uploads the log to [mclo.gs](https://mclo.gs), a paste
+- **Console**: Choose **Game** for game output or **Launcher** for startup, installation, Play
+  and data move diagnostics, even before a game has run. Both have search (every word, any
+  case), Follow to keep the newest line in view, Copy and Open logs folder. Warnings and
+  errors stand out. On **Game** only, **Share log…** uploads the log to [mclo.gs](https://mclo.gs), a paste
   service for Minecraft logs, only after the player confirms; the home folder, the user name and
   the account names are taken out first (`horizon_launcher::game_log`), and **Delete it** removes
   the paste. `horizon-launcher share-log [--instance]` and `unshare-log <id:token>`;
@@ -250,17 +274,13 @@ page `servers.json` (the list), `servers/<name>/` (the servers created there) an
   A changed choice reinstalls the selected version when automatic updates are on, and the game
   won't launch an installed build that conflicts with a manual choice. `horizon-launcher settings
   game-architecture auto|x64|arm64`.
-- **Updates**: Horizon ships only the Nightly (since 2026-10-28, [docs/release-flow.md](../docs/release-flow.md)). The
-  launcher installs the current one (the `nightly` pre-release, checksums signed for the Nightly
-  channel) as `nightly-<date>-<commit>` and selects it when the player was on a Nightly, on the
-  newest release or on nothing; a version picked by hand or pinned by an instance stays, and so
-  does an imported build. Older
-  Nightlies are removed once nothing plays them. Worlds are never touched: they live in the game's
-  folder, not in a version's. The last week's Nightlies (`nightly-<date>`), the `vX.Y.Z`
-  releases and the old Alpha pre-releases stay on the Versions page to install by hand, never as
-  an update. The "Nightly builds" setting and its `nightly` key are gone (an old key is ignored);
-  its "Nightly" instance stays and keeps following the Nightly. The `update_channel` and
-  `beta_builds` keys older launchers wrote are ignored and dropped on the next save.
+- **Updates**: Horizon ships only [Nightlies](../docs/release-flow.md#nightly-only). The launcher
+  checks the signed release list and installs the current Nightly as `nightly-<date>-<commit>`.
+  Existing pins and mod holds are kept. When upgrading from older instance settings or a single
+  global selection, the launcher pins the build an instance played if **Latest** would change it.
+  Cleanup protects pinned builds and leaves manually installed Nightlies alone. Worlds stay in
+  the game's folder. The Versions page still offers older Nightlies, `vX.Y.Z` releases and Alpha
+  pre-releases for manual installation.
 - **Game arguments**: extra arguments added to the game's command line (for example
   `--render-distance 16`), one line where quotes group a word with spaces. They are appended after the
   launcher's own arguments, kept as `game_args` in `settings.json`, and apply the next time the
@@ -319,8 +339,8 @@ macOS keeps its native traffic-light controls.
 
 ## Updates
 
-The launcher looks for a newer Nightly when it starts and every 30 minutes while it is open, and
-shows a small "available, Install" line on Play.
+The launcher checks for a newer Nightly at startup and every 30 minutes while open. Home offers
+the update for Horizon instances on **Latest**.
 
 Releases come from Horizon's signed releases list ([docs/security.md](../docs/security.md)). The launcher keeps
 the verified roles and lists in `dist/` in the data folder and asks for newer ones at most every 5 minutes, from
@@ -380,12 +400,15 @@ a `feature` label lists the change under "New" rather than bumping the minor ver
 
 Windows also publishes `horizon-launcher-setup.exe` (x64) and `horizon-launcher-setup-arm64.exe`: the launcher's own
 binary under another name, which opens
-a per-user setup instead of the window (no administrator). It copies itself to
-`%LOCALAPPDATA%\Programs\Horizon Launcher\horizon-launcher.exe`, makes the Start menu shortcut (and the
-desktop one if asked) and an entry in *Apps & features*, then starts the copy. `horizon-launcher-setup.exe
-setup --quiet [--dir <folder>] [--desktop-shortcut]` does the same without a window, and
-`horizon-launcher.exe uninstall` (or `... uninstall --quiet [--remove-data]`) takes it all away again: the
-shortcuts, the registry entries and the install folder. The game's folders are never touched, and the
+a per-user setup instead of the window (no administrator). By default it copies itself to
+`%LOCALAPPDATA%\Programs\Horizon Launcher\horizon-launcher.exe`. Choose **Change** to install directly in
+the folder you select. Setup makes the Start menu shortcut (and the desktop one if asked) and an entry in
+*Apps & features*, then starts the copy. For scripts, `horizon-launcher-setup.exe setup --quiet
+[--dir <folder>] [--desktop-shortcut]` uses the `Horizon Launcher` subfolder unless `--dir` already names it or is where
+the launcher is installed. Without `--dir` it updates the install there is, or uses the default folder when that
+install's `horizon-launcher.exe` is gone (name its folder with `--dir` to put it back there).
+`horizon-launcher.exe uninstall` (or `... uninstall --quiet [--remove-data]`) removes the launcher's files,
+shortcuts and registry entries. A folder with a custom name and any unrelated files stay. The game's folders are never touched, and the
 launcher's data folder only with `--remove-data`. An installed launcher keeps updating itself, so the
 uninstaller at that path is always the newest one.
 
@@ -404,7 +427,11 @@ Elvish and PowerShell are also supported (`completions elvish` and
 or install it in your shell’s completion directory. Packagers can generate these
 files at build time and install them in the corresponding system directories.
 
-The same binary is a command-line tool; without a subcommand it opens the window. On Windows it
+The same binary is a command-line tool; without a subcommand it opens the window. On
+macOS, Horizon.app's first start links `horizon-launcher` into `~/.local/bin` and puts that folder
+on your shell's PATH (one marked line in `~/.zshrc`, `~/.bash_profile`, fish's
+`conf.d/horizon.fish` or else `~/.profile`), so Terminal finds it; `horizon-launcher cli-path
+--remove`, or the switch in Settings › About, takes it away again. On Windows it
 is a windowed program, so a desktop start opens no terminal; a subcommand writes to the terminal
 it was typed in, or to the pipes and files it was given (MCP keeps its stdio). Interactive `cmd`
 and PowerShell don't wait for a windowed program: they show the prompt again before its output
@@ -422,7 +449,7 @@ and don't set `%ERRORLEVEL%` / `$LASTEXITCODE`. Scripts that need the exit code 
     horizon-launcher links                          the Discord, sponsor and website links
     horizon-launcher game-args [<line>]             show or set the extra arguments the game starts with
     horizon-launcher update [--check]               Horizon and the launcher
-    horizon-launcher logs [--lines N] [--crash]     the end of the game's log, or its newest crash report
+    horizon-launcher logs [--lines N] [--crash|--launcher]     the game's log, its newest crash report or the launcher log
     horizon-launcher account [list]                 the Microsoft accounts signed in (* = plays)
     horizon-launcher account sign-in                sign in in your browser with a code
     horizon-launcher account sign-out <name>
@@ -524,25 +551,43 @@ The window, the command line and the MCP server all call the same core, `src/bac
 The launcher starts the game only while a Microsoft account that owns Minecraft: Java Edition is
 signed in, as other launchers do: without one, Play (Home, instances, `horizon-launcher play`, the
 MCP's `play`) says "Sign in with a Microsoft account that owns Minecraft: Java Edition to play"
-and starts nothing. Settings → Accounts signs in: the launcher shows a code, you enter it at
-microsoft.com/link, and the launcher checks that the account owns the game. It asks again at every
+and starts nothing. In Settings → Accounts, enter the code at the link shown. **Open link** uses
+your usual browser. For a different account, choose **Open in private window**. If that's unavailable
+or doesn't work, copy or type the link in a private window, another browser or on another device
+and enter the same code. You don't need to sign out of your browser.
+The launcher checks that the account owns the game. It asks again at every
 Play, with the token renewal; with no network the last answer stands, and a "doesn't own" blocks
 at once. The account that plays must own the game itself, and it plays online-mode servers under
 your own name and skin, LAN and offline-mode servers too. The game binary started directly (`horizon-client`,
-`horizon-ctl launch`), the harnesses and the servers don't go through this check. Tokens live in the system keychain (Keychain,
-Credential Manager, or the Secret Service on Linux), never in a log or the command line;
-`accounts.json` in the data folder keeps only names and UUIDs. On Linux without a keychain they go
-to `account-secrets.json` in the data folder, encrypted and readable by you only, and back to the keychain once it
-answers; on macOS and Windows without one you stay signed in until the launcher closes. The
-Tailscale access token never goes to that file: without a keychain it lasts until the launcher
-closes. When the game starts, it gets the session in a private file it
-deletes as soon as it has read it. Sign out removes the tokens.
+`horizon-ctl launch`), the harnesses and the servers don't go through this check. The launcher keeps tokens
+out of logs, command lines and `accounts.json`. The game gets its session in a private file it
+deletes as soon as it has read it.
+
+- **Mac** — If your account used Keychain, choose **Sign in again** in Settings → Accounts once
+  for each account. Enter your Tailscale token again if you use it. Later updates keep both in
+  the encrypted `account-secrets.json` in the launcher data folder. It and `account-secrets.key`
+  have mode 0600. Programs running as you and anyone with a backup of both files can read the
+  credentials. Sign out removes the saved sign-in from the file. Horizon leaves old Keychain
+  entries untouched, so older versions may still have access.
+- **Windows** uses Credential Manager. **Linux and FreeBSD** use Secret Service. If it is
+  unavailable, Microsoft sign-ins stay in the encrypted file until the wallet answers again.
+  Without a keychain, Windows sign-ins and the Tailscale token on these systems last only
+  until the launcher closes.
+- **Linux** users can choose **Settings → Accounts → Save for Game Mode** to keep the selected
+  sign-in in the encrypted file until sign-out or **Use keyring**. Other apps running as you can
+  read it. See [Steam Deck Game Mode](../docs/microsoft-account.md#steam-deck-game-mode).
 
 Sign-in needs Horizon's own Azure app registration: its client ID is built in from
 `HORIZON_MSA_CLIENT_ID` (and `HORIZON_MSA_CLIENT_ID` at run time overrides it; empty = not
 configured). How it works: [docs/microsoft-account.md](../docs/microsoft-account.md).
 
 ## Logs and crash reports
+
+The launcher keeps `logs/launcher.log` in its data folder, with at most three older files
+(`launcher.log.1` through `launcher.log.3`), each up to 1 MiB. `horizon-launcher logs --launcher`
+prints the newest lines. The launcher scrubs entries before writing and records step names and
+outcomes instead of arguments, paths or raw errors. This log stays separate from game log
+sharing, crash reports and data collection.
 
 The game writes its log to `logs/latest.log` in the game folder (`HORIZON_HOME`, else
 `~/.local/share/horizon`, `~/Library/Application Support/horizon` or `%APPDATA%\horizon`), and

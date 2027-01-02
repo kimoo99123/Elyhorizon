@@ -44,7 +44,7 @@ pub struct HugeFungusFeature {
 impl HugeFungusFeature {
     pub(crate) fn decode(
         json: &str,
-        bindings: &FeatureBlockBindings<'_>,
+        bindings: &FeatureBlockBindings,
         depth: usize,
         remaining: &mut usize,
     ) -> Result<Self, DecodeError> {
@@ -228,7 +228,6 @@ impl HugeFungusFeature {
         }
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
     fn hat_block<W: FeatureWorld + PlacementContext, R: RandomSource>(
         &self,
         world: &mut W,

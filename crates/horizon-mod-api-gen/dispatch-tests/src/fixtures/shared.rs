@@ -1,6 +1,6 @@
 //! Shared exception: dispatch infrastructure and cross-area fixture types/tests; no new hooks.
 use horizon_core::game_mode::GameMode;
-use mod_api::mod_api::client::hud_layout::GuiDraw;
+use mod_api::mod_api::client::hud_layout::{GuiDraw, HudStatusFacts, HudStatusLayout};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,6 +25,9 @@ impl ItemStack {
 enum StackWriteError {}
 mod content {
     pub(super) mod crash {
+        pub fn catch_in_recovery_scope<T>(f: impl FnOnce() -> T) -> std::thread::Result<T> {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+        }
         pub fn current_native_mod() -> Option<&'static str> {
             None
         }
@@ -51,8 +54,11 @@ mod content {
 struct BlockEntityDraw(Vec<u32>);
 use serde_json::{Map, Value};
 use stubs::*;
+#[derive(Clone)]
 struct Text;
 struct ScreenshotImage;
+struct LogicalSide;
+struct CreativeTabEdit;
 #[derive(Debug, PartialEq)]
 struct Zoom(u32);
 enum Flow {
@@ -124,8 +130,8 @@ mod generated {
         // The generated standalone-model dispatch builds the stub `Answered` and names the type through this path.
         pub(super) use super::super::Answered;
         pub(super) use super::super::{
-            Command, Config, Dispensed, InteractionResult, MapDecoration, MapInfo, Minimap, Screen,
-            Zoom,
+            Command, Config, Dispensed, InteractionResult, MapDecoration, MapInfo, Minimap,
+            MinimapMarker, Screen, Zoom,
         };
         pub struct FluidModel;
         #[derive(Clone, Copy)]
@@ -133,7 +139,10 @@ mod generated {
         include!(concat!(env!("OUT_DIR"), "/dispatch_fixtures_api.rs"));
     }
     include!(concat!(env!("OUT_DIR"), "/mod_api_generated.rs"));
-    pub(super) use self::mod_api::{BlockEntityTickReply, BlockFace, BlockKey, BlockState};
+    pub(super) use self::mod_api::{
+        BlockEntityTickReply, BlockFace, BlockKey, BlockState, ClickInput, DrawnTextKind,
+        LegacyRandom,
+    };
     pub use horizon_mod_api_macros::__subscriptions;
 }
 use generated::*;
@@ -178,8 +187,17 @@ fn receives_cancelled(hook: HookId) -> bool {
     MODS.get()
         .is_some_and(|installed| installed.subscribers.receives_cancelled(hook as usize))
 }
+fn packet_filter_matches(_: &ModEntry, _: &ClientPacket) -> bool {
+    true
+}
+fn entered_client_packet_body(_: &ClientPacket) -> impl Iterator<Item = &'static dyn Hooks> {
+    entered(HookId::ClientPacketBody, "client_packet_body")
+}
 fn contain_listener_refusal(f: impl FnOnce() -> bool) -> bool {
     f()
+}
+fn taken_alone(host: &mut dyn ServerHost, ask: impl FnOnce(&mut dyn ServerHost) -> Flow) -> bool {
+    matches!(ask(host), Flow::Cancel)
 }
 fn entered(hook_id: HookId, hook: &'static str) -> impl Iterator<Item = &'static dyn Hooks> {
     entered_with_id(hook_id, hook).map(|(_, hooks)| hooks)
@@ -409,6 +427,20 @@ impl BlockEntityPart for Mod {
 impl MenuPart for Mod {
     fn menu_subscribed(&self) -> &'static [Option<HookId>] {
         &[]
+    }
+    fn menu_button_click(&self, _: &mut dyn ServerHost, event: &mut MenuButtonClickEvent<'_>) {
+        assert_eq!(event.context.player, 123);
+        assert_eq!(event.context.player_entity_id, 42);
+        assert_eq!(event.context.id, 9);
+        if let Some(entity) = event.entity.as_mut() {
+            assert_eq!(event.context.pos, Some([1, 2, 3]));
+            assert_eq!(entity.id(), "machine");
+            entity.data.push(9);
+        }
+        *event.carried = Some(ItemStack {
+            item: "bucket".into(),
+            count: 1,
+        });
     }
     fn menu_slot_rules(&self, _: &dyn Host, event: &mut MenuSlotRulesEvent<'_>) {
         // The context arrives as the game passed it: who, where and the other slots.

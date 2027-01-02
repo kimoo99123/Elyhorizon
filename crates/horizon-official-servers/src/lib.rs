@@ -59,9 +59,10 @@ pub const OFFICIAL_SERVER: (&str, &str) = ("Horizon Official", horizon_addresses
 /// list once. The launcher writes the same file.
 const OFFICIAL_MARKER: &str = "horizon_official_server.txt";
 
-/// An address as the game connects to it: any case, 25565 when no port is given.
-fn address_key(ip: &str) -> Option<(String, u16)> {
-    servers::parse_address(ip).map(|(h, p)| (h.to_ascii_lowercase(), p))
+/// Only the host is case-insensitive. A query (including an ID supplied
+/// with the shorthand) can route the same socket to a different server.
+fn address_key(ip: &str) -> Option<(String, u16, String)> {
+    servers::parse_address_with_query(ip).map(|(h, p, query)| (h.to_ascii_lowercase(), p, query))
 }
 
 /// Puts the official server at the top of the list in `game_dir`, once: not
@@ -85,13 +86,13 @@ pub fn add_official_server(game_dir: &Path) -> std::io::Result<()> {
     }
     let file = game_dir.join("servers.dat");
     let _guard = servers::lock();
-    let mut list = servers::load(&file);
+    let mut list = servers::ServerList::load_for_update(&file)?;
     let previous = horizon_addresses::OFFICIAL_SERVER_PREVIOUS;
-    if move_official(&mut list, address, previous) {
-        servers::save(&file, &list)?;
-    }
-    if offered.is_none()
+    if move_official(&mut list.shown, address, previous) {
+        list.save()?;
+    } else if offered.is_none()
         && !list
+            .shown
             .iter()
             .any(|s| address_key(&s.ip) == address_key(address))
     {
@@ -261,6 +262,12 @@ mod tests {
             servers::save(&file, list).unwrap();
             std::fs::write(&marker, "horizon.bunchy7s.dev\n").unwrap();
         };
+        // An unreadable list must not advance the marker and lose the migration.
+        offered_before(&[]);
+        std::fs::write(&file, b"not nbt").unwrap();
+        assert!(add_official_server(&dir).is_err());
+        assert_eq!(std::fs::read(&marker).unwrap(), b"horizon.bunchy7s.dev\n");
+        assert_eq!(std::fs::read(&file).unwrap(), b"not nbt");
         // The old address under the player's own name and spelling: moved, name and place kept.
         let mut old = ServerEntry::new("Our SMP", "Horizon.Bunchy7s.dev:25565");
         old.icon = Some("AAAA".into());
@@ -287,6 +294,23 @@ mod tests {
         ]);
         add_official_server(&dir).unwrap();
         assert_eq!(ips(), [address]);
+        // Named routes are the player's, including one at the new address.
+        // Only the bare old entry moves, and the named ones keep their fields.
+        let mut panel = ServerEntry::new("Panel", "panel@horizon.bunchy7s.dev");
+        panel.accept_textures = Some(true);
+        let lobby = ServerEntry::new("Lobby", "horizon.bunchy7s.dev:25565?_id=lobby");
+        let routed = ServerEntry::new("Routed", &format!("{address}?_id=panel"));
+        offered_before(&[
+            panel.clone(),
+            lobby.clone(),
+            routed.clone(),
+            ServerEntry::new("SMP", "horizon.bunchy7s.dev"),
+        ]);
+        add_official_server(&dir).unwrap();
+        assert_eq!(
+            servers::load(&file),
+            [panel, lobby, routed, ServerEntry::new("SMP", address)]
+        );
         // Deleted by the player before the move: not offered again; another port is left alone.
         offered_before(&[ServerEntry::new("Test", "horizon.bunchy7s.dev:25570")]);
         add_official_server(&dir).unwrap();

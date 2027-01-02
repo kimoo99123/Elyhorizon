@@ -7,24 +7,26 @@ native trait mods against it with rustc alone, in seconds, without the game's so
     python3 tools/prebuilt_game.py start OUT              # start smoke's executable, as installed, as far as no game data allows
     python3 tools/prebuilt_game.py exports OUT            # each DLL's exported names, toward Windows' limit
     python3 tools/prebuilt_game.py pack OUT DIST          # the SDK's assets from OUT: runtime-, api- and
-                                                          # engine-<target>[-server].tar.xz, build-data.tar.xz
-                                                          # and surface.json, in DIST
+                                                          # engine-<target>[-server].tar.xz, build-data.tar.xz,
+                                                          # surface.json and calls.json, in DIST
     python3 tools/prebuilt_game.py gather LEGS DIST       # the release folder from every packing leg's DIST, once
                                                           # their build data and surface are checked equal
     python3 tools/prebuilt_game.py index DIST [--nightly NAME] [--previous BUILD DIFF]  # DIST/sdk.json
+    python3 tools/prebuilt_game.py release-notes DIST COMMIT  # Markdown from the verified SDK inventory
 
 Each OS's folder is built on that OS: the proc-macro libraries in it run inside the player's own rustc.
 The folder holds compiler outputs and game-owned registry patch crates, never vanilla data; `build` refuses any other file.
 """
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import hashlib
 import json
 import lzma
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -70,6 +72,8 @@ NATIVE_MODS_TEMPLATE = "native_mod_entry.rs.template"
 API_MAIN = ROOT / "crates/horizon-client/src/native_main.rs.template"
 # The fixed executable folder in the runtime slice.
 RUNTIME = "bin"
+# Windows' task bar shows the icon inside the executable, whatever icon its window has (#24932).
+ICON = ROOT / "packaging/icons/horizon.ico"
 # The required inputs (`horizon_mod_package::sdk::Inputs`): `members` lists what each slice must hold.
 INPUTS = ROOT / "crates/horizon-mod-package/src/sdk/inputs.json"
 # The crates an API-only mod may name; their closure is the `api` archive. `horizon-mod-points` is empty since the
@@ -77,15 +81,20 @@ INPUTS = ROOT / "crates/horizon-mod-package/src/sdk/inputs.json"
 API_ROOTS = ("horizon-mod-api", "horizon-mod-points")
 # The game libraries outside the API closure, in the runtime archive.
 GAME_LIBRARIES = ("horizon_mod_host", "horizon_mod_wasm")
+# The names a mod made for an earlier build has to use in this one, which the launcher writes into its copy.
+MOD_RENAMES = "mod-renames.toml"
 # Source files the folder carries besides compiler outputs.
 CARRIED = {"Cargo.toml": None, IDENTITY: None, LOCK: ROOT / LOCK, TEMPLATE: ROOT / "crates/horizon-client/src" / TEMPLATE,
-           NATIVE_MODS_TEMPLATE: ROOT / "crates/horizon-client/src" / NATIVE_MODS_TEMPLATE}
+           NATIVE_MODS_TEMPLATE: ROOT / "crates/horizon-client/src" / NATIVE_MODS_TEMPLATE,
+           MOD_RENAMES: ROOT / "crates/horizon-mod-vocab" / MOD_RENAMES}
 # What the game's build script asks the `horizon-client` executable's link for (Windows' 8 MB main stack).
 LINK_ARG = "cargo:horizon-executable-link-arg="
 # Native libraries the build scripts point the final link at (the `windows` crates' MinGW import libraries):
 # cargo passes their folders to rustc, a plain rustc gets them from here (`-L native=OUT/native`).
 NATIVE = "native"
 NATIVE_SUFFIXES = (".a", ".lib")
+# The import libraries the launcher adds to rust-mingw's on Windows x64, one name a line.
+IMPORT_LIBRARIES = ROOT / "launcher/src/rust_toolchain/import-libraries.txt"
 # The game's injection points, listed by the staging pass: the launcher routes mods' point injections by it.
 POINTS = "points.json"
 # The staged internals signatures, checked against a mod's declared access list.
@@ -104,6 +113,8 @@ BUILD_DATA_SCHEMA = 1
 BUILD_DATA_ARCHIVE = "build-data.tar.xz"
 # The surface export (`horizon-stage surface`), an SDK asset of its own.
 SURFACE = "surface.json"
+# The wasm boundary export used to compare SDK builds during publication.
+CALLS = "calls.json"
 # xz's default preset: the dictionary covers the large metadata files; the publish legs' time is measured by PR 5.
 XZ_PRESET = 6
 
@@ -165,7 +176,7 @@ def prebuilt_target() -> Path:
 
 
 # `horizon-stage`, built and run by cargo in the prebuilt target's `tools` folder.
-STAGE_TOOL = ["cargo", "run", "--locked", "--release", "-q", "-p", "horizon-mod-api-gen", "--bin", "horizon-stage", "--"]
+STAGE_TOOL = ["cargo", "run", "--locked", "--release", "-q", "-p", "horizon-stage", "--bin", "horizon-stage", "--"]
 
 
 def staged_tool() -> Path:
@@ -193,6 +204,15 @@ def surface_tool() -> tuple[list[str], dict | None]:
 TIMINGS = "HORIZON_SDK_TIMINGS"
 
 
+def stage_command(stage_tool: Path | None) -> list[str]:
+    """Select the source generator without changing the SDK compiler or its host."""
+    if stage_tool is not None:
+        return [str(stage_tool.resolve())]
+    if toolchain := os.environ.get("HORIZON_SDK_STAGE_TOOLCHAIN"):
+        return ["cargo", f"+{toolchain}", *STAGE_TOOL[1:]]
+    return STAGE_TOOL
+
+
 def stage(target_dir: Path, stage_tool: Path | None = None, prepare=None) -> Path:
     """A copy of HEAD's tracked source with the staging pass run over it (arismoko/horizon#589): every point method gets its
     `#[point]`, internals become public, and the build data is written with HEAD's commit in its header.
@@ -211,10 +231,9 @@ def stage(target_dir: Path, stage_tool: Path | None = None, prepare=None) -> Pat
         (staged / name).parent.mkdir(parents=True, exist_ok=True)
         (staged / name).write_bytes(data)
     arguments = [str(staged), str(staged / POINTS), str(staged / INTERNALS), commit]
-    command = [str(stage_tool.resolve())] if stage_tool is not None else STAGE_TOOL
     print(f"stage_phase=copy_setup seconds={time.monotonic() - setup_started:.3f}", flush=True)
     started = time.monotonic()
-    print(run(command + arguments, cwd=staged,
+    print(run(stage_command(stage_tool) + arguments, cwd=staged,
               env=None if stage_tool is not None else
               {**os.environ, "CARGO_TARGET_DIR": str(target_dir / "tools")}), end="")
     label = "Stage binary execution" if stage_tool is not None else "Stage release build and execution"
@@ -272,7 +291,7 @@ def sync_unchanged(source: Path, destination: Path) -> tuple[int, int, int]:
 
 
 def cargo_features(server: bool, platform: str) -> list[str]:
-    """The game crate's features for this archive. The archive's std is a shared library with its own
+    """Package-qualified features for both the build and its metadata. The archive's std is a shared library with its own
     default-allocator `__rust_alloc`, and the wasm runtime's library, below the game, binds to it. Only ELF's
     dynamic linker (Linux) resolves every library's `__rust_alloc` to the first definition, the game's mimalloc.
     Windows (arismoko/horizon#2394) and macOS (arismoko/horizon#3877) bind each import to the library it was linked against, so a game allocator
@@ -281,7 +300,10 @@ def cargo_features(server: bool, platform: str) -> list[str]:
     library shares std's (the system heap)."""
     features = ["--no-default-features"] if server else []
     if platform != "linux":
-        features += ["--features", "system-allocator"]
+        features += ["--features", f"{GAME}/system-allocator"]
+    if platform == "win32":
+        # Share the host's rendering dependencies through the existing wasm DLL (#25039).
+        features += ["--features", "horizon-mod-wasm/sdk-render"]
     return features
 
 
@@ -353,7 +375,7 @@ def slices(metadata: dict, copied: dict[str, list[str]], api_route: list[str]) -
                 if package_id in closure or names.get(package_id) in libraries
                 for file in files if dynamic(file) and not file.startswith("host/")]
     api = [file for package_id in closure for file in copied.get(package_id, [])
-           if not dynamic(file) or file.startswith("host/")] + [*API_BUILD_DATA, NATIVE_MODS_TEMPLATE]
+           if not dynamic(file) or file.startswith("host/")] + [*API_BUILD_DATA, NATIVE_MODS_TEMPLATE, MOD_RENAMES]
 
     return {"runtime": sorted(set(runtime)), "api": sorted(set(api))}
 
@@ -373,15 +395,37 @@ def api_route(out: Path, link_args: list[str], official: Path | None = None) -> 
         if len(rlibs) != 1:
             sys.exit(f"expected exactly one horizon-official rlib in {official}: {rlibs}")
         parts = ["--cfg", "horizon_official", "-L", f"dependency={official}", "--extern", f"horizon_official={rlibs[0]}"]
-    run(["rustc", *common, "--crate-type", "bin", "--crate-name", "horizon_native_game",
-         *(flag for arg in origin + link_args for flag in ("-C", f"link-arg={arg}")),
-         *extern_args(deps, "horizon_client"), *extern_args(deps, "mod_api"), *extern_args(deps, "horizon_mod_package"),
-         "--extern", f"{GAME_LIBRARIES[0]}={dylib(deps, GAME_LIBRARIES[0])}", *parts,
- "-o", str(folder / EXECUTABLE), str(API_MAIN)])
+    with tempfile.TemporaryDirectory() as scratch:
+        icon = [str(icon_object(Path(scratch)))] if sys.platform == "win32" else []
+        run(["rustc", *common, "--crate-type", "bin", "--crate-name", "horizon_native_game",
+             *(flag for arg in origin + link_args + icon for flag in ("-C", f"link-arg={arg}")),
+             *extern_args(deps, "horizon_client"), *extern_args(deps, "mod_api"),
+             *extern_args(deps, "horizon_mod_package"),
+             "--extern", f"{GAME_LIBRARIES[0]}={dylib(deps, GAME_LIBRARIES[0])}", *parts,
+             "-o", str(folder / EXECUTABLE), str(API_MAIN)])
+    if sys.platform == "win32" and not icon_count(folder / EXECUTABLE):
+        sys.exit(f"{EXECUTABLE} was linked without Horizon's icon")
     built = sorted(path.relative_to(out).as_posix() for path in folder.iterdir())
     if not {path.name for path in folder.iterdir()} <= api_route_files():
         sys.exit(f"the API route's build left {built}, not only {sorted(api_route_files())}")
     return built
+
+
+def icon_object(scratch: Path) -> Path:
+    """Horizon's icon as icon resource 1, compiled in `scratch` for the Windows SDK's MinGW link: what
+    `packaging/windows/exe.rs` gives the executables Cargo builds, and a plain rustc link has no build script for."""
+    shutil.copyfile(ICON, scratch / "horizon.ico")
+    (scratch / "icon.rc").write_text('1 ICON "horizon.ico"\n')
+    # Names relative to the folder: windres passes its paths on unquoted, so a space in one would split it.
+    run([os.environ.get("WINDRES", "windres"), "icon.rc", "-O", "coff", "-o", "icon.o"], cwd=scratch)
+    return scratch / "icon.o"
+
+
+def icon_count(executable: Path) -> int:
+    """How many icons Windows finds in `executable` (Windows only)."""
+    import ctypes
+
+    return ctypes.windll.shell32.ExtractIconExW(str(executable), -1, None, None, 0)
 
 
 def api_route_files() -> set[str]:
@@ -530,6 +574,14 @@ def official_link(artifacts: list[dict], target: Path, folder: Path) -> Path:
     return folder
 
 
+def one_unit(manifest: str) -> list[str]:
+    """Cargo's arguments that build every crate as one unit again. The release profile splits the largest crates to build
+    faster and relies on LTO to optimise across the pieces; the SDK's game is built without LTO."""
+    packages = tomllib.loads(manifest)["profile"][PROFILE].get("package", {})
+    return [word for name, settings in packages.items() if "codegen-units" in settings
+            for word in ("--config", f"profile.{PROFILE}.package.{name}.codegen-units=1")]
+
+
 def build(out: Path, server: bool) -> None:
     layout = package_format(ROOT)
     # Resolved here: the staging and build steps run from the staged copy.
@@ -543,27 +595,27 @@ def build(out: Path, server: bool) -> None:
     if sys.platform == "darwin":
         rustflags += " -C rpath"
     features = cargo_features(server, sys.platform)
-    # Linux's executable RUNPATH doesn't cover transitive dependencies: the game itself must find
-    # the wasm runtime beside it. macOS's @rpath install names use the executable's rpath.
+    # Linux's executable RUNPATH doesn't cover transitive dependencies: every shipped dylib must
+    # find its sibling dylibs (e.g. horizon-mod-wasm, horizon-simd) beside it. macOS's @rpath
+    # install names use the executable's rpath.
     rpath = ["-C", "link-arg=-Wl,-rpath,$ORIGIN"] if sys.platform == "linux" else []
     # Encoded flags take precedence over RUSTFLAGS in Cargo.
     environment = {key: value for key, value in os.environ.items() if key != "CARGO_ENCODED_RUSTFLAGS"}
+    if host.endswith("-windows-gnu"):
+        # MinGW has no EGL headers, so SDL's own (which MSVC builds already use) must stand in.
+        for flags_variable in ("CFLAGS_", "CXXFLAGS_"):
+            environment[flags_variable + host.replace("-", "_")] = "-DSDL_USE_BUILTIN_OPENGL_DEFINITIONS"
     # --timings writes target/prebuilt/cargo-timings/, outside the package; the workflow uploads it on its own.
     common = [*(["--timings"] if os.environ.get(TIMINGS) else []), "--target", host, "--profile", PROFILE,
-              "--message-format", "json-render-diagnostics"]
+              "--message-format", "json-render-diagnostics", *one_unit((staged / "Cargo.toml").read_text(encoding="utf-8"))]
+    flags = " ".join([rustflags, *rpath])
     if server:
         # The dedicated server's game is horizon-client's, with no Horizon part (docs/layers.md, "What players get").
-        command = ["cargo", "rustc", "--locked", "-p", GAME, "--lib", "--crate-type", "dylib", *common, *features,
-                   *(["--", *rpath] if rpath else [])]
-        flags = rustflags
+        command = ["cargo", "rustc", "--locked", "-p", GAME, "--lib", "--crate-type", "dylib", *common, *features]
     else:
         # The client's executable registers Horizon's official parts, as the release's does. They build in the game
         # library's own build, so features resolve once and every crate they share with it compiles once.
-        # `cargo build` passes no flags to one crate: on Linux every library of the build gets the rpath.
-        command = ["cargo", "build", "--locked", "-p", GAME, "-p", OFFICIAL, "--lib", *common,
-                   *(f"{GAME}/{flag}" if previous == "--features" else flag
-                     for previous, flag in zip([None, *features], features))]
-        flags = " ".join([rustflags, *rpath])
+        command = ["cargo", "build", "--locked", "-p", GAME, "-p", OFFICIAL, "--lib", *common, *features]
         # The release profile's thin LTO never reaches the dylib build: a dylib root builds every crate as plain
         # objects. horizon-official, an rlib root, would make the crates only it uses bitcode only, which rustc
         # refuses with prefer-dynamic on Windows and the executable's plain link can't use anywhere.
@@ -620,7 +672,10 @@ def build(out: Path, server: bool) -> None:
     game = next(script for script in scripts if script["package_id"].split("#")[0].endswith("/horizon-client"))
     for manifest in BUILD_DATA:
         shutil.copy2(staged / manifest, out / manifest)
-    output = Path(game["out_dir"]).parent / "output"
+    build_dir = Path(game["out_dir"]).parent
+    output = build_dir / "output"
+    if not output.is_file():
+        output = build_dir / "run" / "stdout"
     link_args = executable_link_args(output)
     parts = None if server else official_link(artifacts, target_dir / host, target_dir / "official-link")
     sliced = slices(metadata, copied, api_route(out, link_args, parts))
@@ -783,6 +838,8 @@ def smoke(out: Path) -> None:
     records = []
     with tempfile.TemporaryDirectory(dir=out.parent) as scratch:
         scratch = Path(scratch)
+        if sys.platform == "win32":
+            common += launcher_link(scratch / "imports")
         for mod, (item, externs, dependencies) in mods.items():
             build = f"{identity['commit']} {mod} 0.1.0 {release}"
             rows = {"NATIVE_BUILD": build, "MOD_ENTRIES": f'"{mod}" => crate::hooks,',
@@ -802,6 +859,13 @@ def smoke(out: Path) -> None:
             records.append({"file": library.name, "sha256": sha256(library), "kind": "mod", "mod": mod,
                             "identity": build})
             install_package(installed / "horizon-native-mods" / mod, mod, source, dependencies)
+        if sys.platform == "win32":
+            # The starters call only the mod API. The launcher's patch library also links the whole game, whose own
+            # libraries bring every system library it names onto the link line (horizon-rust/horizon#30175).
+            (scratch / "smoke_patch.rs").write_text("extern crate horizon_mod_host as _;\n")
+            run(["rustc", *common, "--crate-type", "dylib", "--crate-name", "smoke_patch",
+                 "--extern", f"horizon_mod_host={dylib(deps, 'horizon_mod_host')}",
+                 "-o", str(scratch / "smoke_patch.dll"), str(scratch / "smoke_patch.rs")])
     shutil.copy2(out / RUNTIME / EXECUTABLE, installed / EXECUTABLE)
     (installed / "native-mods.json").write_text(json.dumps({"libraries": records}))
     if holder_mark() not in (installed / EXECUTABLE).read_bytes():
@@ -817,6 +881,20 @@ def smoke(out: Path) -> None:
         shutil.copy2(library, api / library.name)
     print(f"smoke: two starter mods, one calling the other, and the game executable built against {out} alone, "
           f"installed in {installed}")
+
+
+def launcher_link(imports: Path) -> list[str]:
+    """The flags that make rustc link as in the launcher's toolchain on Windows x64. It has its MinGW inside Rust's own
+    folder, where rustc ignores it and uses rust-mingw's gcc and few import libraries, plus the ones the launcher adds
+    (launcher/src/rust_toolchain.rs `IMPORT_LIBRARIES`). Without them rustc links with the runner's MinGW, which has
+    every import library and hides a missing one."""
+    gcc = shutil.which("gcc")
+    if gcc is None:
+        sys.exit("smoke: no gcc on PATH to take the launcher's import libraries from")
+    imports.mkdir()
+    for name in IMPORT_LIBRARIES.read_text().split():
+        shutil.copy2(Path(gcc).parent.parent / "x86_64-w64-mingw32/lib" / f"lib{name}.a", imports)
+    return ["-C", "link-self-contained=yes", "-L", f"native={imports}"]
 
 
 # What `smoke` adds to the starter for `smoke_user` to call; never inlined, so the call crosses the libraries.
@@ -981,7 +1059,7 @@ def archives(out: Path, sliced: dict[str, list[str]]) -> dict[str, list[str]]:
 
 def pack(out: Path, dist: Path, stage_tool: Path | None = None) -> None:
     """The SDK release's assets from a checked folder OUT, into DIST: the package as its `runtime`, `api` and `engine`
-    archives for its target and side ([`archives`]), the build data, and the surface export of this source."""
+    archives for its target and side ([`archives`]), the build data, and the surface and calls exports of this source."""
     check(out)
     identity = json.loads((out / IDENTITY).read_text())
     if identity.get("package_format") != package_format(ROOT) or identity.get("commit") != head():
@@ -1000,7 +1078,7 @@ def pack(out: Path, dist: Path, stage_tool: Path | None = None) -> None:
         sys.exit("SDK archive compression failed: " + "; ".join(failures))
     command, env = ([str(stage_tool.resolve())], None) if stage_tool is not None else surface_tool()
     started = time.monotonic()
-    run(command + ["surface", str(ROOT), str(dist / SURFACE)], cwd=ROOT, env=env)
+    run(command + ["surface", str(ROOT), str(dist / SURFACE), "--calls", str(dist / CALLS)], cwd=ROOT, env=env)
     print(f"Surface export: {time.monotonic() - started:.3f}s", flush=True)
     for asset in sorted(dist.iterdir()):
         print(f"{asset.name}: {asset.stat().st_size} bytes")
@@ -1019,9 +1097,9 @@ def members(archive: Path, names: tuple[str, ...]) -> dict[str, str]:
 
 def gather(legs: Path, dist: Path) -> None:
     """The release folder DIST from the packing legs' folders under LEGS (one per OS and side, each `pack`'s DIST):
-    every slice archive once, and one `build-data.tar.xz` and `surface.json`, after checking that every copy of the
+    every slice archive once, and one build-data, surface and calls export, after checking that every copy of the
     build data is the same: each leg's `build-data.tar.xz`, and the copy inside each leg's `api` slice. A leg whose
-    surface or build data differs, or two legs with the same archive, stop it before anything is signed."""
+    surface, calls or build data differs, or two legs with the same archive, stop it before anything is signed."""
     folders = sorted(path for path in legs.iterdir() if path.is_dir())
     if not folders:
         sys.exit(f"{legs} holds no packing leg")
@@ -1030,23 +1108,28 @@ def gather(legs: Path, dist: Path) -> None:
     for folder in folders:
         data = folder / BUILD_DATA_ARCHIVE
         surface = folder / SURFACE
-        if not data.is_file() or not surface.is_file():
-            sys.exit(f"{folder.name} has no {BUILD_DATA_ARCHIVE} or {SURFACE}")
+        calls = folder / CALLS
+        if not data.is_file() or not surface.is_file() or not calls.is_file():
+            sys.exit(f"{folder.name} has no {BUILD_DATA_ARCHIVE}, {SURFACE} or {CALLS}")
         copies = {BUILD_DATA_ARCHIVE: members(data, BUILD_DATA)}
         if set(copies[BUILD_DATA_ARCHIVE]) != set(BUILD_DATA):
             sys.exit(f"{folder.name}'s {BUILD_DATA_ARCHIVE} does not hold {', '.join(BUILD_DATA)}")
         for archive in sorted(folder.glob("api-*.tar.xz")):
             copies[archive.name] = members(archive, API_BUILD_DATA)
-        seen = (hashlib.sha256(surface.read_bytes()).hexdigest(), copies[BUILD_DATA_ARCHIVE])
+        seen = (hashlib.sha256(surface.read_bytes()).hexdigest(), hashlib.sha256(calls.read_bytes()).hexdigest(),
+                copies[BUILD_DATA_ARCHIVE])
         if reference is None:
             reference = (folder.name, *seen)
             shutil.copy2(data, dist / BUILD_DATA_ARCHIVE)
             shutil.copy2(surface, dist / SURFACE)
+            shutil.copy2(calls, dist / CALLS)
         if seen[0] != reference[1]:
             sys.exit(f"{folder.name}'s {SURFACE} differs from {reference[0]}'s")
+        if seen[1] != reference[2]:
+            sys.exit(f"{folder.name}'s {CALLS} differs from {reference[0]}'s")
         for name, hashes in copies.items():
             differ = sorted(file for file in (BUILD_DATA if name == BUILD_DATA_ARCHIVE else API_BUILD_DATA)
-                            if hashes.get(file) != reference[2][file])
+                            if hashes.get(file) != reference[3][file])
             if differ:
                 sys.exit(f"{folder.name}/{name}: {', '.join(differ)} differ from {reference[0]}'s build data")
         for archive in sorted(folder.glob("*.tar.xz")):
@@ -1055,7 +1138,7 @@ def gather(legs: Path, dist: Path) -> None:
             if (dist / archive.name).exists():
                 sys.exit(f"{archive.name} comes from two legs")
             shutil.copy2(archive, dist / archive.name)
-    print(f"gather: {len(folders)} legs, one build data ({', '.join(f'{name} {digest[:12]}' for name, digest in sorted(reference[2].items()))})")
+    print(f"gather: {len(folders)} legs, one build data ({', '.join(f'{name} {digest[:12]}' for name, digest in sorted(reference[3].items()))})")
 
 
 def index(dist: Path, nightly: str | None, previous: tuple[str, Path] | None = None) -> None:
@@ -1080,13 +1163,64 @@ def authorize(commit: str) -> None:
     if not re.fullmatch(r"[0-9a-f]{40}", commit) or head() != commit:
         sys.exit("SDK publication requires the checkout's full lowercase commit SHA")
     run(["git", "merge-base", "--is-ancestor", commit, "refs/remotes/origin/main"], cwd=ROOT)
-    for workflow in ("checks", "parity-main"):
-        if not train.passed_on(workflow, commit):
-            sys.exit(f"SDK publication refused: {workflow} has not passed on main at {commit}")
+    if not train.passed_on("checks", commit):
+        sys.exit(f"SDK publication refused: checks has not passed on main at {commit}")
+    if not train.parity_gate().passed(commit):
+        sys.exit(f"SDK publication refused: the vanilla harnesses have not passed on main at {commit}")
     if os.environ.get("RELEASES_PAUSED") == "1":
         sys.exit("SDK publication refused: RELEASES_PAUSED is set")
     if blockers := train.open_blockers():
         sys.exit(f"SDK publication refused: release-blocker issues {blockers} are open")
+
+
+def release_notes(dist: Path, commit: str) -> str:
+    """Format the verified inventory in comparison order. Keep note text literal, even across lines."""
+    with (dist / "sdk.json").open("rb") as source:
+        limit = 16 << 20  # cargo-horizon-mod's limit for a by-name inventory
+        data = source.read(limit + 1)
+    if len(data) > limit:
+        sys.exit("SDK inventory too large")
+    index = json.loads(data)
+    if not re.fullmatch("[0-9a-f]{40}", commit) or index["build"]["commit"] != commit:
+        sys.exit("SDK inventory does not match the release commit")
+    body = f"Exact-build SDK for {commit}; sdk.json inventories every asset and SHA256SUMS is signed for sdk-{commit}.\n"
+    surface = index["surface"]
+    previous = surface.get("previous")
+    notes = surface.get("notes", [])
+    if previous is None and not notes:
+        return body
+    if not isinstance(previous, str) or not re.fullmatch("[0-9a-f]{40}", previous) or previous == commit:
+        sys.exit("Invalid previous SDK in inventory")
+    body += f"\n## Changes since `sdk-{previous}`\n"
+    if not notes:
+        return body + "\nNo change notes for this comparison.\n"
+
+    def literal(text: str) -> str:
+        # Indented code, not a fence that a note could close or Markdown that could ping someone.
+        return "".join(f"    {line}\n" for line in text.splitlines())
+
+    remaining = 120_000 - len(body.encode())
+    seen = set()
+    for note in notes:
+        why, migrate = note["why"], note.get("migrate")
+        ids = []
+        for item in note["ids"]:
+            key = (item, why, migrate)
+            if key not in seen:
+                ids.append(item)
+                seen.add(key)
+        if not ids:
+            continue
+        block = "\n" + literal("Items: " + ", ".join(ids)) + literal("Why: " + why)
+        if migrate:
+            block += literal("Migrate: " + migrate)
+        # Leave room for a pointer to the full inventory within GitHub's release body limit.
+        remaining -= len(block.encode())
+        if remaining < 0:
+            body += "\nSee `surface.notes` in `sdk.json` for the remaining change notes.\n"
+            break
+        body += block
+    return body
 
 
 def validate_release(dist: Path, commit: str) -> None:
@@ -1116,7 +1250,8 @@ def validate_release(dist: Path, commit: str) -> None:
     for entries in patches.values():
         for spec in entries.values():
             spec["path"] = f"patches/{Path(spec['path']).name}"
-    for target, suffix in SDK_LEGS:
+
+    def validate_leg(target: str, suffix: str) -> None:
         files = {}
         identity = None
         by_slice = {}
@@ -1165,6 +1300,12 @@ def validate_release(dist: Path, commit: str) -> None:
             sys.exit(f"SDK {target}/{side}: slice contents differ from their compiler/patch inventory")
         if any(files.get(name) != digest for name, digest in patch_files.items()):
             sys.exit(f"SDK {target}/{side}: patch bytes differ from the exact source commit")
+
+    # Each worker reads its own three xz streams. Observe errors in the same order as the inventory.
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [pool.submit(validate_leg, target, suffix) for target, suffix in SDK_LEGS]
+        for future in futures:
+            future.result()
     print(f"SDK {commit}: complete exact-build assets, host/side/toolchain and patch inventories checked")
 
 
@@ -1180,16 +1321,27 @@ def export_count(library: Path) -> int:
     data = library.read_bytes()
     pe = int.from_bytes(data[0x3C:0x40], "little")
     optional = pe + 24
-    directories = optional + (112 if int.from_bytes(data[optional:optional + 2], "little") == 0x20B else 96)
-    export_rva = int.from_bytes(data[directories:directories + 4], "little")
-    sections = optional + int.from_bytes(data[pe + 20:pe + 22], "little")
-    for i in range(int.from_bytes(data[pe + 6:pe + 8], "little")):
-        at = sections + 40 * i
-        address, raw_size, raw = (int.from_bytes(data[at + o:at + o + 4], "little") for o in (12, 16, 20))
+    magic = int.from_bytes(data[optional:optional + 2], "little")
+    if data[:2] != b"MZ" or pe < 0x40 or data[pe:pe + 4] != b"PE\0\0" or magic not in (0x10B, 0x20B):
+        sys.exit(f"{library.name} has an invalid PE header")
+    directories = optional + (112 if magic == 0x20B else 96)
+    section_count, optional_size = struct.unpack_from("<H12xH", data, pe + 6)
+    sections = optional + optional_size
+    header_end = sections + 40 * section_count
+    if directories + 8 > sections or header_end > len(data):
+        sys.exit(f"{library.name} has truncated PE headers")
+    directory_count, export_rva, export_size = struct.unpack_from("<III", data, directories - 4)
+    if not directory_count or not export_rva:
+        sys.exit(f"{library.name} has no export directory")
+    for at in range(sections, header_end, 40):
+        address, raw_size, raw = struct.unpack_from("<III", data, at + 12)
         if address <= export_rva < address + raw_size:
             directory = raw + export_rva - address
-            names = int.from_bytes(data[directory + 24:directory + 28], "little")
-            return names
+            # NumberOfNames is at +24 in the 40-byte export directory. A short slice
+            # passed to int.from_bytes would silently report a smaller count, even zero.
+            if export_size < 40 or raw < header_end or directory + 40 > min(raw + raw_size, len(data)):
+                sys.exit(f"{library.name} has a truncated export directory")
+            return struct.unpack_from("<I", data, directory + 24)[0]
     sys.exit(f"{library.name} has no export directory")
 
 
@@ -1241,9 +1393,15 @@ def main() -> None:
     validate_parser = commands.add_parser("validate-release")
     validate_parser.add_argument("dist", type=Path)
     validate_parser.add_argument("commit")
+    notes_parser = commands.add_parser("release-notes")
+    notes_parser.add_argument("dist", type=Path)
+    notes_parser.add_argument("commit")
     args = parser.parse_args()
     if args.command == "authorize":
         authorize(args.commit)
+        return
+    if args.command == "release-notes":
+        sys.stdout.write(release_notes(args.dist, args.commit))
         return
     if args.command == "validate-release":
         validate_release(args.dist.resolve(), args.commit)

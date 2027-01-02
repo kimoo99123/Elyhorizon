@@ -109,13 +109,16 @@ pub(super) fn surface_config(
 
 /// Frames the swapchain may hold ahead of the display (its images, less one). Fifo shows
 /// every frame in order, so each extra image is a frame of input lag: it keeps 2. Mailbox
-/// and Immediate always show the newest frame, so extra images cost only memory. They are
-/// needed where the compositor scans the game's frames out directly (fullscreen on GNOME
-/// Wayland): it hands images back only at the display's refresh, so with 2 frames ahead the
-/// game drew one frame per refresh even with VSync off, with 3 two, with 6 up to five.
-pub(super) fn frame_latency(mode: wgpu::PresentMode) -> u32 {
+/// and Immediate always show the newest frame, so extra images cost only memory — but only
+/// the compositor that scans the game's frames out directly needs them (fullscreen on GNOME
+/// Wayland, `direct_scanout`): it hands images back only at the display's refresh, so with
+/// 2 frames ahead the game drew one frame per refresh even with VSync off, with 3 two, with
+/// 6 up to five. Elsewhere the presenter hands images back as frames complete, and 6 ahead
+/// only piles submissions on the GPU: on Windows Vulkan an Intel integrated GPU lost its
+/// device repeatedly above 100 FPS with Immediate (#23086), so every mode keeps 2 there.
+pub(super) fn frame_latency(mode: wgpu::PresentMode, direct_scanout: bool) -> u32 {
     match mode {
-        wgpu::PresentMode::Mailbox | wgpu::PresentMode::Immediate => 6,
+        wgpu::PresentMode::Mailbox | wgpu::PresentMode::Immediate if direct_scanout => 6,
         _ => 2,
     }
 }
@@ -364,19 +367,24 @@ impl Present for Applying<'_> {
         };
         if let Some(surface) = &r.surface {
             r.frame_gen.stop_to_configure();
-            // The submit thread may still present to the old swapchain.
-            r.queue.wait();
-            let hdr = built.as_ref().or(r.hdr.as_ref());
-            let configured = Renderer::configure(
-                &r.device,
-                surface,
-                &surface_config(&r.config, output.encoding),
-                hdr.filter(|_| output.encoding.is_some()),
-                &r.device_lost,
-            );
-            r.frame_gen.refused = configured.is_err();
-            configured?;
-            r.surface_unconfigured = false;
+            if r.frame_gen.surface_busy() {
+                r.surface_unconfigured = true;
+            } else {
+                // The submit thread may still present to the old swapchain.
+                r.queue.wait();
+                let hdr = built.as_ref().or(r.hdr.as_ref());
+                let configured = Renderer::configure(
+                    &r.device,
+                    surface,
+                    &surface_config(&r.config, output.encoding),
+                    hdr.filter(|_| output.encoding.is_some()),
+                    r.on_wayland(),
+                    &r.device_lost,
+                );
+                r.frame_gen.refused = configured.is_err();
+                configured?;
+                r.surface_configured();
+            }
         }
         if output.encoding.is_none() {
             r.hdr = None;
@@ -424,10 +432,23 @@ impl Renderer {
         self.drop_hdr_marker();
         if let Some(surface) = &self.surface {
             self.frame_gen.stop_to_configure();
+            if self.frame_gen.surface_busy() {
+                self.surface_unconfigured = true;
+                return;
+            }
             self.queue.wait();
-            self.surface_unconfigured =
-                Self::configure(&self.device, surface, &self.config, None, &self.device_lost)
-                    .is_err();
+            self.surface_unconfigured = Self::configure(
+                &self.device,
+                surface,
+                &self.config,
+                None,
+                self.on_wayland(),
+                &self.device_lost,
+            )
+            .is_err();
+            if !self.surface_unconfigured {
+                self.surface_configured();
+            }
         }
     }
 
@@ -563,9 +584,10 @@ impl Renderer {
             self.display_fresh = false;
             self.reading.stop_watching();
             self.follow_reference_80();
-        } else if self.display.is_none() {
-            let (watch, now) =
-                DisplayWatch::new(&self.window, self.surface.as_deref(), &self.adapter);
+        } else if self.display.is_none()
+            && let Some(window) = &self.window
+        {
+            let (watch, now) = DisplayWatch::new(window, self.surface.as_deref(), &self.adapter);
             self.display = Some(watch);
             self.start_display_reader();
             let offer = offer(self.surface.as_deref(), &self.adapter);
@@ -698,11 +720,22 @@ mod tests {
     use hdr::Output::{Pq, ScRgb};
     use output::tests::{snapshot, window};
 
+    /// Only direct scanout (a Wayland window) keeps more images, and only in the modes that
+    /// show the newest frame: elsewhere 6 ahead piles submissions on the GPU and lost the
+    /// device on a Windows Intel iGPU (#23086).
     #[test]
-    fn newest_frame_modes_keep_more_images() {
-        assert_eq!(frame_latency(wgpu::PresentMode::Fifo), 2);
-        assert_eq!(frame_latency(wgpu::PresentMode::Mailbox), 6);
-        assert_eq!(frame_latency(wgpu::PresentMode::Immediate), 6);
+    fn newest_frame_modes_keep_more_images_only_for_direct_scanout() {
+        use wgpu::PresentMode::{Fifo, Immediate, Mailbox};
+        for mode in [Fifo, Mailbox, Immediate] {
+            assert_eq!(frame_latency(mode, false), 2, "{mode:?} off scanout");
+        }
+        assert_eq!(
+            frame_latency(Fifo, true),
+            2,
+            "Fifo shows every frame in order"
+        );
+        assert_eq!(frame_latency(Mailbox, true), 6);
+        assert_eq!(frame_latency(Immediate, true), 6);
     }
 
     /// A swapchain that records what it was asked to present, and fails `fails`.
@@ -726,12 +759,7 @@ mod tests {
         }
     }
 
-    const NO_PACK: FrameRequest = FrameRequest {
-        linear_pack: false,
-        linear_blend: false,
-        ray_tracing: false,
-        shaders_pack: false,
-    };
+    const NO_PACK: FrameRequest = FrameRequest::new();
     fn on() -> Graphics {
         Graphics {
             hdr: HdrMode::On,

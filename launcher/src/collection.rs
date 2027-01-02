@@ -7,6 +7,7 @@ use horizon_telemetry::{Choices, Consent, Kind as DataKind};
 /// What the window keeps about data collection.
 pub(crate) struct Collection {
     pub consent: Consent,
+    defer_question: bool,
     body_scroll: Scrollbar,
     json_scroll: Scrollbar,
     /// The welcome's list, and whether its ping row shows what is sent.
@@ -25,8 +26,13 @@ pub(crate) struct Collection {
 
 impl Collection {
     pub fn load() -> Self {
+        Self::with_consent(telemetry::consent())
+    }
+
+    fn with_consent(consent: Consent) -> Self {
         Self {
-            consent: telemetry::consent(),
+            consent,
+            defer_question: false,
             body_scroll: Scrollbar::default(),
             json_scroll: Scrollbar::default(),
             welcome_scroll: Scrollbar::default(),
@@ -36,6 +42,28 @@ impl Collection {
             note: None,
             confirm_delete: false,
             sent_open: Vec::new(),
+        }
+    }
+
+    fn asking(&self) -> bool {
+        !self.defer_question && self.consent.needs_asking()
+    }
+
+    fn record_answer(&mut self, home: &std::path::Path, result: Result<Consent, String>) {
+        match result {
+            Ok(consent) => {
+                self.consent = consent;
+                self.note = None;
+                self.defer_question = false;
+            }
+            Err(e) => {
+                // An unreadable answer disables reports and needs repair outside the
+                // prompt. On contention, keep the question and error visible for retry:
+                // another launcher may have enabled reports in the meantime.
+                self.defer_question =
+                    self.consent.needs_asking() && Consent::load_for_update(home).is_err();
+                self.note = Some(trf("Could not save your choice: {error}", &[("error", &e)]))
+            }
         }
     }
 }
@@ -139,13 +167,8 @@ impl Launcher {
     }
 
     fn answer_consent(&mut self, choices: Choices) {
-        match telemetry::answer(choices) {
-            Ok(consent) => self.collection.consent = consent,
-            Err(e) => {
-                self.collection.note =
-                    Some(trf("Could not save your choice: {error}", &[("error", &e)]))
-            }
-        }
+        self.collection
+            .record_answer(&telemetry::home(), telemetry::answer(choices));
         // The question and Settings say what the "I'm playing" ping holds, beside the switches.
         if !self.settings.ping_notice_seen {
             self.settings.ping_notice_seen = true;
@@ -203,8 +226,6 @@ impl Launcher {
                     .items_start()
                     .gap(px(16.))
                     .py(px(10.))
-                    .border_b_1()
-                    .border_color(t.rule)
                     .child(
                         div()
                             .flex()
@@ -239,18 +260,16 @@ impl Launcher {
             .child(
                 text(theme::HEADING)
                     .text_color(t.ink)
-                    .child(tr("Help make Horizon faster and steadier?")),
+                    .child(tr("Help make KNG Client faster and steadier?")),
             )
             .child(text(theme::UI).text_color(t.muted).child(trf(
-                "Horizon can send a few things to its developers. {opening} Settings can change any of it at any time.",
+                "KNG Client can send a few things to its developers. {opening} Settings can change any of it at any time.",
                 &[("opening", tr(telemetry::OPENING))],
             )))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .border_t_1()
-                    .border_color(t.rule)
                     .children(rows),
             )
             .child(text(theme::CAPTION).text_color(t.muted).child(tr(telemetry::NEVER)))
@@ -301,10 +320,20 @@ impl Launcher {
             .max_w(px(680.))
             .max_h_full()
             .bg(t.page)
-            .border_1()
-            .border_color(t.rule)
             .child(self.collection.body_scroll.wrap(body, &t))
+            .children(self.collection.note.clone().map(|note| {
+                text(theme::UI)
+                    .px(px(28.))
+                    .pb(px(12.))
+                    .text_color(t.ink)
+                    .child(note)
+            }))
             .child(answers);
+        let card = crate::a11y::dialog(
+            "consent-card",
+            card.id("consent-card"),
+            tr("Data collection"),
+        );
         div()
             .id("consent")
             .absolute()
@@ -326,7 +355,7 @@ impl Launcher {
     pub(crate) fn collection_section(&mut self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let consent = self.collection.consent.clone();
-        let mut list = div().flex().flex_col().border_t_1().border_color(t.rule);
+        let mut list = div().flex().flex_col();
         for (i, &(kind, name, summary, what)) in telemetry::SWITCHES.iter().enumerate() {
             let on = !consent.needs_asking() && consent.choices.allows(kind);
             let toggle = switch(kind_id("data", kind), on, &t).on_click(cx.listener(
@@ -366,13 +395,21 @@ impl Launcher {
         ));
         let waiting = telemetry::waiting_count();
         let id = match consent.install_id.as_str() {
+            "" if !consent.pending_delete.is_empty() => {
+                format!("{}… {}", tr("Delete my data"), tr("Retry"))
+            }
             "" => tr("No install ID: nothing has been collected").to_string(),
-            id => trf(
-                "Install ID {prefix}…{suffix}",
-                &[("prefix", &id[..4]), ("suffix", &id[id.len() - 4..])],
-            ),
+            id => {
+                let (prefix, suffix) = id_ends(id);
+                trf(
+                    "Install ID {prefix}…{suffix}",
+                    &[("prefix", prefix), ("suffix", suffix)],
+                )
+            }
         };
-        let server = if horizon_telemetry::endpoint().is_some() {
+        let server = if !consent.pending_delete.is_empty() {
+            format!("{} · {}", tr("Upload"), tr("Stopped"))
+        } else if horizon_telemetry::endpoint().is_some() {
             trf(
                 "{count} waiting to be sent",
                 &[("count", &waiting.to_string())],
@@ -480,5 +517,54 @@ impl Launcher {
                     .as_ref()
                     .map(|v| json_view(v, &t, &self.collection.json_scroll)),
             )
+    }
+}
+
+/// The first and last four characters of an install ID. The saved file may hold anything, so an
+/// ID that is not one of ours must not stop the page from drawing.
+fn id_ends(id: &str) -> (&str, &str) {
+    let start = id.char_indices().nth(4).map_or(id.len(), |(at, _)| at);
+    let end = id.char_indices().nth_back(3).map_or(0, |(at, _)| at);
+    (&id[..start], &id[end..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_damaged_install_id_still_has_ends_to_show() {
+        assert_eq!(id_ends("0123456789abcdef"), ("0123", "cdef"));
+        assert_eq!(id_ends("ab"), ("ab", "ab"));
+        assert_eq!(id_ends("añ€😀xñ€😀z"), ("añ€😀", "ñ€😀z"));
+    }
+
+    #[test]
+    fn failed_first_answer_dismisses_the_prompt_without_enabling_reports() {
+        let mut collection = Collection::with_consent(Consent::default());
+        assert!(collection.asking());
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(Consent::path(home.path())).unwrap();
+        collection.record_answer(home.path(), Err("unreadable consent".into()));
+        assert!(!collection.asking());
+        assert!(!collection.consent.allows(DataKind::Crash));
+        assert!(collection.note.is_some());
+    }
+
+    #[test]
+    fn failed_opt_out_stays_visible_when_another_launcher_enabled_reports() {
+        let home = tempfile::tempdir().unwrap();
+        let mut collection = Collection::with_consent(Consent::default());
+        let mut other = Consent::default();
+        other.answer(Choices::ALL);
+        other.save(home.path()).unwrap();
+        collection.record_answer(home.path(), Err("busy".into()));
+        assert!(collection.asking());
+        assert!(collection.note.is_some());
+        other.answer(Choices::NONE);
+        other.save(home.path()).unwrap();
+        collection.record_answer(home.path(), Ok(other));
+        assert!(!collection.asking());
+        assert!(collection.note.is_none());
     }
 }

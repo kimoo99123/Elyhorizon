@@ -6,19 +6,16 @@ impl Recipes {
     /// keeps and the written book a clone keeps.
     pub fn remainders(
         &self,
+        context: &LoopContext,
         recipe: &str,
         grid: &[Option<ItemStack>],
         size: usize,
         remainder: &dyn Fn(&ItemStack) -> Option<ItemStack>,
     ) -> Vec<Option<ItemStack>> {
         let mut out = vec![None; size * size];
-        let kind = self
-            .crafting
-            .iter()
-            .find(|(n, _)| n == recipe)
-            .map(|(_, r)| r);
+        let kind = self.crafting.exact(recipe);
         if let Some(Recipe::Mod(recipe)) = kind
-            && let Some(result) = recipe.remainders(grid, size)
+            && let Some(result) = recipe.remainders(context, grid, size, remainder)
         {
             return result;
         }

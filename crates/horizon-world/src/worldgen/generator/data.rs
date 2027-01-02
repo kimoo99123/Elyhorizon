@@ -1,14 +1,45 @@
 //! Seed-independent registry resources and their load boundary.
+use super::super::biome_source::BiomeSourceDefinition;
 use super::*;
 /// Feature resources for the FEATURES status, keyed by resource identifier.
 pub(in crate::worldgen) struct FeatureResources {
     pub(in crate::worldgen) features: BTreeMap<String, String>,
     pub(in crate::worldgen) placed: BTreeMap<String, String>,
     pub(in crate::worldgen) feature_tags: BTreeMap<String, String>,
+    /// Data pack tag files (`tags/worldgen/feature`) layered over `feature_tags` in pack order.
+    /// They tag configured features only: placed features have a registry, and tags, of their own.
+    pub(in crate::worldgen) feature_tag_layers: Vec<(String, String, String)>,
     pub(in crate::worldgen) fluid_tags: BTreeMap<String, Vec<String>>,
     pub(in crate::worldgen) state_providers: BTreeMap<String, String>,
     /// Block properties, support, collision and survival for placement checks.
     pub(in crate::worldgen) blocks: Option<super::super::generator_blocks::BlockBehavior>,
+}
+
+impl FeatureResources {
+    /// The tags placed features are looked up in: the prepared `feature_tags`, without the data
+    /// packs' configured feature tags.
+    pub(in crate::worldgen) fn placed_tag_definitions(
+        &self,
+    ) -> Result<TagDefinitions, DecodeError> {
+        let mut definitions = TagDefinitions::default();
+        for (name, json) in &self.feature_tags {
+            definitions.apply_json(name, "vanilla", json)?;
+        }
+        Ok(definitions)
+    }
+    /// The configured feature tags: the prepared `feature_tags` with data pack
+    /// `tags/worldgen/feature` layers applied in pack order.
+    pub(in crate::worldgen) fn feature_tag_definitions(
+        &self,
+    ) -> Result<TagDefinitions, DecodeError> {
+        let mut definitions = self.placed_tag_definitions()?;
+        for (name, pack, json) in &self.feature_tag_layers {
+            // A file that does not decode still leaves its tag there, empty, for the tags naming
+            // it, as in `build_tags`; the load has already warned about it.
+            let _ = definitions.apply_json(name, pack, json);
+        }
+        Ok(definitions)
+    }
 }
 
 /// Raw structure, structure-set and template-pool resources.
@@ -25,11 +56,12 @@ type RegistryCache = BTreeMap<&'static str, (OnceLock<Option<RegistryNames>>, Re
 /// Seed-independent generation resources, loaded once and shared by every
 /// generator. Biome identities are indices into the sorted biome registry.
 pub struct GeneratorData {
-    pub(super) registry: &'static BlockRegistry,
+    pub(super) registry: BlockRegistry,
     pub(super) states: GenBlockStates,
     pub(super) integers: BTreeSet<(String, String)>,
     pub(super) noises: BTreeMap<String, String>,
     pub(super) densities: BTreeMap<String, String>,
+    tectonic_settings: TectonicWorldgenSettings,
     pub(super) rules: BTreeMap<String, String>,
     pub(super) settings: BTreeMap<String, String>,
     pub(super) presets: BTreeMap<String, String>,
@@ -49,6 +81,8 @@ pub struct GeneratorData {
     pub(super) biome_json: Vec<String>,
     pub(super) temperatures: Vec<BiomeTemperatureSettings>,
     pub(super) biome_carvers: Vec<Vec<Arc<WorldCarver>>>,
+    /// Per biome: whether its features place snow and ice (`freezes_top`).
+    freezes_top: OnceLock<Vec<bool>>,
     carvers: CarverCatalog,
     accepted_registries: OnceLock<RegistryCache>,
     decoded_structures: OnceLock<Option<super::super::structure::start::StructureRegistry>>,
@@ -90,6 +124,44 @@ type DecorationSlot =
 /// Biome sources whose decoration is kept: the three dimensions and a spare.
 const DECORATION_CACHE_LIMIT: usize = 4;
 type Bundle = BTreeMap<String, String>;
+
+/// Tectonic settings carried by a converted world pack's Horizon density
+/// functions. `None` keeps vanilla behavior when the pack has no value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TectonicWorldgenSettings {
+    /// Height offset from sea level at which cold biomes begin cooling.
+    pub snow_start_offset: Option<i32>,
+    /// Vertical offset applied to the vanilla ocean monument floor.
+    pub monument_offset: Option<i32>,
+}
+
+impl TectonicWorldgenSettings {
+    fn from_densities(densities: &Bundle, warnings: &mut Vec<String>) -> Self {
+        let read = |id: &str, warnings: &mut Vec<String>| {
+            let raw = densities.get(id)?;
+            let value = serde_json::from_str::<serde_json::Value>(raw).ok();
+            let integer = value.as_ref().and_then(|value| {
+                value.as_i64().or_else(|| {
+                    (value.get("type")?.as_str()? == "minecraft:constant")
+                        .then(|| value.get("argument")?.as_i64())
+                        .flatten()
+                })
+            });
+            let setting = integer.and_then(|value| i32::try_from(value).ok());
+            if setting.is_none() {
+                warnings.push(format!(
+                    "density function {id} is not an integer constant; its Tectonic setting is ignored"
+                ));
+            }
+            setting
+        };
+        Self {
+            snow_start_offset: read("horizon:tectonic/snow_start_offset", warnings),
+            monument_offset: read("horizon:tectonic/monument_offset", warnings),
+        }
+    }
+}
+
 /// The bundle `name` with the data packs' entries over it.
 fn read_bundle(
     dir: &Path,
@@ -100,6 +172,33 @@ fn read_bundle(
     let text =
         fs::read_to_string(&path).map_err(|e| resource(format!("{}: {e}", path.display())))?;
     Ok(overrides.apply(name, serde_json::from_str(&text)?))
+}
+/// Leaves out the content mods' density functions that the data packs broke, by hiding or replacing
+/// what they refer to. Every noise level decodes the whole registry, so one of them would stop a
+/// world that uses none. A pack's own broken file still stops it, as in vanilla.
+fn drop_broken_mod_densities(
+    overrides: &WorldgenOverrides,
+    noises: &Bundle,
+    densities: &mut Bundle,
+    warnings: &mut Vec<String>,
+) {
+    if !["noises", "densities"]
+        .iter()
+        .any(|bundle| overrides.changes(bundle))
+    {
+        return;
+    }
+    let packs: BTreeSet<&str> = overrides.entries("densities").map(|(id, _)| id).collect();
+    let mods = densities
+        .keys()
+        .map(String::as_str)
+        .filter(|id| !id.starts_with("minecraft:") && !packs.contains(id));
+    for (id, error) in DensityRegistry::undecodable(noises, densities, mods) {
+        densities.remove(&id);
+        warnings.push(format!(
+            "density function {id} is left out: a data pack changes what it needs: {error}"
+        ));
+    }
 }
 fn read_optional_bundle(
     dir: &Path,
@@ -112,11 +211,29 @@ fn read_optional_bundle(
         Ok(None)
     }
 }
+/// The biome JSON's `carvers` field as a slice of the original text, so
+/// decoding a biome's carvers need not build a value tree for the rest of
+/// the biome (its climate fields are already read separately). A missing
+/// or `null` field reads as `null`, exactly as indexing a parsed value
+/// and re-serialising it did.
+fn carvers_json(json: &str) -> Result<&str, GeneratorError> {
+    #[derive(serde::Deserialize)]
+    struct BiomeCarvers<'a> {
+        #[serde(borrow)]
+        carvers: Option<&'a serde_json::value::RawValue>,
+    }
+    Ok(serde_json::from_str::<BiomeCarvers<'_>>(json)?
+        .carvers
+        .map_or("null", |raw| raw.get()))
+}
 /// The tags of the bundle `name`, the data packs' tag files after the
 /// prepared ones. A tag naming what is not there fails on its own, as
 /// vanilla's TagLoader leaves it out. Without packs the prepared tags must
 /// all resolve; with them (a pack's tag can also break a prepared tag that
-/// includes it), each failed tag goes into `dropped` for the log.
+/// includes it), each failed tag goes into `dropped` for the log. A tag
+/// file that does not decode, prepared or from a pack, is likewise skipped
+/// into `dropped`, naming its source and tag, instead of aborting the
+/// build: one malformed file cannot stop the remaining ones loading.
 pub(super) fn build_tags(
     raw: &Bundle,
     overrides: &WorldgenOverrides,
@@ -125,18 +242,31 @@ pub(super) fn build_tags(
     known: impl Fn(&str) -> bool,
 ) -> Result<BTreeMap<String, Vec<String>>, GeneratorError> {
     let mut definitions = TagDefinitions::default();
-    for (name, json) in raw {
-        definitions.apply_json(name, "vanilla", json)?;
+    for (tag, json) in raw {
+        // A malformed prepared file is skipped, not fatal, as in vanilla's
+        // `TagLoader.load`. `apply_json` decodes before applying, so a
+        // codec-rejected file leaves at most the empty tag it created and
+        // a syntax-rejected one leaves none; the no-packs unresolved check
+        // below then only sees tags other prepared tags require.
+        if let Err(e) = definitions.apply_json(tag, "vanilla", json) {
+            dropped.push(format!("{name}: tag {tag} from vanilla skipped: {e}"));
+        }
     }
+    // A pack's filter may hide a tag that another one names, too.
+    let mut has_pack_layers = overrides.changes(name);
     for (id, pack, json) in overrides.tags(name) {
-        definitions
-            .apply_json(id, pack, json)
-            .map_err(|e| resource(format!("{pack}: tag {id}: {e}")))?;
+        has_pack_layers = true;
+        // A malformed layer is skipped, not fatal. `apply_json` decodes the
+        // file before applying it, so a skipped `replace` layer cannot
+        // clear entries earlier layers contributed.
+        if let Err(e) = definitions.apply_json(id, pack, json) {
+            dropped.push(format!("{name}: pack {pack} tag {id} skipped: {e}"));
+        }
     }
     let built = definitions
         .build(|id, _| known(id).then(|| id.to_owned()))
         .map_err(|e| resource(format!("tags: {e:?}")))?;
-    if overrides.tags(name).next().is_none() && !built.missing.is_empty() {
+    if !has_pack_layers && !built.missing.is_empty() {
         return Err(resource(format!(
             "unresolved tag entries in {:?}",
             built.missing.keys().collect::<Vec<_>>()
@@ -166,13 +296,13 @@ impl GeneratorData {
     /// `feature_tags`, `fluid_tags`, `state_providers` and the Java-exported
     /// block behavior files in `blocks/` (see `generator_blocks`). Integer block properties are derived from
     /// the registry: properties whose every value is a decimal integer.
-    pub fn load(dir: &Path, registry: &'static BlockRegistry) -> Result<Arc<Self>, GeneratorError> {
+    pub fn load(dir: &Path, registry: &BlockRegistry) -> Result<Arc<Self>, GeneratorError> {
         Self::load_with(dir, registry, &WorldgenOverrides::default())
     }
     /// `load` with a world's data packs over the bundles (see `overrides`).
     pub fn load_with(
         dir: &Path,
-        registry: &'static BlockRegistry,
+        registry: &BlockRegistry,
         ov: &WorldgenOverrides,
     ) -> Result<Arc<Self>, GeneratorError> {
         let mut warnings = Vec::new();
@@ -190,14 +320,7 @@ impl GeneratorData {
         )?;
         let fluid_tags = match read_optional_bundle(dir, ov, "fluid_tags")? {
             Some(raw) => build_tags(&raw, ov, "fluid_tags", &mut warnings, |id| {
-                matches!(
-                    id,
-                    "minecraft:water"
-                        | "minecraft:flowing_water"
-                        | "minecraft:lava"
-                        | "minecraft:flowing_lava"
-                        | "minecraft:empty"
-                )
+                crate::fluid::FluidKind::from_name(id).is_some()
             })?,
             None => BTreeMap::new(),
         };
@@ -210,11 +333,12 @@ impl GeneratorData {
         // threads of their own.
         let (ground_askers_tx, ground_askers_rx) = std::sync::mpsc::channel();
         let behaviours = loading({
+            let registry = registry.clone();
             let root = dir.parent().map(Path::to_owned);
             move || {
                 let behaviours = root
                     .filter(|root| root.join("block-behaviours.json").exists())
-                    .and_then(|root| crate::level::Behaviours::load(registry, &root).ok())
+                    .and_then(|root| crate::level::Behaviours::load(&registry, &root).ok())
                     .map(Arc::new);
                 let askers = behaviours
                     .as_deref()
@@ -224,24 +348,33 @@ impl GeneratorData {
                 behaviours
             }
         })?;
+        // The loading threads only read the block tags, so they share this
+        // one map instead of each deep-cloning it.
+        let shared_block_tags = Arc::new(block_tags);
         let blocks = loading({
-            let (dir, tags, fluids) = (dir.join("blocks"), block_tags.clone(), fluid_tags.clone());
+            let registry = registry.clone();
+            let (dir, tags, fluids) = (
+                dir.join("blocks"),
+                Arc::clone(&shared_block_tags),
+                fluid_tags.clone(),
+            );
             move || {
                 let askers = ground_askers_rx.recv().unwrap_or_default();
                 super::super::generator_blocks::BlockBehavior::load(
-                    &dir, registry, &tags, &fluids, askers,
+                    &dir, &registry, &tags, &fluids, askers,
                 )
             }
         })?;
         let structures = loading({
-            let (dir, tags, ov) = (dir.to_owned(), block_tags.clone(), ov.clone());
+            let registry = registry.clone();
+            let (dir, tags, ov) = (dir.to_owned(), Arc::clone(&shared_block_tags), ov.clone());
             move || -> Result<_, GeneratorError> {
                 let Ok(json) = fs::read_to_string(dir.join("blocks/structure-blocks.json")) else {
                     return Ok(None);
                 };
                 Ok(Some(Arc::new(
                     super::super::structure::StructureResources::new(
-                        registry,
+                        &registry,
                         super::super::structure::StateTransforms::from_json(&json, registry.len())?,
                         &dir.join("structure"),
                         read_optional_bundle(&dir, &ov, "processor_lists")?.unwrap_or_default(),
@@ -252,7 +385,7 @@ impl GeneratorData {
             }
         })?;
         let tag_set = |name: &str| -> Result<BTreeSet<&str>, GeneratorError> {
-            Ok(block_tags
+            Ok(shared_block_tags
                 .get(name)
                 .ok_or_else(|| resource(format!("missing block tag {name}")))?
                 .iter()
@@ -261,18 +394,30 @@ impl GeneratorData {
         };
         let motion = tag_set("minecraft:blocks_motion_in_heightmap")?;
         let no_leaves = tag_set("minecraft:blocks_motion_in_heightmap_no_leaves")?;
-        let states = (0..registry.len())
-            .map(|i| {
-                let state = registry.state(BlockStateId(i as u32)).unwrap();
-                GenBlockState {
-                    air: flags[i].0,
-                    air_block: state.name == "minecraft:air",
-                    fluid: flags[i].1,
-                    motion: motion.contains(state.name.as_str()),
-                    no_leaves: no_leaves.contains(state.name.as_str()),
-                }
-            })
-            .collect::<Vec<_>>();
+        // A block's states are consecutive entries sharing one name, and
+        // the three name answers below are pure functions of that name, so
+        // look each name up once rather than once per state (correct for
+        // any state order: a changed name always recomputes).
+        let mut states = Vec::with_capacity(registry.len());
+        let mut cached_name: Option<&str> = None;
+        let (mut cached_air, mut cached_motion, mut cached_no_leaves) = (false, false, false);
+        for i in 0..registry.len() {
+            let state = registry.state(BlockStateId(i as u32)).unwrap();
+            let name = state.name.as_str();
+            if cached_name != Some(name) {
+                cached_name = Some(name);
+                cached_air = name == "minecraft:air";
+                cached_motion = motion.contains(name);
+                cached_no_leaves = no_leaves.contains(name);
+            }
+            states.push(GenBlockState {
+                air: flags[i].0,
+                air_block: cached_air,
+                fluid: flags[i].1,
+                motion: cached_motion,
+                no_leaves: cached_no_leaves,
+            });
+        }
         let integers = super::super::block_feature::integer_properties(registry);
         let biomes = read_bundle(dir, ov, "biomes")?;
         let biome_tags = build_tags(
@@ -305,6 +450,7 @@ impl GeneratorData {
                     .or_insert(quantize_parameter_report(&fs::read_to_string(&path)?)?);
             }
         }
+        apply_multi_noise_parameter_lists(&mut presets, ov)?;
         let source_catalog =
             BiomeSourceCatalog::new(&biome_set, &biome_tags, &presets.keys().cloned().collect())?;
         let carvers = CarverCatalog::from_json(&read_bundle(dir, ov, "carvers")?)?;
@@ -318,18 +464,16 @@ impl GeneratorData {
         let mut biome_json = Vec::new();
         let mut temperatures = Vec::new();
         let mut biome_carvers = Vec::new();
-        for (name, json) in &biomes {
+        for (name, json) in biomes {
             biome_ids.insert(name.clone(), BiomeId(biome_names.len() as u32));
             biome_names.push(Arc::<str>::from(name.as_str()));
-            temperatures.push(BiomeTemperatureSettings::from_json(json)?);
-            let value: Value = serde_json::from_str(json)?;
-            let (set, dropped) =
-                carvers.decode_set_leaving_out(&value["carvers"].to_string(), &left_out)?;
+            temperatures.push(BiomeTemperatureSettings::from_json(&json)?);
+            let (set, dropped) = carvers.decode_set_leaving_out(carvers_json(&json)?, &left_out)?;
             warnings.extend(dropped.into_iter().map(|id| {
                 format!("biome {name}: carver {id} was left out of the mods' content, dropped")
             }));
             biome_carvers.push(set);
-            biome_json.push(json.clone());
+            biome_json.push(json);
         }
         let carving_blocks = CarvingBlocks::from_registry(
             registry,
@@ -343,15 +487,26 @@ impl GeneratorData {
             read_optional_bundle(dir, ov, "features")?,
             read_optional_bundle(dir, ov, "placed_features")?,
         ) {
-            (Some(features), Some(placed)) => Some(FeatureResources {
-                features,
-                placed,
-                feature_tags: read_optional_bundle(dir, ov, "feature_tags")?.unwrap_or_default(),
-                blocks: joined(blocks)?,
-                fluid_tags,
-                state_providers: read_optional_bundle(dir, ov, "state_providers")?
-                    .unwrap_or_default(),
-            }),
+            (Some(features), Some(placed)) => {
+                let mut feature_tag_layers = Vec::new();
+                for (id, pack, json) in ov.tags("feature_tags") {
+                    if let Err(e) = TagDefinitions::default().apply_json(id, pack, json) {
+                        warnings.push(format!("feature_tags: pack {pack} tag {id} skipped: {e}"));
+                    }
+                    feature_tag_layers.push((id.to_owned(), pack.to_owned(), json.to_owned()));
+                }
+                Some(FeatureResources {
+                    features,
+                    placed,
+                    feature_tags: read_optional_bundle(dir, ov, "feature_tags")?
+                        .unwrap_or_default(),
+                    feature_tag_layers,
+                    blocks: joined(blocks)?,
+                    fluid_tags,
+                    state_providers: read_optional_bundle(dir, ov, "state_providers")?
+                        .unwrap_or_default(),
+                })
+            }
             _ => None,
         };
         let structures = joined(structures)?;
@@ -368,18 +523,23 @@ impl GeneratorData {
             _ => None,
         };
         let behaviours = joined(behaviours);
+        let noises = read_bundle(dir, ov, "noises")?;
+        let mut densities = read_bundle(dir, ov, "densities")?;
+        drop_broken_mod_densities(ov, &noises, &mut densities, &mut warnings);
+        let tectonic_settings = TectonicWorldgenSettings::from_densities(&densities, &mut warnings);
         Ok(Arc::new(Self {
             behaviours,
             structure_resources,
             structures,
-            registry,
+            registry: registry.clone(),
             states: GenBlockStates(states.into()),
             integers,
-            noises: read_bundle(dir, ov, "noises")?,
-            densities: read_bundle(dir, ov, "densities")?,
+            noises,
+            densities,
+            tectonic_settings,
             rules: read_bundle(dir, ov, "rules")?,
             settings: read_bundle(dir, ov, "settings")?,
-            world_presets: read_bundle(dir, ov, "world_presets")?,
+            world_presets: read_bundle(dir, ov, overrides::WORLD_PRESETS)?,
             dimensions: ov.apply(overrides::DIMENSIONS, BTreeMap::new()),
             dimension_types: ov.apply(overrides::DIMENSION_TYPES, BTreeMap::new()),
             warnings,
@@ -391,11 +551,15 @@ impl GeneratorData {
             biome_json,
             temperatures,
             biome_carvers,
+            freezes_top: OnceLock::new(),
             carvers,
             accepted_registries: OnceLock::new(),
             decoded_structures: OnceLock::new(),
             carving_blocks,
-            block_tags,
+            // Both loading threads have been joined by here, so the shared
+            // map is unwrapped for free; a detached blocks thread (no
+            // feature bundles) still holding it falls back to a clone.
+            block_tags: Arc::try_unwrap(shared_block_tags).unwrap_or_else(|arc| (*arc).clone()),
             biome_tags,
             feature_resources,
             ring_cache: Mutex::new(Vec::new()),
@@ -436,6 +600,11 @@ impl GeneratorData {
         source_json: &str,
         source: &ResolvedBiomeSource,
     ) -> Result<Option<Arc<super::super::generator_decoration::Decoration>>, GeneratorError> {
+        // A configured mapper declares its possible additions when the level opens.
+        if matches!(source, ResolvedBiomeSource::Mapped(..)) {
+            return super::super::generator_decoration::Decoration::new(self, source)
+                .map(|decoration| decoration.map(Arc::new));
+        }
         let slot = {
             let mut cache = self.decorations.lock().unwrap_or_else(|e| e.into_inner());
             let slot = match cache.iter().position(|(k, _)| k == source_json) {
@@ -471,15 +640,20 @@ impl GeneratorData {
         )?;
         let source_json =
             preset_json["dimensions"][dimension]["generator"]["biome_source"].to_string();
-        let source = self
-            .source_catalog
-            .decode(&source_json)?
+        let definition = self.source_catalog.decode(&source_json)?;
+        if matches!(definition, BiomeSourceDefinition::Mapped(_)) {
+            return Ok(());
+        }
+        let source = definition
             .resolve(&self.presets, 0)
             .map_err(|e| resource(format!("biome source: {e}")))?;
         self.decoration_for(&source_json, &source).map(drop)
     }
-    pub fn registry(&self) -> &'static BlockRegistry {
-        self.registry
+    pub fn tectonic_settings(&self) -> TectonicWorldgenSettings {
+        self.tectonic_settings
+    }
+    pub fn registry(&self) -> &BlockRegistry {
+        &self.registry
     }
     /// What loading the data packs' entries left out (tags naming what is
     /// missing), for the log.
@@ -590,6 +764,70 @@ impl GeneratorData {
     pub fn biome_id(&self, name: &str) -> Option<BiomeId> {
         self.biome_ids.get(name).copied()
     }
+    /// Whether one of the biome's features is `minecraft:freeze_top_layer`, which lays the
+    /// snow a new chunk has. A pack's cold biome can go without it.
+    pub(super) fn freezes_top(&self, id: BiomeId) -> bool {
+        self.freezes_top
+            .get_or_init(|| self.biomes_freezing_top())
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+    fn biomes_freezing_top(&self) -> Vec<bool> {
+        const FREEZE: &str = "minecraft:freeze_top_layer";
+        let id = |name: &str| super::super::tags::identifier(name).ok();
+        let parse = |json: &str| serde_json::from_str::<Value>(json).ok();
+        let Some(resources) = &self.feature_resources else {
+            return Vec::new();
+        };
+        let placed: BTreeSet<&str> = resources
+            .placed
+            .iter()
+            .filter(|(_, json)| {
+                let feature = parse(json).map(|mut placed| placed["feature"].take());
+                let configured = match feature {
+                    Some(Value::String(name)) => id(&name)
+                        .and_then(|name| resources.features.get(&name))
+                        .and_then(|json| parse(json)),
+                    inline => inline,
+                };
+                configured
+                    .and_then(|feature| id(feature["type"].as_str()?))
+                    .is_some_and(|kind| kind == FREEZE)
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        let freezes = |name: &str| id(name).is_some_and(|name| placed.contains(name.as_str()));
+        // An unreadable tag stops the decoration with its own error.
+        let mut tags = TagDefinitions::default();
+        for (name, json) in &resources.feature_tags {
+            let _ = tags.apply_json(name, "vanilla", json);
+        }
+        let tags = tags
+            .build(|name, _| resources.placed.contains_key(name).then(|| name.to_owned()))
+            .map(|built| built.tags)
+            .unwrap_or_default();
+        let step_freezes = |step: &Value| match step {
+            Value::String(name) => match name.strip_prefix('#') {
+                Some(tag) => id(tag)
+                    .and_then(|tag| tags.get(&tag))
+                    .is_some_and(|names| names.iter().any(|name| freezes(name))),
+                None => freezes(name),
+            },
+            Value::Array(names) => names.iter().filter_map(Value::as_str).any(freezes),
+            _ => false,
+        };
+        self.biome_json
+            .iter()
+            .map(|json| {
+                parse(json).is_some_and(|biome| {
+                    biome["features"]
+                        .as_array()
+                        .is_some_and(|steps| steps.iter().any(step_freezes))
+                })
+            })
+            .collect()
+    }
     /// The biome's resource JSON (climate, effects such as water/sky/foliage
     /// colors, attributes, carvers and features).
     pub fn biome_json(&self, id: BiomeId) -> &str {
@@ -602,20 +840,35 @@ impl GeneratorData {
     /// state sets are bound once and shared: each binding held 5 MB of them.
     pub(in crate::worldgen) fn feature_block_bindings(
         &self,
-    ) -> Result<super::super::block_feature::FeatureBlockBindings<'static>, DecodeError> {
-        use super::super::block_feature::FeatureBlockBindings;
+    ) -> Result<super::super::block_feature::FeatureBlockBindings, DecodeError> {
+        use super::super::block_feature::{FeatureBlockBindings, MultifaceClasses};
         let bound = match self.bound_block_tags.get() {
             Some(bound) => bound.clone(),
             None => {
-                let bound = FeatureBlockBindings::bind_tags(self.registry, &self.block_tags)?;
+                let bound = FeatureBlockBindings::bind_tags(&self.registry, &self.block_tags)?;
                 self.bound_block_tags.get_or_init(|| bound).clone()
             }
         };
-        FeatureBlockBindings::with_bound_tags(self.registry, self.integers.clone(), bound)
+        let bindings =
+            FeatureBlockBindings::with_bound_tags(&self.registry, self.integers.clone(), bound)?;
+        // Class answers exist only where the block behaviours were loaded.
+        Ok(match &self.behaviours {
+            Some(behaviours) => bindings.with_multiface_classes(MultifaceClasses::new(behaviours)),
+            None => bindings,
+        })
     }
 }
 
 impl GeneratorData {
+    /// `dimension`'s level stem in world preset `preset`, null if the preset has none.
+    pub fn preset_stem(&self, preset: &str, dimension: &str) -> Result<Value, GeneratorError> {
+        let preset: Value = serde_json::from_str(
+            self.world_presets
+                .get(preset)
+                .ok_or_else(|| GeneratorError::Missing("world preset", preset.to_owned()))?,
+        )?;
+        Ok(preset["dimensions"][dimension].clone())
+    }
     /// The loaded worldgen registry's retained table, not files present in a resource pack.
     /// Lazily retain successful codec results. Raw bundles are resources, not registry entries.
     fn named_registry(&self, registry: &str) -> Option<&RegistryNames> {
@@ -678,7 +931,8 @@ impl GeneratorData {
     fn decode_rule_names(&self) -> Option<RegistryNames> {
         let densities = DensityRegistry::from_json(&self.noises, &self.densities).ok()?;
         let codec =
-            crate::registry::BlockStateJsonCodec::new(self.registry, self.integers.clone()).ok()?;
+            crate::registry::BlockStateJsonCodec::new(&self.registry, self.integers.clone())
+                .ok()?;
         let rules = MaterialRuleLibrary::from_json(
             &self.rules,
             &self.conditions,
@@ -831,5 +1085,206 @@ impl GeneratorData {
                 .get(tag)
                 .is_some_and(|members| members.iter().any(|member| member == id)),
         )
+    }
+
+    /// Ordered members of a biome tag retained by the generator, or `None` for another registry or
+    /// an unbound tag.
+    pub fn registry_tag_members(&self, registry: &str, tag: &str) -> Option<&[String]> {
+        if registry != "minecraft:worldgen/biome" {
+            return None;
+        }
+        self.biome_tags.get(tag).map(Vec::as_slice)
+    }
+}
+
+/// Apply `data/<ns>/worldgen/multi_noise_biome_source_parameter_list/<path>.json`
+/// records from selected packs (`MultiNoiseBiomeSourceParameterList.DIRECT_CODEC`),
+/// refusing unknown preset names.
+fn apply_multi_noise_parameter_lists(
+    presets: &mut BTreeMap<String, String>,
+    ov: &WorldgenOverrides,
+) -> Result<(), GeneratorError> {
+    let mut entries = ov
+        .entries(overrides::MULTI_NOISE_PARAMETER_LISTS)
+        .peekable();
+    if entries.peek().is_none() {
+        return Ok(());
+    }
+    let builtin_overworld = presets.get("minecraft:overworld").cloned();
+    let builtin_nether = presets.get("minecraft:nether").cloned();
+    for (id, json) in entries {
+        let value: Value = serde_json::from_str(json)
+            .map_err(|e| resource(format!("multi_noise_biome_source_parameter_list {id}: {e}")))?;
+        let raw_preset = value.get("preset").and_then(Value::as_str).ok_or_else(|| {
+            resource(format!(
+                "multi_noise_biome_source_parameter_list {id}: missing preset"
+            ))
+        })?;
+        let preset_id = super::super::density::identifier(raw_preset).map_err(|e| {
+            resource(format!(
+                "multi_noise_biome_source_parameter_list {id}: invalid preset {raw_preset}: {e}"
+            ))
+        })?;
+        let table = match preset_id.as_str() {
+            "minecraft:overworld" => builtin_overworld.as_deref(),
+            "minecraft:nether" => builtin_nether.as_deref(),
+            _ => {
+                return Err(resource(format!(
+                    "multi_noise_biome_source_parameter_list {id}: unknown preset: {preset_id}"
+                )));
+            }
+        }
+        .ok_or_else(|| {
+            resource(format!(
+                "multi_noise_biome_source_parameter_list {id}: missing built-in preset {preset_id}"
+            ))
+        })?;
+        presets.insert(id.to_owned(), table.to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod multi_noise_parameter_list_tests {
+    use super::*;
+
+    #[test]
+    fn pack_multi_noise_parameter_lists_resolve_and_swap_builtins() {
+        let mut presets = BTreeMap::from([
+            (
+                "minecraft:overworld".to_owned(),
+                "overworld-table".to_owned(),
+            ),
+            ("minecraft:nether".to_owned(), "nether-table".to_owned()),
+        ]);
+        let mut ov = WorldgenOverrides::default();
+        ov.set(
+            overrides::MULTI_NOISE_PARAMETER_LISTS,
+            "pack:custom",
+            r#"{"preset":"overworld"}"#.to_owned(),
+        );
+        ov.set(
+            overrides::MULTI_NOISE_PARAMETER_LISTS,
+            "minecraft:overworld",
+            r#"{"preset":"minecraft:nether"}"#.to_owned(),
+        );
+        ov.set(
+            overrides::MULTI_NOISE_PARAMETER_LISTS,
+            "minecraft:nether",
+            r#"{"preset":"minecraft:overworld"}"#.to_owned(),
+        );
+        apply_multi_noise_parameter_lists(&mut presets, &ov).unwrap();
+        assert_eq!(presets["pack:custom"], "overworld-table");
+        assert_eq!(presets["minecraft:overworld"], "nether-table");
+        assert_eq!(presets["minecraft:nether"], "overworld-table");
+    }
+
+    #[test]
+    fn unknown_multi_noise_parameter_list_preset_refuses_load() {
+        let mut presets = BTreeMap::from([
+            (
+                "minecraft:overworld".to_owned(),
+                "overworld-table".to_owned(),
+            ),
+            ("minecraft:nether".to_owned(), "nether-table".to_owned()),
+        ]);
+        let mut ov = WorldgenOverrides::default();
+        ov.set(
+            overrides::MULTI_NOISE_PARAMETER_LISTS,
+            "pack:bad",
+            r#"{"preset":"pack:unknown"}"#.to_owned(),
+        );
+        let err = apply_multi_noise_parameter_lists(&mut presets, &ov).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown preset: pack:unknown"),
+            "{err}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod broken_mod_density_tests {
+    use super::*;
+
+    /// A pack's filter takes a function that a mod's other functions need: those go too, so a world
+    /// that uses none of them still opens. The mod's other functions and a pack's own stay.
+    #[test]
+    fn a_filter_takes_the_mod_functions_that_need_what_it_hides() {
+        let bundle = |entries: &[(&str, &str)]| -> Bundle {
+            let entry = |(id, json): &(&str, &str)| ((*id).to_owned(), (*json).to_owned());
+            entries.iter().map(entry).collect()
+        };
+        let prepared = bundle(&[
+            ("minecraft:zero", "0.0"),
+            ("litho:a", "0.5"),
+            ("litho:b", r#"{"type":"minecraft:abs","input":"litho:a"}"#),
+            ("litho:c", r#"{"type":"minecraft:abs","input":"litho:b"}"#),
+            (
+                "litho:own",
+                r#"{"type":"minecraft:abs","input":"minecraft:zero"}"#,
+            ),
+        ]);
+        let filter = crate::pack_filter::PackFilter::from_meta(
+            "file/pack",
+            &serde_json::json!({"filter": {"block": [
+                {"namespace": "litho", "path": "worldgen/density_function/a\\.json"}
+            ]}}),
+        )
+        .unwrap();
+        let mut overrides = WorldgenOverrides::default();
+        overrides.hide_mod_terrain(&filter, "densities", prepared.keys());
+        let noises = Bundle::new();
+        let mut densities = overrides.apply("densities", prepared.clone());
+        assert!(DensityRegistry::from_json(&noises, &densities).is_err());
+
+        let mut warnings = Vec::new();
+        drop_broken_mod_densities(&overrides, &noises, &mut densities, &mut warnings);
+        assert_eq!(
+            densities.keys().collect::<Vec<_>>(),
+            ["litho:own", "minecraft:zero"]
+        );
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(DensityRegistry::from_json(&noises, &densities).is_ok());
+
+        // A pack's own function that names the hidden one is the pack's fault: the world says so.
+        overrides.set("densities", "pack:broken", r#""litho:a""#.into());
+        let mut densities = overrides.apply("densities", prepared);
+        drop_broken_mod_densities(&overrides, &noises, &mut densities, &mut Vec::new());
+        assert!(densities.contains_key("pack:broken"));
+    }
+}
+
+#[cfg(test)]
+mod tectonic_worldgen_settings_tests {
+    use super::*;
+
+    #[test]
+    fn reads_named_integer_constants_and_ignores_malformed_values() {
+        let densities = BTreeMap::from([
+            ("horizon:tectonic/snow_start_offset".into(), "128".into()),
+            (
+                "horizon:tectonic/monument_offset".into(),
+                r#"{"type":"minecraft:constant","argument":-30}"#.into(),
+            ),
+        ]);
+        let mut warnings = Vec::new();
+        assert_eq!(
+            TectonicWorldgenSettings::from_densities(&densities, &mut warnings),
+            TectonicWorldgenSettings {
+                snow_start_offset: Some(128),
+                monument_offset: Some(-30),
+            }
+        );
+        assert!(warnings.is_empty());
+
+        let malformed = BTreeMap::from([(
+            "horizon:tectonic/snow_start_offset".into(),
+            r#"{"type":"minecraft:add","argument1":1,"argument2":2}"#.into(),
+        )]);
+        assert_eq!(
+            TectonicWorldgenSettings::from_densities(&malformed, &mut warnings),
+            TectonicWorldgenSettings::default()
+        );
+        assert_eq!(warnings.len(), 1);
     }
 }

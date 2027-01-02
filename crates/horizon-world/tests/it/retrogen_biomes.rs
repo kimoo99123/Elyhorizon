@@ -39,6 +39,8 @@ fn candidates_precede_old_columns_and_errors_short_circuit() {
         "minecraft:lush_caves",
         "minecraft:dripstone_caves",
         "minecraft:deep_dark",
+        "minecraft:sulfur_caves",
+        "minecraft:ice_caves",
     ] {
         let mut resolver = RetrogenBiomeResolver::new(true, |_| Ok::<_, ()>(name));
         assert_eq!(
@@ -50,7 +52,7 @@ fn candidates_precede_old_columns_and_errors_short_circuit() {
             Ok(name)
         );
         assert_eq!(
-            resolver.sample([0, -1, 0], |_| None, |_| Ok("old")),
+            resolver.sample([0, -1, 0], |_| None::<&str>, |_| Ok("old")),
             Ok("old")
         );
     }
@@ -58,7 +60,7 @@ fn candidates_precede_old_columns_and_errors_short_circuit() {
     assert_eq!(
         normal.sample(
             [0, 0, 0],
-            |_| panic!("normal resolver must not inspect keys"),
+            |_| -> Option<&str> { panic!("normal resolver must not inspect keys") },
             |_| panic!("normal resolver must not read old columns")
         ),
         Ok("candidate")
@@ -85,7 +87,7 @@ fn upgrade_fill_preserves_columns_and_section_atomicity() {
                 Ok("minecraft:plains".to_owned())
             }
         },
-        |name| Some(name),
+        |name: &String| Some(name.clone()),
     );
     assert_eq!(result, Err(BiomeFillError::Resolve("failure")));
     for y in -16..-12 {
@@ -107,11 +109,40 @@ fn upgrade_fill_preserves_columns_and_section_atomicity() {
             -1,
             true,
             |_| Ok::<_, ()>("minecraft:lush_caves".to_owned()),
-            |name| Some(name),
+            |name: &String| Some(name.clone()),
         )
         .unwrap();
     assert_eq!(chunk.noise_biome([-4, -16, 8]), "minecraft:lush_caves");
     for section in 4..8 {
         assert_eq!(chunk.section(section), original.section(section));
     }
+}
+
+#[test]
+fn retrogen_round_trips_the_requested_generation_stages_and_bedrock_mask() {
+    use horizon_core::nbt::Tag;
+    use horizon_world::retrogen::BelowZeroRetrogen;
+    let tag = Tag::compound([
+        ("target_status", Tag::String("minecraft:full".into())),
+        (
+            "statuses_to_rerun",
+            Tag::List(vec![
+                Tag::String("minecraft:biomes".into()),
+                Tag::String("minecraft:light".into()),
+            ]),
+        ),
+        ("has_below_zero_retrogen", Tag::Byte(1)),
+        ("missing_bedrock", Tag::LongArray(vec![42])),
+    ]);
+    assert_eq!(BelowZeroRetrogen::from_nbt(&tag).unwrap().to_nbt(), tag);
+}
+
+#[test]
+fn raised_generation_floor_limits_the_end_of_the_noise_fill() {
+    let mut chunk = BiomeChunk::new(ChunkPos::new(0, 0), -64, 80, 0).unwrap();
+    chunk.fill(-47, -2, |_| Ok::<_, ()>(1)).unwrap();
+    assert_eq!(
+        [-16, -12, -8, -4, 0].map(|y| *chunk.noise_biome([0, y, 0])),
+        [0, 1, 1, 0, 0]
+    );
 }

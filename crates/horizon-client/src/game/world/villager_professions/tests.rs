@@ -390,14 +390,14 @@ fn wasm_profession(value: ProfessionDefinition, owner: &str) -> mod_api::ModEntr
             subscriptions=data(&subscriptions), declaration=data(&declaration), layout=*mod_api::wire::LAYOUT,
             sub_reply=(2048u64<<32)|subscriptions.len() as u64, length=declaration.len()), &[("VillagerProfessions", "register")])).unwrap();
     let manifest = horizon_mod_package::manifest::Manifest::parse(&format!("id = '{owner}'\nname = 'Wasm engineer'\nversion = '1.0.0'\napi = '0.2'\ncapabilities = ['registries']\n[wasm]\nsha512 = '{}'\ntoolchain = 'test'\nbuilt_with = 'test'\n", "a".repeat(128))).unwrap();
-    let mut loaded = horizon_mod_wasm::load(
+    let loaded = horizon_mod_wasm::load(
         &std,
         vec![horizon_mod_wasm::WasmPackage { manifest, module }],
     );
     assert!(loaded.refused.is_empty(), "{:?}", loaded.refused);
     loaded.initialize(&[]).unwrap();
-    assert_eq!(loaded.mods.len(), 1);
-    loaded.mods.remove(0)
+    assert_eq!(loaded.manifests().len(), 1);
+    loaded.into_mods().remove(0)
 }
 struct TradeFiles;
 #[mod_api::__subscriptions]
@@ -449,7 +449,7 @@ fn assert_engineer_acquisition(game: &mut Game<'_>) {
     assert_eq!(table.acquiring("test:assembler"), Some(15));
     assert_eq!(table.trade_key("test:engineer", 1), Some("test:engineer"));
     assert_eq!(table.trade_key("test:engineer", 2), None);
-    let registry = game.pack.assets.registry;
+    let registry = &game.pack.assets.registry;
     game.world
         .chunks
         .insert((0, 0), Arc::new(horizon_client::chunk::Chunk::empty(0, 0)));
@@ -464,9 +464,13 @@ fn assert_engineer_acquisition(game: &mut Game<'_>) {
         .set(1, 64, 0, registry.default_state("test:assembler").unwrap())
         .unwrap();
     let save_tables = horizon_client::save::SaveTables::new(&game.pack.assets);
-    let poi =
-        horizon_client::save::encode_poi(&game.world.chunks[&(0, 0)], &save_tables, Some(&table))
-            .unwrap();
+    let poi = horizon_client::save::encode_poi(
+        &game.world.chunks[&(0, 0)],
+        &save_tables,
+        Some(&table),
+        None,
+    )
+    .unwrap();
     let records = poi
         .tag
         .get("Sections")
@@ -610,7 +614,7 @@ fn villager_game_load_resolves_saved_names_for_both_species_without_reroll() {
                     &game.mobs[index],
                     [11, 12, 13, 14],
                     None,
-                    Some(game.pack.assets.registry),
+                    Some(&game.pack.assets.registry),
                     |_| None,
                 );
                 assert_eq!(
@@ -645,7 +649,7 @@ fn villager_game_missing_mod_keeps_both_species_unresolved_and_offers_untouched(
                     &saved_engineer(kind),
                     game.res.mob_types(),
                     999,
-                    Some(game.pack.assets.registry),
+                    Some(&game.pack.assets.registry),
                 )
                 .unwrap();
                 let mut world = game.mob_world_base(&[]);
@@ -702,7 +706,7 @@ fn villager_load_world_save_dir_preserves_custom_workstation() {
                 .get_or_init(|| Arc::new(horizon_client::save::SaveTables::new(&game.pack.assets)));
             let chunks = vec![game.world.chunks[&(0, 0)].clone()];
             game.save
-                .save(&chunks, game.pack.assets.registry, world_biomes!(game))
+                .save(&chunks, &game.pack.assets.registry, world_biomes!(game))
                 .unwrap();
             let mut region =
                 horizon_world::region::RegionFile::open(game.save.root.join("poi/r.0.0.mca"))
@@ -859,6 +863,174 @@ fn villager_registered_profession_keeps_a_guest_trade_screen_valid() {
                 );
             assert!(!game.lan_merchant_valid(&guest, id));
             assert!(game.lan_merchant_opaque(id));
+        },
+    );
+}
+
+/// `WorkAtPoi.start` on a never-traded villager: vanilla's `shouldRestock`
+/// asks `getOffers` (rolling the offers), then the new-day branch stamps
+/// `lastRestockGameTime` and `catchUpDemand` runs on the fresh offers —
+/// `2 - 0` missed restocks, each `updateDemand` taking demand from uses 0
+/// against `maxUses` 12 to -12 — while `restock` itself stays uncalled
+/// (nothing used yet), so the counter stays 0.
+#[test]
+#[ignore = "daily"]
+fn villager_work_restock_rolls_offers_and_catches_up_demand_for_a_never_traded_villager() {
+    fixture(
+        vec![ModEntry::new(
+            "engineer",
+            Box::new(Engineer {
+                valid: Arc::new(AtomicBool::new(true)),
+                key: "test:engineer",
+            }),
+        )]
+        .into(),
+        |game| {
+            let raw = Tag::compound([
+                ("id", Tag::String("minecraft:villager".into())),
+                (
+                    "Pos",
+                    Tag::List(vec![
+                        Tag::Double(0.5f64.to_bits()),
+                        Tag::Double(64.0f64.to_bits()),
+                        Tag::Double(0.5f64.to_bits()),
+                    ]),
+                ),
+                (
+                    "VillagerData",
+                    Tag::compound([
+                        ("profession", Tag::String("test:engineer".into())),
+                        ("type", Tag::String("minecraft:plains".into())),
+                        ("level", Tag::Int(1)),
+                    ]),
+                ),
+            ]);
+            let id = game.load_mob(raw, None).unwrap();
+            let index = game.mobs.iter().position(|mob| mob.id == id).unwrap();
+            assert!(
+                game.mobs[index]
+                    .extra
+                    .trade
+                    .as_ref()
+                    .is_none_or(|t| t.unset),
+                "never traded: no offers rolled yet"
+            );
+            game.world.game_time = 20000;
+            game.world.day_time = 2000;
+            game.merchant_restock_offers(id);
+            let trade = game.mobs[index].extra.trade.as_ref().unwrap();
+            assert!(!trade.unset);
+            assert_eq!(trade.offers.len(), 1);
+            assert_eq!(&*trade.offers[0].result.item, "minecraft:iron_ingot");
+            assert_eq!(trade.offers[0].base_cost_a.stack.count, 3);
+            assert_eq!(trade.offers[0].uses, 0);
+            assert_eq!(trade.offers[0].demand, -24);
+            assert_eq!(trade.last_restock, 20000);
+            assert_eq!(trade.check_day, 0);
+            assert_eq!(trade.restocks_today, 0);
+            // The same work tick does not catch up twice.
+            game.merchant_restock_offers(id);
+            let trade = game.mobs[index].extra.trade.as_ref().unwrap();
+            assert_eq!(trade.offers[0].demand, -24);
+            assert_eq!(trade.last_restock, 20000);
+            assert_eq!(trade.restocks_today, 0);
+        },
+    );
+}
+
+/// The `VillagerRestock` dispatch itself (not just the helper it calls):
+/// on a new day it rolls a never-traded villager's offers and catches up
+/// demand; when restocking is allowed but it is not a new day it rolls
+/// without catch-up; and when neither holds — an unrolled villager already
+/// at two restocks, as after a profession change — vanilla `shouldRestock`
+/// never asks for the offers, so they stay unrolled and only the check
+/// day is stamped.
+#[test]
+#[ignore = "daily"]
+fn villager_restock_dispatch_rolls_offers_only_when_should_restock_asks_for_them() {
+    fixture(
+        vec![ModEntry::new(
+            "engineer",
+            Box::new(Engineer {
+                valid: Arc::new(AtomicBool::new(true)),
+                key: "test:engineer",
+            }),
+        )]
+        .into(),
+        |game| {
+            let load = |game: &mut Game<'_>| {
+                let raw = Tag::compound([
+                    ("id", Tag::String("minecraft:villager".into())),
+                    (
+                        "Pos",
+                        Tag::List(vec![
+                            Tag::Double(0.5f64.to_bits()),
+                            Tag::Double(64.0f64.to_bits()),
+                            Tag::Double(0.5f64.to_bits()),
+                        ]),
+                    ),
+                    (
+                        "VillagerData",
+                        Tag::compound([
+                            ("profession", Tag::String("test:engineer".into())),
+                            ("type", Tag::String("minecraft:plains".into())),
+                            ("level", Tag::Int(1)),
+                        ]),
+                    ),
+                ]);
+                game.load_mob(raw, None).unwrap()
+            };
+            let dispatch = |game: &mut Game<'_>, mob: u32| {
+                let mut events = vec![horizon_client::mobs::MobEvent::VillagerRestock { mob }];
+                game.handle_mob_events_reusable(&mut events).unwrap();
+                assert!(events.is_empty(), "{events:?}");
+            };
+
+            // New day through the dispatch: rolled, demand caught up twice.
+            let id = load(game);
+            game.world.game_time = 20000;
+            game.world.day_time = 2000;
+            dispatch(game, id);
+            let index = game.mobs.iter().position(|m| m.id == id).unwrap();
+            let trade = game.mobs[index].extra.trade.as_ref().unwrap();
+            assert!(!trade.unset && trade.offers.len() == 1);
+            assert_eq!(trade.offers[0].demand, -24);
+            assert_eq!(trade.last_restock, 20000);
+            assert_eq!(trade.restocks_today, 0);
+
+            // Allowed but not a new day: rolled, no catch-up, no stamp move.
+            let id = load(game);
+            game.world.game_time = 6000;
+            game.world.day_time = 2000;
+            dispatch(game, id);
+            let index = game.mobs.iter().position(|m| m.id == id).unwrap();
+            let trade = game.mobs[index].extra.trade.as_ref().unwrap();
+            assert!(!trade.unset && trade.offers.len() == 1);
+            assert_eq!(trade.offers[0].demand, 0);
+            assert_eq!(trade.last_restock, 0);
+            assert_eq!(trade.restocks_today, 0);
+
+            // Neither allowed nor a new day: offers stay unrolled (xp kept),
+            // counters untouched, only the check day stamped.
+            let id = load(game);
+            let index = game.mobs.iter().position(|m| m.id == id).unwrap();
+            game.mobs[index].extra.trade = Some(Box::new(horizon_client::merchant::Trader {
+                xp: 20,
+                unset: true,
+                last_restock: 26000,
+                restocks_today: 2,
+                check_day: 0,
+                ..Default::default()
+            }));
+            game.world.game_time = 26000;
+            game.world.day_time = 26000;
+            dispatch(game, id);
+            let trade = game.mobs[index].extra.trade.as_ref().unwrap();
+            assert!(trade.unset && trade.offers.is_empty());
+            assert_eq!(trade.xp, 20);
+            assert_eq!(trade.last_restock, 26000);
+            assert_eq!(trade.restocks_today, 2);
+            assert_eq!(trade.check_day, 1);
         },
     );
 }

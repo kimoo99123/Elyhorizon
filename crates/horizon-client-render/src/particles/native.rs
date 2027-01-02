@@ -79,10 +79,10 @@ impl Debug for Provided {
     }
 }
 impl Provided {
-    pub(super) fn new(provider: Arc<dyn ParticleProvider>, frame: u32) -> Self {
+    pub(super) fn new(provider: Arc<dyn ParticleProvider>, frame: u32, data: [f32; 4]) -> Self {
         Self {
             provider,
-            state: [0.0; 4],
+            state: data.map(f64::from),
             frame,
         }
     }
@@ -164,22 +164,19 @@ pub(super) mod tests {
     pub(in crate::particles) struct Scene {
         world: World,
         facts: BlockFacts,
-        collision: BlockCollisionRegistry<'static>,
+        collision: BlockCollisionRegistry,
     }
     impl Scene {
         pub(in crate::particles) fn new() -> Self {
-            // Leaked: the collision registry borrows it for as long as the scene lives.
-            let registry: &'static BlockRegistry = Box::leak(Box::new(
-                BlockRegistry::from_nbt(&Tag::compound([
-                    ("DataVersion", Tag::Int(DATA_VERSION)),
-                    (
-                        "states",
-                        Tag::List(vec![Tag::String("minecraft:air".into())]),
-                    ),
-                    ("defaults", Tag::compound([("minecraft:air", Tag::Int(0))])),
-                ]))
-                .unwrap(),
-            ));
+            let registry = &BlockRegistry::from_nbt(&Tag::compound([
+                ("DataVersion", Tag::Int(DATA_VERSION)),
+                (
+                    "states",
+                    Tag::List(vec![Tag::String("minecraft:air".into())]),
+                ),
+                ("defaults", Tag::compound([("minecraft:air", Tag::Int(0))])),
+            ]))
+            .unwrap();
             let cached = CachedCollisionRegistry::from_nbt(
                 &Tag::compound([
                     ("DataVersion", Tag::Int(DATA_VERSION)),
@@ -195,10 +192,12 @@ pub(super) mod tests {
             .unwrap();
             let collision = BlockCollisionRegistry::new(std::sync::Arc::new(cached)).unwrap();
             let facts = BlockFacts {
-                states: vec![],
+                states: Default::default(),
+                contacts: Default::default(),
                 air: BlockStateId(0),
                 woods: HashMap::new(),
                 sign_texts: HashMap::new(),
+                experience: Default::default(),
             };
             Self {
                 world: World::new(BlockStateId(0), 0),

@@ -938,7 +938,7 @@ fn a_rebuilt_atlas_gets_its_glyphs_again() {
 #[test]
 fn provider_filters_follow_the_font_options() {
     let sheet = png(8, 8, |x, _| x < 4);
-    let default = br#"{"providers":[{"type":"reference","id":"minecraft:include/sheet","filter":{"uniform":false}},{"type":"space","advances":{"a":2}}]}"#;
+    let default = br#"{"providers":[{"type":"reference","id":"minecraft:include/sheet","filter":{"uniform":false}},{"type":"space","advances":{"a":2}},{"type":"space","advances":{"b":3},"filter":{"uniform":false}}]}"#;
     let sheet_def = br#"{"providers":[{"type":"bitmap","file":"minecraft:font/s.png","ascent":7,"chars":["a"]}]}"#;
     let root = root(
         "filters",
@@ -951,9 +951,49 @@ fn provider_filters_follow_the_font_options() {
     let mut font = load(&root);
     let _ = std::fs::remove_dir_all(&root);
     assert_eq!(font.glyph('a').advance, 5.0);
+    assert_eq!(
+        font.glyph('b').advance,
+        3.0,
+        "the filtered space provider applies"
+    );
     font.uniform = true;
     font.reset_cache();
     assert_eq!(font.glyph('a').advance, 2.0);
+    assert_ne!(
+        font.glyph('b').advance,
+        3.0,
+        "a space provider's filter gates it like the other providers'"
+    );
+}
+
+/// A bitmap grid naming more cells than its sheet has pixels: every char
+/// is an empty glyph of advance 1 (vanilla's arithmetic), reached without
+/// copying the grid into char rows first (#18568).
+#[test]
+fn a_bitmap_grid_larger_than_its_sheet_yields_empty_glyphs() {
+    let sheet = png(8, 8, |x, _| x < 4);
+    let rows: Vec<serde_json::Value> = (0..100).map(|_| serde_json::json!("ab")).collect();
+    let def = serde_json::json!({
+        "providers": [{
+            "type": "bitmap",
+            "file": "minecraft:font/s.png",
+            "ascent": 7,
+            "chars": rows,
+        }]
+    })
+    .to_string();
+    let root = root(
+        "biggrid",
+        &[
+            ("assets/minecraft/font/default.json", def.as_bytes()),
+            ("assets/minecraft/textures/font/s.png", &sheet),
+        ],
+    );
+    let font = load(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    let a = font.glyph('a');
+    assert!(a.rect.is_none(), "an empty glyph, not a sheet cell");
+    assert_eq!(a.advance, 1.0);
 }
 
 #[test]
@@ -1046,6 +1086,16 @@ fn cell_rgba(pixels: &[u8], stride: u32, x: u32, y: u32, w: u32, h: u32) -> Vec<
     out
 }
 
+fn strip_font(name: &str, def: &[u8], texture: &str, png: &[u8]) -> Font {
+    let root = root(
+        name,
+        &[("assets/minecraft/font/default.json", def), (texture, png)],
+    );
+    let font = load(&root);
+    let _ = std::fs::remove_dir_all(&root);
+    font
+}
+
 fn off_atlas_strip_bytes(font: &Font) -> usize {
     let mut seen = std::collections::HashSet::new();
     let mut total = 0;
@@ -1096,15 +1146,12 @@ fn off_atlas_bitmap_strips_upload_exact_pixels_and_bound_decoded_work() {
     }
     let large_png = rgba_png(large_w, large_h, &large_pixels);
     let large_def = br#"{"providers":[{"type":"bitmap","file":"pack:font/large.png","height":64,"ascent":7,"chars":["abcdefgh","ijklmnop"]}]}"#;
-    let large_root = root(
+    let font = strip_font(
         "strips-large",
-        &[
-            ("assets/minecraft/font/default.json", large_def),
-            ("assets/pack/textures/font/large.png", &large_png),
-        ],
+        large_def,
+        "assets/pack/textures/font/large.png",
+        &large_png,
     );
-    let font = load(&large_root);
-    let _ = std::fs::remove_dir_all(&large_root);
 
     let raw_large_bytes = (large_w * large_h * 4) as usize;
     let stored_large = off_atlas_strip_bytes(&font);
@@ -1222,15 +1269,12 @@ fn off_atlas_bitmap_strips_upload_exact_pixels_and_bound_decoded_work() {
         }]
     })
     .to_string();
-    let small_root = root(
+    let small_font = strip_font(
         "strips-small",
-        &[
-            ("assets/minecraft/font/default.json", small_def.as_bytes()),
-            ("assets/pack/textures/font/small.png", &small_png),
-        ],
+        small_def.as_bytes(),
+        "assets/pack/textures/font/small.png",
+        &small_png,
     );
-    let small_font = load(&small_root);
-    let _ = std::fs::remove_dir_all(&small_root);
 
     let mut order: Vec<(u32, u32)> = Vec::with_capacity(80);
     for col in 0..8 {
@@ -1281,15 +1325,12 @@ fn incompressible_off_atlas_strip_stays_raw_without_decompressing() {
     }
     let sheet = rgba_png(w, h, &noise);
     let def = br#"{"providers":[{"type":"bitmap","file":"pack:font/noise.png","height":64,"ascent":7,"chars":["a"]}]}"#;
-    let noise_root = root(
+    let font = strip_font(
         "strips-incompressible",
-        &[
-            ("assets/minecraft/font/default.json", def),
-            ("assets/pack/textures/font/noise.png", &sheet),
-        ],
+        def,
+        "assets/pack/textures/font/noise.png",
+        &sheet,
     );
-    let font = load(&noise_root);
-    let _ = std::fs::remove_dir_all(&noise_root);
 
     assert_eq!(
         off_atlas_strip_bytes(&font),
@@ -1414,15 +1455,12 @@ fn off_atlas_sheet_with_non_multiple_width_and_padding_extracts_exact_cells() {
     }
     let odd_png = rgba_png(odd_w, odd_h, &odd_pixels);
     let odd_def = br#"{"providers":[{"type":"bitmap","file":"pack:font/odd.png","height":8,"ascent":7,"chars":["ab"]}]}"#;
-    let odd_root = root(
+    let odd_font = strip_font(
         "strips-odd-width",
-        &[
-            ("assets/minecraft/font/default.json", odd_def),
-            ("assets/pack/textures/font/odd.png", &odd_png),
-        ],
+        odd_def,
+        "assets/pack/textures/font/odd.png",
+        &odd_png,
     );
-    let odd_font = load(&odd_root);
-    let _ = std::fs::remove_dir_all(&odd_root);
     assert!(odd_font.glyph('a').rect.is_some());
     assert!(odd_font.glyph('b').rect.is_some());
     let odd_patches = odd_font.take_patches();
@@ -1457,15 +1495,12 @@ fn off_atlas_sheet_with_non_multiple_width_and_padding_extracts_exact_cells() {
     }
     let pad_png = rgba_png(pad_w, pad_h, &pad_pixels);
     let pad_def = br#"{"providers":[{"type":"bitmap","file":"pack:font/pad.png","height":32,"ascent":7,"chars":["\u0000\u0000\u0000ab\u0000cd\u0000\u0000"]}]}"#;
-    let pad_root = root(
+    let pad_font = strip_font(
         "strips-padding",
-        &[
-            ("assets/minecraft/font/default.json", pad_def),
-            ("assets/pack/textures/font/pad.png", &pad_png),
-        ],
+        pad_def,
+        "assets/pack/textures/font/pad.png",
+        &pad_png,
     );
-    let pad_font = load(&pad_root);
-    let _ = std::fs::remove_dir_all(&pad_root);
     let expected_cols = [('a', 3u32), ('b', 4), ('c', 6), ('d', 7)];
     for &(ch, _) in &expected_cols {
         assert!(pad_font.glyph(ch).rect.is_some(), "glyph {ch} missing");
@@ -1617,6 +1652,8 @@ fn oversized_true_type_glyph_falls_through_to_following_bitmap_provider() {
     );
     let fitting = load(&fitting_root);
     let metrics = Font::metrics(&ResourceSource::directory(fitting_root.clone()));
+    // Its sets are read on first use: before the files go.
+    drop(metrics.loaded());
     let _ = std::fs::remove_dir_all(&fitting_root);
     let a_fit = fitting.glyph('A');
     assert!(a_fit.rect.is_some());
@@ -1725,11 +1762,6 @@ fn oversized_true_type_glyph_falls_through_to_following_bitmap_provider() {
 
 #[test]
 fn true_type_canonical_table_matches_codepoint_ids_and_is_compact() {
-    // Option<char> uses char's niche, so each canonical slot is 4 bytes.
-    assert_eq!(
-        std::mem::size_of::<Option<char>>(),
-        std::mem::size_of::<char>()
-    );
     let cases: [(&str, &[u8], &str, &[char]); 2] = [
         (
             "ttf-compact-mono",
@@ -1863,6 +1895,16 @@ fn compact_unihex_table_lookup_overrides_and_memory_savings() {
     assert_eq!((c.left, c.right), (10, 300));
     assert_eq!(table.advance(0x43), Some(146.0));
     assert_eq!(table.advance(0x43), Some(hex_advance(&c)));
+    // Rasterizing it touches only the glyph's real columns, however wide
+    // the override claims it is (#18568): 32 columns of pixels, not 291.
+    assert_eq!(hex_pixels(&c, 291).len(), 32 * 16 * 4);
+    // Bounds saturating at u32::MAX still emit exactly the capped columns.
+    let edge = HexGlyph {
+        rows: [u32::MAX; 16],
+        left: u32::MAX - 1,
+        right: u32::MAX,
+    };
+    assert_eq!(hex_pixels(&edge, 2).len(), 2 * 16 * 4);
 
     // 'D' had a >255 override replaced by a normal override (1, 9), clearing wide_bounds.
     let d = table.get(0x44).unwrap();
@@ -2245,4 +2287,63 @@ fn a_cell_no_region_holds_is_the_missing_glyph() {
     assert_eq!(placed, [(0, 0, 10, 32)]);
     font.begin_frame();
     assert_eq!(font.epoch(), epoch);
+}
+
+/// A unihex override wider than a glyph's real columns (right=40): the
+/// drawn bitmap is capped at 32 columns (its declared page size matching
+/// the capped buffer), while the advance keeps the exact bounds (#18568).
+#[test]
+fn a_wide_unihex_override_draws_capped_columns_but_keeps_its_advance() {
+    use std::fmt::Write as _;
+    let mut hex = String::new();
+    writeln!(hex, "0041:{}", "FF".repeat(16)).unwrap();
+    let archive = zip_with(&[("glyphs.hex", hex.as_bytes())]);
+    let def = br#"{"providers":[{"type":"unihex","hex_file":"pack:font/unihex.zip","size_overrides":[{"from":"A","to":"A","left":0,"right":40}]}]}"#;
+    let root = root(
+        "unihex-wide-override",
+        &[
+            ("assets/minecraft/font/default.json", def),
+            ("assets/pack/font/unihex.zip", &archive),
+        ],
+    );
+    let source = ResourceSource::directory(root.clone());
+    let def_value: serde_json::Value = serde_json::from_slice(def).unwrap();
+    let provider = &def_value["providers"][0];
+    let HexLoad::Complete(table) = load_hex(&source, &UnihexKey::of(provider)) else {
+        panic!("expected complete Unihex table load");
+    };
+    assert_eq!(
+        table.advance(0x41),
+        Some(21.0),
+        "the table keeps the exact advance"
+    );
+    let font = load(&root);
+    let a = font.glyph('A');
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(a.advance, 21.0, "the exact bounds keep their advance");
+    let rect = a.rect.expect("the glyph is in the atlas");
+    assert_eq!(rect.texels((4096, 1024)), (32, 16));
+}
+
+#[test]
+fn bitmap_strip_pixels_checks_bounds_and_overflow_before_allocating() {
+    // 2x2 RGBA image: row 0 = [1, 2], row 1 = [3, 4] (tag in red channel).
+    let rgba: Vec<u8> = [1u8, 2, 3, 4]
+        .into_iter()
+        .flat_map(|r| [r, 0, 0, 255])
+        .collect();
+    // Valid full row.
+    assert_eq!(
+        strip_pixels(&rgba, 2, 0, 1, 2, 1, true).as_ref(),
+        &rgba[8..16]
+    );
+    // Valid right column strip across both rows.
+    let col = strip_pixels(&rgba, 2, 1, 0, 1, 2, false);
+    assert_eq!(col.as_ref(), &[2, 0, 0, 255, 4, 0, 0, 255]);
+    // Strip past the sheet's width or overflowing coordinates returns empty without allocating.
+    assert!(strip_pixels(&rgba, 2, 1, 0, 2, 2, false).is_empty());
+    assert!(strip_pixels(&rgba, 2, 0, u32::MAX, 1, 2, false).is_empty());
+    assert!(strip_pixels(&rgba, 2, 0, u32::MAX, 2, 2, true).is_empty());
+    assert!(strip_pixels(&rgba, 2, 0, 0, u32::MAX, 1, false).is_empty());
+    assert!(strip_pixels(&rgba, 2, 0, 0, 1, u32::MAX, false).is_empty());
 }

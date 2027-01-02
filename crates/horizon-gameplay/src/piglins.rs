@@ -2,6 +2,7 @@
 //! bartering when the admiring is over, and the hand-over of currency.
 use crate::piglin_level::PiglinLevel;
 use horizon_client::{
+    entities::ItemEntity,
     first_person::SwingAnimation,
     items::ItemStack,
     mobs::{
@@ -12,6 +13,7 @@ use horizon_client::{
             set_slot_enchantments, stored_drop_chance,
         },
         piglin::{ADMIRE, eat, has_eaten_recently},
+        villager,
     },
 };
 use horizon_core::{geometry::Vec3, random::RandomSource};
@@ -26,11 +28,11 @@ pub fn item_in_tag<L: PiglinLevel + ?Sized>(l: &L, tag: &str, item: &str) -> boo
 pub fn piglin_loved<L: PiglinLevel + ?Sized>(l: &L, item: &str) -> bool {
     l.item_in_tag("minecraft:piglin_loved", item)
 }
-/// `ItemStack.has(DataComponents.BLOCKS_ATTACKS)` for an item id.
-pub fn item_blocks_attacks<L: PiglinLevel + ?Sized>(l: &L, item: &str) -> bool {
-    l.res_items()
-        .get(item)
-        .is_some_and(|i| i.blocks_attacks.is_some())
+/// `ItemStack.has(DataComponents.BLOCKS_ATTACKS)` for a stack: the stack's
+/// own component when it carries one (a `/item` patch on or off), else its
+/// item's.
+pub fn item_blocks_attacks<L: PiglinLevel + ?Sized>(l: &L, stack: &ItemStack) -> bool {
+    horizon_client::items::BlocksAttacks::of_stack(stack, l.res_items().get(&stack.item)).is_some()
 }
 /// `PiglinAi.isLovedItem` or a preferred weapon (`Piglin.canReplaceCurrentItem`).
 pub fn piglin_wanted<L: PiglinLevel + ?Sized>(l: &L, m: &Mob, item: &str) -> bool {
@@ -87,11 +89,9 @@ pub fn piglin_can_replace<L: PiglinLevel + ?Sized>(
 }
 /// `SimpleContainer.canAddItem` on the piglin's eight slots.
 pub fn piglin_can_add<L: PiglinLevel + ?Sized>(l: &L, m: &Mob, stack: &ItemStack) -> bool {
-    m.extra.inventory.len() < 8
-        || m.extra
-            .inventory
-            .iter()
-            .any(|s| s.same_item_same_components(stack) && s.count < l.piglin_max_stack(&s.item))
+    let max = l.piglin_max_stack(&stack.item);
+    let slots = villager::inventory_size(Species::Piglin);
+    villager::container_can_add(&m.extra.inventory, stack, max, slots)
 }
 pub fn piglin_max_stack<L: PiglinLevel + ?Sized>(l: &L, item: &str) -> u32 {
     l.world_items().get(item).map_or(64, |i| i.max_stack)
@@ -165,28 +165,14 @@ pub fn piglin_equip<L: PiglinLevel + ?Sized>(l: &mut L, index: usize, stack: &It
 }
 /// `PiglinAi.putInInventory`: what does not fit is thrown at a random
 /// spot nearby.
-pub fn piglin_stash<L: PiglinLevel + ?Sized>(l: &mut L, index: usize, mut stack: ItemStack) {
+pub fn piglin_stash<L: PiglinLevel + ?Sized>(l: &mut L, index: usize, stack: ItemStack) {
     let max = l.piglin_max_stack(&stack.item);
     let p = l.parts();
     let m = &mut p.mobs[index];
-    for s in &mut m.extra.inventory {
-        if stack.count > 0 && s.same_item_same_components(&stack) && s.count < max {
-            let n = (max - s.count).min(stack.count);
-            s.count += n;
-            stack.count -= n;
-        }
-    }
-    while stack.count > 0 && m.extra.inventory.len() < 8 {
-        let n = stack.count.min(max);
-        m.extra.inventory.push(ItemStack {
-            count: n,
-            ..stack.clone()
-        });
-        stack.count -= n;
-    }
-    if stack.count == 0 {
+    let slots = villager::inventory_size(Species::Piglin);
+    let Some(stack) = villager::add_to_container(&mut m.extra.inventory, stack, max, slots) else {
         return;
-    }
+    };
     let r = &mut p.world.random;
     let to = [
         m.position.x + f64::from(r.next_float() * 8.0 - 4.0),
@@ -228,7 +214,10 @@ pub fn piglin_throw<L: PiglinLevel + ?Sized>(
         d[1] / len * VELOCITY,
         d[2] / len * VELOCITY,
     ];
-    l.spawn_item(stack, from, v, 10);
+    let id = m.id;
+    // BehaviorUtils.throwItem: ItemEntity.setThrower(the piglin), saved as Thrower.
+    let thrower = Some(l.mob_uuid(id));
+    l.spawn_item(stack, from, v, 10, thrower);
 }
 /// Piglins notice wanted items on the ground within 9 blocks (`PiglinAi.wantsToPickup`:
 /// gold and other loved items, nuggets, food, gear), walk to them and
@@ -241,6 +230,11 @@ pub fn piglin_pickups<L: PiglinLevel + ?Sized>(l: &mut L) {
     for i in 0..l.mobs().len() {
         let p = l.parts();
         let m = &p.mobs[i];
+        // This pass runs after travel even on a paused or DAB-skipped tick.
+        // `Mob.aiStep`'s looting runs on every ticked tick, with or without a
+        // brain turn (NoAI included); only sensing an item and counting
+        // admiration down from a sighting need the brain turn.
+        let brain_turn = m.extra.piglin.brain_tick == m.age;
         if m.species() != Species::Piglin || !m.alive() || !p.ticked.contains(&m.id) {
             continue;
         }
@@ -271,29 +265,43 @@ pub fn piglin_pickups<L: PiglinLevel + ?Sized>(l: &mut L) {
             .map(|(j, _)| j);
         // NearestItemSensor: the nearest wanted item within 32 that the piglin
         // sees (eye to eye); GoToWantedItem then walks to it within 9 blocks.
-        let w = l.mob_world();
-        let eye = Vec3::new(pos.x, m.eye_y(), pos.z);
-        let nearest = dropped
-            .iter()
-            .enumerate()
-            .map(|(j, e)| (j, e.position.distance_squared(pos)))
-            .filter(|(_, d)| *d < 32.0 * 32.0)
-            .filter(|&(j, _)| l.piglin_wants(m, &dropped[j].stack))
-            .filter(|&(j, _)| {
-                // ItemEntity's eye height is 0.2125.
-                // Pass the piglin's feet Y so `CollisionContext.of(piglin)` treats
-                // scaffolding occupied by the piglin as open rather than its stable top slab.
-                // Position-only context is sufficient because piglins never hold scaffolding.
-                let e = &dropped[j];
-                let at = Vec3::new(e.position.x, e.position.y + 0.2125, e.position.z);
-                w.line_of_sight_for(Some(pos.y), eye, at)
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-        let loved = nearest.is_some_and(|(j, _)| l.piglin_loved(&dropped[j].stack.item));
-        l.admire_seen_item(i, nearest.map(|(_, d)| d), loved);
+        // That sensing is the brain's, so it needs a brain turn; the pickup
+        // above it (`Mob.aiStep`, and `PiglinAi.pickUpItem`'s admiration) does not.
+        let nearest = if brain_turn {
+            let w = l.mob_world();
+            let eye = Vec3::new(pos.x, m.eye_y(), pos.z);
+            dropped
+                .iter()
+                .enumerate()
+                .map(|(j, e)| (j, e.position.distance_squared(pos)))
+                .filter(|(_, d)| *d < 32.0 * 32.0)
+                .filter(|&(j, _)| l.piglin_wants(m, &dropped[j].stack))
+                .filter(|&(j, _)| {
+                    // ItemEntity's eye height is 0.2125.
+                    // Pass the piglin's feet Y so `CollisionContext.of(piglin)` treats
+                    // scaffolding occupied by the piglin as open rather than its stable top slab.
+                    // Position-only context is sufficient because piglins never hold scaffolding.
+                    let e = &dropped[j];
+                    let at = Vec3::new(
+                        e.position.x,
+                        e.position.y + ItemEntity::EYE_HEIGHT,
+                        e.position.z,
+                    );
+                    w.line_of_sight_for(Some(pos.y), eye, at)
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+        } else {
+            None
+        };
+        if brain_turn {
+            let loved = nearest.is_some_and(|(j, _)| l.piglin_loved(&dropped[j].stack.item));
+            l.admire_seen_item(i, nearest.map(|(_, d)| d), loved);
+        }
         let target = in_reach.or_else(|| nearest.filter(|(_, d)| *d <= 81.0).map(|(j, _)| j));
         let Some(j) = target else {
-            l.parts().mobs[i].extra.point = None;
+            if brain_turn {
+                l.parts().mobs[i].extra.point = None;
+            }
             continue;
         };
         let p = l.parts();
@@ -305,20 +313,24 @@ pub fn piglin_pickups<L: PiglinLevel + ?Sized>(l: &mut L) {
         // Nuggets come whole, anything else one at a time.
         let (taken_item, id) = (e.clone(), p.mobs[i].id);
         let item = e.stack.item.clone();
-        l.take(id, taken_item.clone());
+        let nuggets = &*item == "minecraft:gold_nugget";
+        let amount = if nuggets { e.stack.count } else { 1 };
+        l.take(id, amount, taken_item.clone());
         // LivingEntity.onItemPickup, before PiglinAi.pickUpItem splits the stack.
         l.on_item_pickup(i, &taken_item);
-        let stack = if &*item == "minecraft:gold_nugget" {
+        let stack = if nuggets {
             l.discard_item(j).stack
         } else {
             let e = &mut l.parts().dropped[j];
             e.stack.count -= 1;
-            let one = ItemStack {
+            let mut one = ItemStack {
                 count: 1,
                 ..e.stack.clone()
             };
             if e.stack.count == 0 {
                 l.discard_item(j);
+            } else {
+                l.rekey_copied_stack(&mut one);
             }
             one
         };
@@ -406,12 +418,13 @@ pub fn finish_admiring<L: PiglinLevel + ?Sized>(l: &mut L, mob: u32) {
         return;
     };
     let barter = !std::mem::take(&mut l.parts().mobs[i].extra.piglin.hit_stop);
-    if let Some(item) = l.mobs()[i].extra.off_hand_id()
-        && l.item_blocks_attacks(item)
-    {
+    // StopHoldingItemIfNoLongerAdmiring: the off-hand stack's own components
+    // decide, so a patched-on blocks_attacks keeps the piglin holding it.
+    let off_hand = item_stack(&l.mobs()[i], OFFHAND);
+    if off_hand.as_ref().is_some_and(|s| l.item_blocks_attacks(s)) {
         return;
     }
-    let Some(stack) = item_stack(&l.mobs()[i], OFFHAND) else {
+    let Some(stack) = off_hand else {
         return;
     };
     let m = &mut l.parts().mobs[i];

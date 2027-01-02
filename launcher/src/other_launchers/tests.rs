@@ -215,7 +215,7 @@ fn a_profile_naming_a_folder_that_is_no_game_folder_is_left_out() {
     let _ = fs::remove_dir_all(&base);
 }
 
-/// A game folder that holds the new instance's folder (a profile naming the folder Horizon keeps
+/// A game folder that holds the new instance's folder (a profile naming the folder KNG Client keeps
 /// its instances in) copies everything but that: copying it would never end.
 #[test]
 fn copying_leaves_out_the_folder_it_copies_into() {
@@ -223,15 +223,7 @@ fn copying_leaves_out_the_folder_it_copies_into() {
     let game = root.join("game");
     write(&game.join("saves/World/level.dat"), "level");
     let to = game.join("horizon/instances/new");
-    let found = Found {
-        launcher: OFFICIAL,
-        name: "x".into(),
-        minecraft: Some("1.21.1".into()),
-        loader: None,
-        game: game.clone(),
-        shared: false,
-    };
-    copy_game(&found, &to).unwrap();
+    copy_game(&source(&game), &to).unwrap();
     assert!(to.join("saves/World/level.dat").is_file());
     assert!(!to.join("horizon").exists());
     let _ = fs::remove_dir_all(&root);

@@ -80,8 +80,7 @@ cargo test --locked -p horizon-mod-vocab --lib existing_fieldless_enum_layouts_m
 ```
 
 Omit `--check` only to regenerate the ordinary Rust file from the frozen pins.
-CI runs this discovery/generated-file check and the Rust test in the existing
-wasm-mods fixture job. These verify the 148 pins and same-source HookId guard,
+Run this discovery/generated-file check and the Rust test with the wasm fixture. These verify the 148 pins and same-source HookId guard,
 not the capture producer's compiler invocation. Expansion alone supplies no rlib;
 the fixture does not add an extra library build solely for a producer check.
 Producer invocation on a new source revision requires matching compiled artifacts
@@ -113,3 +112,29 @@ break with the host call that takes it. `explosion_interactions_cross_in_vanilla
 checks their literal bytes. The pin records the five-variant contract,
 independently mixing the literal variant names with the original FNV layout
 algorithm; the captured hash remains in `baseline_hash`.
+
+## Intentional command-argument-kind contract change
+
+`Quotable` takes ordinal 2 and issue horizon-rust/horizon#22691 appends `CommandArgumentKind::Id`
+at ordinal 3; `Word` (0) and `Greedy` (1) retain their ordinals.
+`command_argument_kind_contract_keeps_existing_tags_and_adds_id_at_three` checks their literal
+bytes. The pin records the four-variant contract, independently mixing the literal variant names
+with the original FNV layout algorithm; the captured hash remains in `baseline_hash`.
+
+## Intentional visual-block-shape contract change
+
+Issue horizon-rust/horizon#22357 adds `BlockShapeKind::Visual` at ordinal 2 (`Outline` 0,
+`Collision` 1 remain unchanged) and `ClipBlock::Visual` at ordinal 2 (`Collider` 0,
+`Outline` 1 remain unchanged). `visual_shape_enums_keep_existing_tags_and_add_visual_at_two`
+checks their literal bytes. Both pins record their three-variant contracts,
+independently mixing the literal variant names with the original FNV layout
+algorithm; their captured hashes remain in `baseline_hash`.
+
+## Intentional package-side contract change
+
+Issue horizon-rust/horizon#31922 appends `Side::BothOptional` at ordinal 3; `Client` (0),
+`Both` (1) and `Server` (2) retain their ordinals. The variant is marked `#[wire(since = 9)]`,
+so mods built with earlier revisions keep the three-variant layout.
+`package_side_contract_keeps_existing_tags_and_adds_both_optional_at_three` checks the literal
+bytes. The pin records the four-variant contract, independently mixing the literal variant
+names with the original FNV layout algorithm; the captured hash remains in `baseline_hash`.

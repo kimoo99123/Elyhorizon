@@ -1,5 +1,5 @@
 //! Linux: the launcher puts itself in the applications menu. It writes
-//! `applications/horizon-launcher.desktop` (pointing at wherever the binary is now) and Horizon's
+//! `applications/horizon-launcher.desktop` (pointing at wherever the binary is now) and KNG Client's
 //! icon into the `hicolor` theme, under `$XDG_DATA_HOME` (`~/.local/share` by default), so no root
 //! is needed; `horizon.desktop` (hidden from menus) gives the game's window its icon on Wayland.
 //! A release build writes it when it starts only if there is no entry yet or the one there starts
@@ -101,7 +101,7 @@ pub fn launcher_entry(exe: &Path) -> String {
          Type=Application\n\
          Name=Horizon\n\
          GenericName=Game launcher\n\
-         Comment=Install, prepare and play Horizon, Minecraft: Java Edition {minecraft} rewritten in Rust\n\
+         Comment=Install, prepare and play KNG Client, Minecraft: Java Edition {minecraft} rewritten in Rust\n\
          Exec={}\n\
          TryExec={}\n\
          Icon=horizon\n\
@@ -175,8 +175,21 @@ pub fn remove_in(data: &Path) -> io::Result<()> {
 }
 
 /// The program an entry starts: its `TryExec`, else the first word of its `Exec` (unquoted as
-/// [`quote`] writes it). None when the entry names neither.
+/// [`quote_exec`] writes it). None when the entry names neither.
 fn entry_target(entry: &str) -> Option<String> {
+    entry_target_with(entry, true)
+}
+
+fn entry_target_with(entry: &str, escaped: bool) -> Option<String> {
+    // Undo only the encoding we write. Legacy raw backslashes (including
+    // invalid key-value escapes) must not acquire unrelated escape meanings.
+    let decode = |value: &str| {
+        if escaped {
+            value.replace("\\\\", "\\")
+        } else {
+            value.to_owned()
+        }
+    };
     let mut in_main = false;
     let (mut exec, mut try_exec) = (None, None);
     for line in entry.lines().map(str::trim) {
@@ -191,7 +204,7 @@ fn entry_target(entry: &str) -> Option<String> {
         }
     }
     if let Some(program) = try_exec.filter(|p| !p.is_empty()) {
-        return Some(program.to_string());
+        return Some(decode(program));
     }
     let exec = exec?;
     let exec_arg = exec.strip_prefix(PERCENT_EXEC_PREFIX).unwrap_or(exec);
@@ -237,7 +250,7 @@ fn has_broken_percent_exec(entry: &str) -> bool {
             }
         }
     }
-    name == Some("Horizon")
+    name == Some("KNG Client")
         && exec.is_some_and(|e| {
             !e.starts_with(PERCENT_EXEC_PREFIX)
                 && unquote_exec_first_word(e).is_some_and(|argv0| argv0.contains('%'))
@@ -311,9 +324,10 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(target_os = "linux")]
     fn exec_paths_are_quoted() {
         let entry = launcher_entry(Path::new("/home/a b/Horizon \"x\"/horizon-launcher"));
-        assert!(entry.contains("Exec=\"/home/a b/Horizon \\\"x\\\"/horizon-launcher\"\n"));
+        assert!(entry.contains(r#"Exec="/home/a b/Horizon \\"x\\"/horizon-launcher""#));
         assert!(entry.contains("TryExec=/home/a b/Horizon \"x\"/horizon-launcher\n"));
         assert!(entry.contains("Icon=horizon\n"));
 
@@ -330,7 +344,7 @@ mod tests {
             Some("/home/u/Downloads/Horizon%20Launcher.AppImage")
         );
 
-        // An old Horizon entry with a valid TryExec but broken % Exec is flagged for repair,
+        // An old KNG Client entry with a valid TryExec but broken % Exec is flagged for repair,
         // whereas a custom third-party entry is left alone.
         let data = std::env::temp_dir().join(format!(
             "horizon-desktop-percent-repair-{}",

@@ -14,33 +14,52 @@ use horizon_protocol::{
 use std::{borrow::Cow, sync::Arc};
 
 impl Hub {
+    /// Chunk `key` of the level in place as player `g` was sent it: with a chunk alias the copy
+    /// nearest the player's view, which is where their view and sent chunks are kept. A change is
+    /// logged where it was made, a stored position or any alias of it.
+    fn held_key(&self, g: &Guest, key: (i32, i32)) -> (i32, i32) {
+        if !self.level_alias.is_some() {
+            return key;
+        }
+        let middle = |c: i32| c * 16 + 8;
+        let (vx, vz) = g.view_chunk();
+        let near = [f64::from(middle(vx)), f64::from(middle(vz))];
+        let (x, z) = self
+            .level_alias
+            .nearest_block(middle(key.0), middle(key.1), &[near]);
+        (x >> 4, z >> 4)
+    }
+
     /// The players sent chunk `key` of the level in place: those in it (None), and those whose
-    /// client views it, with the level to wrap with. The chunks each was sent come with it.
+    /// client views it, with the level to wrap with. The key each holds it by ([`Self::held_key`])
+    /// and the chunks each was sent come with it.
     fn chunk_holders(
         &self,
         key: (i32, i32),
-    ) -> Vec<(
-        usize,
-        Option<Level>,
-        &crate::fast_hash::FxHashSet<(i32, i32)>,
-    )> {
+    ) -> impl Iterator<
+        Item = (
+            usize,
+            Option<Level>,
+            (i32, i32),
+            &crate::fast_hash::FxHashSet<(i32, i32)>,
+        ),
+    > {
         let viewed = self.viewed.active();
-        (0..self.guests.len())
-            .filter_map(|i| {
-                let g = &self.guests[i];
-                if self.watches(g) {
-                    g.sent_chunks
-                        .contains(&key)
-                        .then_some((i, None, &g.sent_chunks))
-                } else if viewed {
-                    self.view_here(g)
-                        .filter(|v| v.sent.contains(&key))
-                        .map(|v| (i, Some(v.level), &v.sent))
-                } else {
-                    None
-                }
-            })
-            .collect()
+        (0..self.guests.len()).filter_map(move |i| {
+            let g = &self.guests[i];
+            if self.watches(g) {
+                let held = self.held_key(g, key);
+                g.sent_chunks
+                    .contains(&held)
+                    .then_some((i, None, held, &g.sent_chunks))
+            } else if viewed {
+                self.view_here(g)
+                    .filter(|v| v.sent.contains(&key))
+                    .map(|v| (i, Some(v.level), key, &v.sent))
+            } else {
+                None
+            }
+        })
     }
 
     /// `body`, a play clientbound packet, to each of `holders`.
@@ -77,18 +96,19 @@ impl Hub {
         let mut changes: Vec<_> = log.drain().collect();
         // One entry per column, so the order is the columns'.
         changes.sort_unstable_by_key(|&(column, _)| column);
+        let mut viewers = Vec::new();
         for ((x, z), sections) in changes {
             if let Some(far) = self.far.as_mut() {
                 far.changed(x, z);
             }
-            let viewers: Vec<(usize, Option<Level>)> = self
-                .chunk_holders((x, z))
-                .into_iter()
-                .filter(|(_, _, sent)| {
-                    (-1..=1).any(|dz| (-1..=1).any(|dx| !sent.contains(&(x + dx, z + dz))))
-                })
-                .map(|(i, level, _)| (i, level))
-                .collect();
+            viewers.clear();
+            viewers.extend(
+                self.chunk_holders((x, z))
+                    .filter(|(_, _, (x, z), sent)| {
+                        (-1..=1).any(|dz| (-1..=1).any(|dx| !sent.contains(&(x + dx, z + dz))))
+                    })
+                    .map(|(i, level, ..)| (i, level)),
+            );
             if viewers.is_empty() {
                 continue;
             }
@@ -105,7 +125,7 @@ impl Hub {
         let has_views = self.has_terrain_views();
         // The states this tick's writes replaced: what a protected view's neighbours showed before.
         // The writes held back for the next pass keep theirs for it.
-        let previous = if self.terrain.is_some() {
+        let previous = if self.terrain_active() {
             let taken = world.block_previous.take().unwrap_or_default();
             world.block_previous = Some(
                 world
@@ -135,13 +155,14 @@ impl Hub {
                 !self.terrain_protected(g.conn, &g.dimension)
                     && self.here(g)
                     && g.address == crate::lan::conn::MEMORY_ADDRESS
-                    && !g.sent_chunks.contains(key)
+                    && self.singleplayer_owner == Some(g.uuid)
+                    && !g.sent_chunks.contains(&self.held_key(g, *key))
             };
             for key in &bulk {
                 if let Some(chunk) = world.chunks.get(key)
-                    && self.guests.iter().any(|g| unsent(g, key))
+                    && let Some(owner) = self.guests.iter().find(|g| unsent(g, key))
                 {
-                    crate::lan::handoff::changed(chunk);
+                    crate::lan::handoff::changed(owner.dimension, chunk);
                 }
             }
             let recording = self.recording();
@@ -149,14 +170,16 @@ impl Hub {
                 .iter()
                 .filter_map(|k| world.chunks.get(k).map(|c| &**c))
                 .collect();
-            self.encoder.set_retain_wire(self.guests.len() > 1);
+            self.update_retention();
             self.encoder.warm(&columns);
-            for chunk in columns {
+            let mut holders = Vec::new();
+            for &chunk in &columns {
                 let key = (chunk.x, chunk.z);
                 if let Some(far) = self.far.as_mut() {
                     far.changed(key.0, key.1);
                 }
-                let holders = self.holders(key);
+                holders.clear();
+                holders.extend(self.holders(key));
                 if holders.is_empty() {
                     continue;
                 }
@@ -190,7 +213,7 @@ impl Hub {
                     }
                 }
             }
-            self.encoder.clear_batch_wire();
+            self.encoder.clear_batch_wire(&columns);
         }
         let mut refresh: crate::fast_hash::FxHashSet<_> = if has_views {
             bulk.iter()
@@ -226,7 +249,8 @@ impl Hub {
         // Each changed block can change the exposure of its six neighbours, including across a
         // chunk border. The ordinary view receives only the original log.
         let mut extra = std::collections::BTreeMap::<_, Vec<_>>::new();
-        if let Some(views) = self.terrain.as_ref().filter(|_| has_views) {
+        if has_views {
+            let views = self.lan.shared.terrain.read();
             for &p in &changes {
                 for face in terrain_view::FACES {
                     let pos @ (x, y, z) = terrain_view::offset(p, face);
@@ -256,16 +280,33 @@ impl Hub {
         for key in protected_sections {
             sections.entry(key).or_default();
         }
+        let changed_positions: Vec<_> = if world.block_packet_states.is_empty() {
+            Vec::new()
+        } else {
+            sections.values().flatten().copied().collect()
+        };
+        // Sections stay in (x, y, z) packet order. Consecutive sections of one column
+        // have the same holders: only prediction records change during this loop. Keep
+        // one list for this pass only, and always consult a mod's alias at query time.
+        let mut last_column = None;
+        let mut holders = Vec::new();
         for ((sx, sy, sz), positions) in sections {
             if let Some(far) = self.far.as_mut() {
                 far.changed(sx, sz);
             }
-            let holders = self.holders((sx, sz));
+            let column = (sx, sz);
+            if last_column != Some(column) || self.level_alias.is_some() {
+                holders.clear();
+                holders.extend(self.holders(column));
+                last_column = Some(column);
+            }
             if holders.is_empty() {
                 continue;
             }
             let section = [sx, sy, sz];
-            let state_at = |(x, y, z)| world.block(x, y, z).0;
+            // The packet state: a pending override (`World::block_packet_states`, a
+            // pre-load state re-sent after a block entity load) or the authoritative one.
+            let state_at = |(x, y, z)| world.packet_block((x, y, z)).0;
             let ordinary = self.ordinary_terrain_holders(&holders, has_views);
             if !ordinary.is_empty() && !positions.is_empty() {
                 let packet = block_packet(section, &positions, state_at);
@@ -278,14 +319,10 @@ impl Hub {
                 candidates.sort_unstable();
                 candidates.dedup();
                 let mut encoded = crate::fast_hash::FxHashMap::default();
+                let views = self.lan.shared.terrain.read();
                 for &(i, level) in &holders {
                     let conn = self.guests[i].conn;
-                    let Some((view, rules)) = self
-                        .terrain
-                        .as_ref()
-                        .unwrap()
-                        .view(conn, &self.config.dimension)
-                    else {
+                    let Some((view, rules)) = views.view(conn, &self.config.dimension) else {
                         continue;
                     };
                     let personal = (!view.reveals.is_empty()).then_some(conn);
@@ -374,8 +411,11 @@ impl Hub {
                         .and_then(|c| crate::lan::chunks::pot_tag(c, pos)),
                 };
                 let Some(tag) = tag.or_else(|| {
-                    let terrain = self.terrain.as_ref().filter(|_| has_views)?;
+                    if !has_views {
+                        return None;
+                    }
                     let tag = self.encoder.chest_snapshot_tag(state, entity?)?;
+                    let terrain = self.lan.shared.terrain.read();
                     // A revealed chest needs the snapshot omitted from its projected chunk.
                     entitled.to_mut().retain(|&(i, _)| {
                         terrain
@@ -397,6 +437,11 @@ impl Hub {
                 .encode();
                 self.send_to_holders(&entitled, &body);
             }
+        }
+        // The overrides this broadcast sent are spent; any other position keeps its
+        // own until its broadcast.
+        for p in changed_positions {
+            world.block_packet_states.remove(&p);
         }
         self.finish_terrain_refresh(&refresh);
     }
@@ -421,11 +466,8 @@ impl Hub {
     }
 
     /// [`Self::chunk_holders`] without the chunks they were sent.
-    fn holders(&self, key: (i32, i32)) -> Vec<(usize, Option<Level>)> {
-        self.chunk_holders(key)
-            .into_iter()
-            .map(|(i, level, _)| (i, level))
-            .collect()
+    fn holders(&self, key: (i32, i32)) -> impl Iterator<Item = (usize, Option<Level>)> {
+        self.chunk_holders(key).map(|(i, level, ..)| (i, level))
     }
 }
 

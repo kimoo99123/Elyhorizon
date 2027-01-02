@@ -73,6 +73,12 @@ pub trait BlockMetadata {
         state: BlockStateRecord,
         name: &str,
     ) -> Result<Option<&str>, BlockStateError>;
+    /// Visit each property name and serialized value of `state` in name order.
+    fn visit_properties(
+        &self,
+        state: BlockStateRecord,
+        visit: &mut dyn FnMut(&str, &str),
+    ) -> Result<(), BlockStateError>;
     /// Change one property while retaining the others.
     fn with(
         &self,
@@ -90,11 +96,7 @@ pub trait BlockMetadata {
 
 impl BlockMetadata for horizon_mod_runtime::block_definitions::Blocks {
     fn name(&self, block: BlockKey) -> Result<&str, BlockStateError> {
-        self.names
-            .entries
-            .get(block.0 as usize)
-            .map(|entry| entry.id.as_str())
-            .ok_or(BlockStateError::UnknownBlock)
+        self.names.id(block.0).ok_or(BlockStateError::UnknownBlock)
     }
     fn property(
         &self,
@@ -105,6 +107,17 @@ impl BlockMetadata for horizon_mod_runtime::block_definitions::Blocks {
             .get(state.block.0 as usize)
             .ok_or(BlockStateError::UnknownBlock)?
             .property(state.state, name)
+            .map_err(Into::into)
+    }
+    fn visit_properties(
+        &self,
+        state: BlockStateRecord,
+        visit: &mut dyn FnMut(&str, &str),
+    ) -> Result<(), BlockStateError> {
+        self.definitions
+            .get(state.block.0 as usize)
+            .ok_or(BlockStateError::UnknownBlock)?
+            .visit_properties(state.state, visit)
             .map_err(Into::into)
     }
     fn with(

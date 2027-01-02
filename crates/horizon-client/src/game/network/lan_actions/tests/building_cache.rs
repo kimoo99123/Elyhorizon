@@ -119,7 +119,9 @@ fn game<'a>(resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>) -
 
 /// The other players' boxes in the Builder's turn: what blocks its placing.
 fn seen_by_builder(game: &mut Game<'_>) -> Boxes {
-    let seen = game.as_guest(3, |g| g.lan_building_boxes.boxes(Dim::Overworld));
+    let seen = game.as_guest(3, |g| {
+        g.lan_building_boxes.boxes(Dim::Overworld, g.lan.as_ref())
+    });
 
     seen.unwrap()
 }
@@ -159,11 +161,12 @@ fn a_teleported_guest_blocks_where_it_went_not_where_the_tick_began() {
 
 #[test]
 #[ignore = "daily"]
-fn a_guest_killed_mid_tick_no_longer_blocks() {
-    // The kill takes its health; the guest dies in its own turn of the tick.
+fn a_guest_killed_mid_tick_still_blocks_until_its_body_is_removed() {
+    // The kill takes its health; the guest dies in its own turn of the tick,
+    // and its body remains in the level for 20 death ticks (`LivingEntity.tickDeath`).
     let (before, cached, fresh) = the_mover_changed_mid_tick("kill Mover", true);
     assert!(mover_at(&before, 8.5));
-    assert!(!mover_at(&cached, 8.5));
+    assert!(mover_at(&cached, 8.5));
     assert_eq!(cached, fresh);
 }
 
@@ -174,6 +177,124 @@ fn a_guest_put_in_spectator_mid_tick_no_longer_blocks() {
     assert!(mover_at(&before, 8.5));
     assert!(!mover_at(&cached, 8.5));
     assert_eq!(cached, fresh);
+}
+
+/// The mover overlaps the builder and extends into the adjacent block.
+fn vanished_mover(game: &mut Game<'_>) {
+    let hub = &mut game.lan.as_mut().unwrap().hub;
+    hub.update_guest(2, |g| g.place([14.1, 100.0, 8.5]))
+        .unwrap();
+    let node = mod_api::PermissionNode::new(
+        "staff-tools.vanish.see",
+        mod_api::PermissionValueType::Boolean,
+    );
+    assert!(hub.set_node_hidden(2, Some(node)));
+}
+
+#[test]
+#[ignore = "daily"]
+fn vanished_guest_allows_placement_in_the_same_cached_turns() {
+    use horizon_client::{first_person::Hand, items::ItemStack};
+
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    vanished_mover(&mut game);
+    let hub = &mut game.lan.as_mut().unwrap().hub;
+    hub.update_guest(3, |g| {
+        g.inventory[g.selected] = Some(ItemStack::new("minecraft:stone", 2));
+        g.tracker.set_sees_hidden([2].into_iter().collect());
+    })
+    .unwrap();
+    let hit = Hit {
+        pos: [13, 99, 8],
+        face: [0, 1, 0],
+        point: [13.5, 100.0, 8.5],
+        inside: false,
+    };
+    crate::game::lan_actions::building_cache(game.lan.as_ref());
+    let stone = game.world.block(13, 99, 8);
+    // A denied placement consumes the click too. Check the actual block.
+    game.guest_use_item_on(3, 1, hit, Hand::Main).unwrap();
+    assert_ne!(game.world.block(13, 100, 8), stone);
+    game.lan
+        .as_mut()
+        .unwrap()
+        .hub
+        .update_guest(3, |g| {
+            g.tracker.set_sees_hidden(Default::default());
+        })
+        .unwrap();
+    game.guest_use_item_on(3, 1, hit, Hand::Main).unwrap();
+    assert_eq!(game.world.block(13, 100, 8), stone);
+    crate::game::lan_actions::building_cache(None);
+}
+
+#[test]
+#[ignore = "daily"]
+fn vanished_guest_does_not_count_toward_cramming() {
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    vanished_mover(&mut game);
+    for expected in [0, 1] {
+        game.as_guest(3, |g| {
+            let own = g.player.as_ref().unwrap().bounds();
+            for grid in [false, true] {
+                assert_eq!(g.cramming_crowd(own, grid).all, expected);
+            }
+        })
+        .unwrap();
+        game.lan.as_mut().unwrap().hub.set_node_hidden(2, None);
+    }
+}
+
+#[test]
+#[ignore = "daily"]
+fn vanished_guest_cannot_exchange_melee_hits_but_can_target_for_staff_tools() {
+    use horizon_client::first_person::Hand;
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    vanished_mover(&mut game);
+    assert!(game.guest_target_box(1, 2).is_none());
+    assert!(game.guest_target_box(0, 3).is_some());
+    assert_eq!(
+        game.guest_interact(3, 1, 2, Hand::Main, [0.0; 3]),
+        Err(mod_api::ActionRefused::InvalidTarget)
+    );
+    assert_eq!(game.guest_attack(3, 1, 2), Ok(false));
+    assert_eq!(game.guest_attack(2, 0, 3), Ok(false));
+    assert!(game.stab_players_for(2).is_empty());
+    assert!(game.stab_players_for(3).is_empty());
+    game.lan.as_mut().unwrap().hub.set_node_hidden(2, None);
+    assert_eq!(game.stab_players_for(2).len(), 1);
+    assert_eq!(game.stab_players_for(3).len(), 1);
+    assert!(game.pvp_victim(2, 3).is_some());
+}
+
+#[test]
+#[ignore = "daily"]
+fn vanished_guest_allows_clicking_an_armor_stand_through_them() {
+    use horizon_client::{first_person::Hand, items::ItemStack};
+
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    vanished_mover(&mut game);
+    game.next_entity = game.next_entity.max(1000);
+    assert!(game.run_command("summon armor_stand 12.5 100 8.5 {NoGravity:1b,ShowArms:1b}"));
+    let stand = game.armor_stands[0].id as i32;
+    game.lan
+        .as_mut()
+        .unwrap()
+        .hub
+        .update_guest(3, |g| {
+            g.inventory[g.selected] = Some(ItemStack::new("minecraft:diamond", 1));
+        })
+        .unwrap();
+    assert_eq!(
+        game.guest_interact(3, 1, stand, Hand::Main, [0.0, 1.0, 0.0]),
+        Ok(true)
+    );
+    let displayed = game.armor_stands[0].equipment[0].as_ref().unwrap();
+    assert_eq!(displayed.item.as_ref(), "minecraft:diamond");
 }
 
 /// A guest list's bodies as bits: what `boxes` and the turns' ancestors read of each.
@@ -213,6 +334,30 @@ fn listed_guest(conn: u32) -> Guest {
     guest.placed = true;
     guest.loaded = true;
     guest
+}
+
+/// Compared with `VanillaEntityObstructionOracle` by the entity obstruction harness.
+#[test]
+fn a_dead_player_blocks_building_until_its_body_is_removed() {
+    let mut guest = listed_guest(2);
+    let probe = |guest: &Guest, state: &str, expected: bool| {
+        let clear = building_player(guest).bounds.is_none();
+        println!("player-clear {state} {clear}");
+        assert_eq!(clear, expected, "{state}");
+    };
+    probe(&guest, "alive", false);
+    guest.game_mode = horizon_client::lan::guest::SPECTATOR;
+    probe(&guest, "spectator", true);
+    guest.game_mode = 0;
+    guest.dead = true;
+    guest.health = 0.0;
+    probe(&guest, "death-0", false);
+    for _ in 0..19 {
+        guest.tick_death();
+    }
+    probe(&guest, "death-19", false);
+    guest.tick_death();
+    probe(&guest, "death-20", true);
 }
 
 /// The bodies kept by write (`built_bodies`, then `refresh_bodies` after each burst of writes)
@@ -308,7 +453,7 @@ fn bodies_kept_by_write_equal_bodies_built_afresh() {
                 "round {round}, burst {burst}"
             );
             bursts += 1;
-            if std::rc::Rc::ptr_eq(&kept, &cache.1) {
+            if std::sync::Arc::ptr_eq(&kept, &cache.1) {
                 cached_bursts += 1;
             } else {
                 // The guests came or went: bodies built afresh stand for the rest of the tick.
@@ -430,7 +575,7 @@ fn bodies_cost() {
             let start = std::time::Instant::now();
             for turn in 0..n as usize {
                 guests.update(turn, |g| g.position[0] += 0.05 * f64::from(tick % 3));
-                assert!(std::rc::Rc::ptr_eq(
+                assert!(std::sync::Arc::ptr_eq(
                     &bodies_of(&guests, Some(&cache)),
                     &cache.1
                 ));
@@ -447,4 +592,212 @@ fn bodies_cost() {
             new_ns as f64 / f64::from(ticks) / 1e3,
         );
     }
+}
+
+/// `world_interaction` counts what `BlockItem.place` placed: a lever turned over and over changes a
+/// block with each use and places none.
+#[test]
+#[ignore = "daily"]
+fn only_placed_blocks_count_toward_the_placement_cadence() {
+    use horizon_client::items::ItemStack;
+    use horizon_protocol::packets::play::{self, Serverbound as S};
+
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    let hub = &mut game.lan.as_mut().unwrap().hub;
+    hub.set_anticheat(horizon_anticheat::Config {
+        log: String::new(),
+        ..Default::default()
+    });
+    let most = usize::from(
+        horizon_anticheat::Config::default()
+            .world_interaction
+            .max_places_per_second,
+    );
+    let click = |game: &mut Game<'_>, pos: [i32; 3]| {
+        game.lan_guest_packet(
+            3,
+            S::UseItemOn(play::UseItemOn {
+                hand: 0,
+                pos,
+                face: 1,
+                cursor: [0.5, 0.5, 0.5],
+                inside: false,
+                world_border: false,
+                sequence: 1,
+            }),
+        );
+    };
+    let level = |game: &Game<'_>| {
+        let hub = &game.lan.as_ref().unwrap().hub;
+        let ac = hub.anticheat.as_deref().unwrap();
+        let check = horizon_anticheat::Check::WorldInteraction;
+        let at = ac.now_ms(hub.ticks);
+        hub.guests[1].anticheat.vl_at(&ac.config, check, at)
+    };
+
+    assert!(game.run_command("setblock 13 100 8 lever[face=floor]"));
+    let mut turned = 0;
+    for _ in 0..most * 2 {
+        let before = game.world.block(13, 100, 8);
+        click(&mut game, [13, 100, 8]);
+        turned += usize::from(game.world.block(13, 100, 8) != before);
+    }
+    assert_eq!(turned, most * 2, "every click turned the lever");
+    assert_eq!(level(&game), 0.0);
+
+    let hub = &mut game.lan.as_mut().unwrap().hub;
+    hub.update_guest(3, |g| {
+        g.inventory[g.selected] = Some(ItemStack::new("minecraft:stone", 64));
+    })
+    .unwrap();
+    let stone = game.world.block(13, 99, 8);
+    let cells = (11..16)
+        .flat_map(|x| (5..12).map(move |z| [x, 99, z]))
+        .filter(|&[x, _, z]| (x, z) != (13, 8) && (x, z) != (14, 8));
+    let mut placed = 0;
+    for [x, y, z] in cells.take(most + 1) {
+        click(&mut game, [x, y, z]);
+        placed += usize::from(game.world.block(x, y + 1, z) == stone);
+    }
+    assert_eq!(placed, most + 1, "every click placed a block");
+    assert!(level(&game) > 0.0);
+}
+
+/// A guest can place on a source with UseItem alone. Each success counts
+/// once against the same limit as an ordinary block placement.
+#[test]
+#[ignore = "daily"]
+fn fluid_placement_counts_toward_the_guests_placement_cadence() {
+    use horizon_client::items::ItemStack;
+    use horizon_protocol::packets::play::{self, Serverbound as S};
+
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    let hub = &mut game.lan.as_mut().unwrap().hub;
+    let mut config = horizon_anticheat::Config {
+        log: String::new(),
+        ..Default::default()
+    };
+    config.world_interaction.max_places_per_second = 1;
+    hub.set_anticheat(config);
+    hub.update_guest(3, |g| {
+        g.inventory[g.selected] = Some(ItemStack::new("minecraft:lily_pad", 2));
+    })
+    .unwrap();
+
+    let registry = &game.pack.assets.registry;
+    let water = registry.default_state("minecraft:water").unwrap();
+    let pad = registry.default_state("minecraft:lily_pad").unwrap();
+    game.world.set(14, 98, 8, water).unwrap();
+    for sequence in 1..=2 {
+        game.world.set(14, 99, 8, game.world.air).unwrap();
+        game.lan_guest_packet(
+            3,
+            S::UseItem(play::UseItem {
+                hand: 0,
+                sequence,
+                yaw: 0.0,
+                pitch: 90.0,
+            }),
+        );
+        assert_eq!(game.world.block(14, 99, 8), pad);
+        let hub = &game.lan.as_ref().unwrap().hub;
+        let ac = hub.anticheat.as_deref().unwrap();
+        let check = horizon_anticheat::Check::WorldInteraction;
+        let at = ac.now_ms(hub.ticks);
+        let violation = hub.guests[1].anticheat.vl_at(&ac.config, check, at);
+        assert_eq!(violation > 0.0, sequence == 2);
+    }
+}
+
+/// `inventory` counts what the player did, not the packets a large chest's drag or Shift
+/// double-click takes.
+#[test]
+#[ignore = "daily"]
+fn a_drag_over_a_large_chest_counts_as_one_container_click() {
+    use horizon_client::items::ItemStack;
+    use horizon_client::lan::menu::Slots;
+    use horizon_protocol::packets::play::{self, Serverbound as S};
+
+    let mut resources = None;
+    let mut game = game(&mut resources);
+    let (left, right) = ((13, 100, 8), (14, 100, 8));
+    assert!(game.run_command("setblock 13 100 8 chest[facing=north,type=left]"));
+    assert!(game.run_command("setblock 14 100 8 chest[facing=north,type=right]"));
+    let clicks = |game: &mut Game<'_>, filled: bool, clicks: &[(i16, i8, i32)]| {
+        let item = |slot: usize| {
+            filled.then(|| ItemStack::new(["minecraft:stone", "minecraft:dirt"][slot / 27], 1))
+        };
+        for (n, at) in [left, right].into_iter().enumerate() {
+            let half = (n * 27..(n + 1) * 27).map(item).collect();
+            game.world
+                .block_entities
+                .insert(at, BlockEntity::Chest(half));
+        }
+        let hub = &mut game.lan.as_mut().unwrap().hub;
+        // Off and on again: every case starts from a level of zero.
+        hub.set_anticheat(horizon_anticheat::Config {
+            log: String::new(),
+            ..Default::default()
+        });
+        hub.update_guest(3, |g| {
+            g.anticheat = Default::default();
+            g.inventory.iter_mut().for_each(|s| *s = None);
+            g.carried = Some(ItemStack::new("minecraft:cobblestone", 64));
+        })
+        .unwrap();
+        let window = hub
+            .open_menu_window(
+                3,
+                "minecraft:generic_9x6",
+                None,
+                horizon_core::nbt::Tag::String("test".into()),
+                Some(left),
+                Slots::Double(left, right),
+                (0..54).map(item).collect(),
+                None,
+            )
+            .unwrap();
+        for &(slot, button, input) in clicks {
+            game.lan_guest_packet(
+                3,
+                S::ContainerClick(play::ContainerClick {
+                    container: window,
+                    state: 0,
+                    slot,
+                    button,
+                    input,
+                    changed: Vec::new(),
+                    carried: None,
+                }),
+            );
+        }
+        let hub = &game.lan.as_ref().unwrap().hub;
+        let ac = hub.anticheat.as_deref().unwrap();
+        let at = ac.now_ms(hub.ticks);
+        let check = horizon_anticheat::Check::Inventory;
+        hub.guests[1].anticheat.vl_at(&ac.config, check, at)
+    };
+
+    let mut drag = vec![(-999, 0, 5)];
+    drag.extend((0..54).map(|slot| (slot, 1, 5)));
+    drag.push((-999, 2, 5));
+    assert_eq!(clicks(&mut game, false, &drag), 0.0);
+    let placed = |game: &Game<'_>| {
+        [left, right].map(|at| match &game.world.block_entities[&at] {
+            BlockEntity::Chest(items) => items.iter().flatten().map(|s| s.count).sum::<u32>(),
+            _ => panic!("expected a chest"),
+        })
+    };
+    assert_eq!(placed(&game), [27, 27], "the drag reached every slot");
+
+    let stone: Vec<_> = (0..27).map(|slot| (slot, 0, 1)).collect();
+    assert_eq!(clicks(&mut game, true, &stone), 0.0);
+    // Stone and dirt in turn: the whole chest emptied at once is no double-click.
+    let all: Vec<_> = (0..27).flat_map(|s| [(s, 0, 1), (s + 27, 0, 1)]).collect();
+    assert!(clicks(&mut game, true, &all) > 0.0);
+    // As are as many plain clicks as the drag had packets.
+    let plain: Vec<_> = (0..54).map(|slot| (slot, 0, 0)).collect();
+    assert!(clicks(&mut game, false, &plain) > 0.0);
 }

@@ -15,7 +15,8 @@ scenario opens the inventory and the chat over an item in use and checks the use
 eaten behind the GUI; the pick scenario
 middle-clicks slots (AbstractContainerScreen's cloning): a full stack in creative, from the hotbar
 and from an item tab, and nothing in survival;
-the suggestions scenario checks slash-command Tab completion on single player's connected client
+the panorama scenario checks the eye position and heading with the control camera on and off.
+The suggestions scenario checks slash-command Tab completion on single player's connected client
 after a fresh launch; the no-ai scenario turns No AI on in a scratch game home and checks that
 horizon-ctl, its MCP server and the game's control socket all refuse.
 
@@ -53,6 +54,7 @@ LOG_KINDS = ['oak_log', 'birch_log', 'spruce_log', 'jungle_log', 'acacia_log', '
              'mangrove_log', 'cherry_log']
 # Positional arguments of the commands the scenario uses, for the CLI.
 POSITIONAL = {
+    'camera': ['action', 'x', 'y', 'z', 'yaw', 'pitch'], 'panorama': ['path'],
     'key': ['key', 'action'],
     'goto': ['x', 'y', 'z'], 'break': ['x', 'y', 'z'], 'place': ['x', 'y', 'z'], 'block': ['x', 'y', 'z'],
     'find_block': ['block', 'radius'], 'entities': ['radius', 'type'], 'click_slot': ['slot'],
@@ -169,7 +171,8 @@ class Mcp:
             raise Failed(f'no MCP tool {tool}')
         result = self.rpc('tools/call', {'name': tool, 'arguments': args})
         texts = [c for c in result['content'] if c['type'] == 'text']
-        reply = json.loads(texts[-1]['text']) if texts else {}
+        # The first text is the reply. Tools such as wait_for append an untrusted-data notice.
+        reply = json.loads(texts[0]['text']) if texts else {}
         images = [c for c in result['content'] if c['type'] == 'image']
         if images:
             reply['_image'] = base64.b64decode(images[0]['data'])
@@ -870,6 +873,7 @@ def pick_scenario(d, out):
     d('command', command='gamemode creative')
     d('command', command='clear @s')
     d('give', item='oak_log', count=2)
+    d('wait', ticks=2)  # single player's server thread gives them
 
     def carried():
         return d('inventory')['carried']
@@ -884,6 +888,7 @@ def pick_scenario(d, out):
     d('close')
     d('command', command='clear @s')
     d('give', item='oak_log', count=2)
+    d('wait', ticks=2)  # single player's server thread gives them
 
     # 2. The tab's own display slot gives a full stack too, not one item.
     d('open_inventory')
@@ -896,6 +901,7 @@ def pick_scenario(d, out):
     d('command', command='gamemode survival')
     d('command', command='clear @s')
     d('give', item='oak_log', count=2)
+    d('wait', ticks=2)  # single player's server thread gives them
     assert d('open_inventory')['screen'] == 'inventory'
     d('click', id='slot-0', middle=True)
     # The clone of step 2 lived only on this client: ItemPickerMenu's carried stack is the
@@ -987,14 +993,17 @@ def manage_scenario(d, out):
     d('wait_for', condition='loaded', timeout=400)
     assert d('status')['player'] is not None
     d('give', item='bucket')
+    d('wait', ticks=2)  # single player's server thread gives it
     d('select', slot='bucket')
     pos = d('state')['player']['position']
     cow = d('summon', kind='cow', x=pos[0], y=pos[1], z=pos[2] + 2)['id']
     d('wait', ticks=5)
     d('interact_entity', id=cow)
+    d('wait', ticks=2)  # the server thread fills the bucket
     items = {s.get('item') for s in d('inventory')['hotbar'] if s}
     assert 'minecraft:milk_bucket' in items, items
     d('effect', id='speed', seconds=30, amplifier=1)
+    d('wait', ticks=2)  # and gives the effect
     effects = json.dumps(d('effects'))
     assert 'speed' in effects, effects
     d('xp', levels=5)
@@ -1047,10 +1056,32 @@ def pause_save_scenario(d, out):
     return {'saved_on_pause': saved}
 
 
+def panorama_scenario(d, out):
+    d('open', world='Panorama', seed=7, mode='creative')
+    d('wait_for', condition='loaded', timeout=400)
+    d('wait_ready', seconds=400)
+    d('wait', ticks=20)
+
+    def capture(name):
+        path = out / f'{d.name}-{name}.png'
+        return d('panorama', path=str(path.resolve()), size=64)
+
+    player = capture('player')
+    x, y, z = player['eye']
+    eye = [round(x) + 2.5, round(y) + 5.25, round(z) - 1.5]
+    d('camera', action='pose', x=eye[0], y=eye[1], z=eye[2], yaw=123, pitch=20)
+    posed = capture('posed')
+    assert posed['eye'] == eye and posed['yaw'] == 123, posed
+    d('camera', action='off')
+    restored = capture('restored')
+    assert restored['eye'] == player['eye'] and restored['yaw'] == player['yaw'], restored
+    return {'camera_eye': eye, 'player_eye': player['eye']}
+
+
 SCENARIOS = {'survival': scenario, 'ui': ui_scenario, 'options': options_scenario, 'events': events_scenario,
              'consume': consume_scenario, 'copper-chest': copper_chest_scenario, 'use-screen': use_screen_scenario, 'pick': pick_scenario,
              'suggestions': suggestions_scenario, 'lan': lan_scenario, 'manage': manage_scenario, 'pause-save': pause_save_scenario,
-             'repro': repro_scenario}
+             'panorama': panorama_scenario, 'repro': repro_scenario}
 
 
 REFUSAL = "AI features are off: turn off No AI in the launcher's settings"

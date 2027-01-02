@@ -91,9 +91,10 @@ pub trait OldChunk {
     /// `BlendingData.isGround`: not air, leaves, logs or a huge mushroom, and
     /// with a collision shape.
     fn is_ground(&self, x: i32, y: i32, z: i32) -> bool;
-    /// `getNoiseBiome` at the quart column `(qx, qz)` of the chunk (0..4)
-    /// and absolute quart height `qy`.
-    fn noise_biome(&self, qx: i32, qy: i32, qz: i32) -> BiomeId;
+    /// `getBiomeColumn`'s biome for the block column `(x, z)` of the chunk
+    /// (0..16) at absolute quart height `qy`: the noise biome of a chunk that
+    /// still has them, else the block biome at `(x + 2, z + 2)`.
+    fn column_biome(&self, x: i32, qy: i32, z: i32) -> BiomeId;
 }
 
 /// `BlendingData`: an old chunk's border heights, densities and biomes.
@@ -299,7 +300,7 @@ impl BlendingData {
     fn biome_column(&self, chunk: &dyn OldChunk, x: i32, z: i32) -> Vec<BiomeId> {
         let min_quart = self.min_y() >> 2;
         (0..self.quart_count_per_column())
-            .map(|i| chunk.noise_biome(x >> 2, i as i32 + min_quart, z >> 2))
+            .map(|i| chunk.column_biome(x, i as i32 + min_quart, z))
             .collect()
     }
 
@@ -411,12 +412,27 @@ pub trait OldWorld: Send + Sync {
     fn is_old_chunk(&self, x: i32, z: i32) -> bool {
         self.is_old_chunk_around(ChunkPos::new(x, z), 0)
     }
+    /// Optional read-ahead for a batch of structure candidates. Only storage
+    /// metadata may be fetched. The search still decides in placement order.
+    fn prefetch_old_chunks(&self, _chunks: &mut [ChunkPos]) {}
+    /// False only when saved metadata rules out all requested starts.
+    fn may_have_saved_start(&self, _x: i32, _z: i32, _names: &[String]) -> bool {
+        true
+    }
     /// The blending data of the old chunk at `x, z`, its border columns
     /// calculated, or None for a chunk that is not old.
     fn blending(&self, x: i32, z: i32) -> Option<Arc<BlendingData>>;
-    /// The biomes an old chunk keeps (what the chunk stores, not what the
-    /// generator would make there), which its neighbours' surfaces read.
+    /// The noise biomes an old chunk, or a part-generated one beside it,
+    /// keeps (what the chunk stores, not what the generator would make there):
+    /// its own, which are never sampled again, and what its neighbours' biomes
+    /// and surfaces read.
     fn old_biomes(&self, x: i32, z: i32) -> Option<Arc<super::biome_chunk::BiomeChunk<BiomeId>>>;
+    /// The noise biomes saved in an old chunk whose upgrade has yet to sample those below y 0,
+    /// by section; `None` for one the generator doesn't know. A chunk with no upgrade to do
+    /// keeps none.
+    fn upgrading_biomes(&self, _x: i32, _z: i32) -> Option<Vec<[Option<BiomeId>; 64]>> {
+        None
+    }
     /// The structure starts an old chunk saved (`structures.starts`): each
     /// structure's name and the union of its pieces' bounding boxes
     /// (`[min x, min y, min z, max x, max y, max z]`). What the chunk saved
@@ -445,11 +461,24 @@ pub struct BlendingOutput {
 }
 
 /// `Blender`: empty (`Blender.empty()`) when no old chunk is near.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Blender {
     height_and_biome: OpenMap<(ChunkPos, Arc<BlendingData>)>,
     density: OpenMap<(ChunkPos, Arc<BlendingData>)>,
     carving: Option<OldChunkDistance>,
+    /// Whether all three maps above are empty, decided once at construction:
+    /// `is_empty` is asked on every density sample in the noise stage.
+    empty: bool,
+}
+impl Default for Blender {
+    fn default() -> Self {
+        Self {
+            height_and_biome: OpenMap::default(),
+            density: OpenMap::default(),
+            carving: None,
+            empty: true,
+        }
+    }
 }
 
 fn shift_noise() -> &'static dyn Noise {
@@ -469,7 +498,7 @@ impl Blender {
         Self::default()
     }
     pub fn is_empty(&self) -> bool {
-        self.height_and_biome.is_empty() && self.density.is_empty() && self.carving.is_none()
+        self.empty
     }
     /// `Blender.of`: the blender of the chunk at `center`.
     pub fn of(world: &dyn OldWorld, center: ChunkPos) -> Self {
@@ -504,12 +533,15 @@ impl Blender {
             height_and_biome,
             density,
             carving,
+            empty: false,
         }
     }
 
     /// `Blender.blendOffsetAndFactor(x, z)` for a block column.
     pub fn blend_offset_and_factor(&self, block_x: i32, block_z: i32) -> BlendingOutput {
-        if self.is_empty() {
+        // With no height data the fixed lookup misses and the weighted loop
+        // is empty, so the result is the empty blender's, carving aside.
+        if self.is_empty() || self.height_and_biome.is_empty() {
             return BlendingOutput {
                 alpha: 1.0,
                 offset: 0.0,
@@ -561,7 +593,9 @@ impl Blender {
             return noise;
         }
         let cell_x = block_x >> 2;
-        let cell_y = block_y.div_euclid(8);
+        // Vanilla's `blockY / 8` truncates toward zero (unlike `floorDiv` in
+        // `getDensityColumn`), so negative heights map one cell up.
+        let cell_y = block_y / 8;
         let cell_z = block_z >> 2;
         let fixed = self.blending_value(cell_x, cell_y, cell_z, BlendingData::density);
         if fixed != NO_VALUE {
@@ -654,6 +688,9 @@ impl Blender {
     /// `Blender.getBiomeResolver`: the old chunks' biome at a quart position,
     /// or None where the new generator's biome stands.
     pub fn blend_biome(&self, quart_x: i32, quart_y: i32, quart_z: i32) -> Option<BiomeId> {
+        if self.height_and_biome.is_empty() {
+            return None;
+        }
         let mut closest = f32::INFINITY;
         let mut biome = None;
         for (pos, data) in self.height_and_biome.iter() {
@@ -702,15 +739,23 @@ impl Blender {
         let max_z = (volume.maximum()[2] >> 2) + 1;
         let count_x = max_x - min_x + 1;
         let count_z = max_z - min_z + 1;
-        let mut alphas = vec![0.0f32; (count_x * count_z) as usize];
-        let mut offsets = alphas.clone();
-        for z in 0..count_z {
-            for x in 0..count_x {
-                let output = self.blend_offset_and_factor((min_x + x) << 2, (min_z + z) << 2);
-                alphas[(x + z * count_x) as usize] = output.alpha;
-                offsets[(x + z * count_x) as usize] = output.offset;
+        let count = (count_x * count_z) as usize;
+        // No height data: every column answers the empty blender's (1, 0),
+        // so fill the fields directly instead of asking per column.
+        let (alphas, offsets) = if self.height_and_biome.is_empty() {
+            (vec![1.0f32; count], vec![0.0f32; count])
+        } else {
+            let mut alphas = vec![0.0f32; count];
+            let mut offsets = vec![0.0f32; count];
+            for z in 0..count_z {
+                for x in 0..count_x {
+                    let output = self.blend_offset_and_factor((min_x + x) << 2, (min_z + z) << 2);
+                    alphas[(x + z * count_x) as usize] = output.alpha;
+                    offsets[(x + z * count_x) as usize] = output.offset;
+                }
             }
-        }
+            (alphas, offsets)
+        };
         OutputBuffer {
             blender: self.clone(),
             min_cell_x: min_x,
@@ -1025,6 +1070,7 @@ mod tests {
     #[test]
     fn a_blender_without_old_chunks_changes_nothing() {
         let blender = Blender::empty();
+        assert!(blender.is_empty());
         assert_eq!(
             blender.blend_offset_and_factor(5, 9),
             BlendingOutput {
@@ -1034,5 +1080,35 @@ mod tests {
         );
         assert_eq!(blender.blend_density(1, 2, 3, 0.25), 0.25);
         assert!(blender.blend_biome(1, 2, 3).is_none());
+    }
+
+    /// One old chunk at (0, 0) whose old generation starts at Y = 0, its border
+    /// columns not calculated.
+    struct OneOldChunk;
+    impl OldWorld for OneOldChunk {
+        fn is_old_chunk_around(&self, _: ChunkPos, _: i32) -> bool {
+            true
+        }
+        fn blending(&self, x: i32, z: i32) -> Option<Arc<BlendingData>> {
+            ((x, z) == (0, 0)).then(|| Arc::new(BlendingData::unpack(0, 16, None).unwrap()))
+        }
+        fn old_biomes(
+            &self,
+            _: i32,
+            _: i32,
+        ) -> Option<Arc<crate::worldgen::biome_chunk::BiomeChunk<BiomeId>>> {
+            None
+        }
+    }
+
+    #[test]
+    fn blend_density_truncates_the_cell_y_toward_zero() {
+        let blender = Blender::of(&OneOldChunk, ChunkPos::new(0, 0));
+        assert!(!blender.is_empty());
+        // Vanilla's cell -4 / 8 = 0 is the old area's lowest cell (`getMinY`,
+        // min section 0 * 2), whose density is fixed at 0.1.
+        assert_eq!(blender.blend_density(5, -4, 5, 0.7), 0.1);
+        // -8 / 8 = -1 is below it: no old value, so the noise stands.
+        assert_eq!(blender.blend_density(5, -8, 5, 0.7), 0.7);
     }
 }

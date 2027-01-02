@@ -4,7 +4,7 @@
 //! settings they are and what device the game sees; which controller drives which player stays
 //! the splitscreen router's.
 use crate::{
-    gamepad::{self, GlyphOf, GlyphStyle, MenuJob, PadSettings},
+    gamepad::{self, GlyphOf, GlyphStyle, PadSettings},
     lang,
     options_ui::Event,
     pad_glyph::{Glyph, Glyphs},
@@ -68,6 +68,10 @@ pub enum Item {
 /// (docs/layers.md#file-size).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Switch {
+    /// Keep the pad active alongside the keyboard and mouse in play.
+    MixedInput,
+    /// A trackpad can send keys to change slots, categories and pages.
+    TrackpadShortcuts,
     /// A broken block ticks the pad and a split buzzes, as in Bedrock.
     BlockVibration,
     /// An Xbox One pad's impulse triggers buzz with its handles.
@@ -78,18 +82,26 @@ impl Switch {
     fn caption(self) -> &'static str {
         match self {
             Switch::BlockVibration => "horizon.options.block_vibration",
+            Switch::MixedInput => "horizon.options.mixed_input",
+            Switch::TrackpadShortcuts => "horizon.options.trackpad_shortcuts",
             Switch::ImpulseTriggers => "horizon.options.impulse_triggers",
         }
     }
     fn on(self, s: &Settings) -> bool {
         match self {
             Switch::BlockVibration => s.controller.block_vibration,
+            Switch::MixedInput => s.controller.mixed_input,
+            Switch::TrackpadShortcuts => s.controller.trackpad_shortcuts,
             Switch::ImpulseTriggers => s.controller.impulse_triggers,
         }
     }
     fn toggle(self, s: &mut Settings) {
         match self {
             Switch::BlockVibration => s.controller.block_vibration = !s.controller.block_vibration,
+            Switch::MixedInput => s.controller.mixed_input = !s.controller.mixed_input,
+            Switch::TrackpadShortcuts => {
+                s.controller.trackpad_shortcuts = !s.controller.trackpad_shortcuts
+            }
             Switch::ImpulseTriggers => {
                 s.controller.impulse_triggers = !s.controller.impulse_triggers
             }
@@ -119,6 +131,7 @@ fn choice_description(opt: Opt, pad: &PadSettings) -> Option<&'static str> {
             GlyphStyle::Xbox => "Always shows Xbox buttons.",
             GlyphStyle::PlayStation => "Always shows PlayStation buttons.",
             GlyphStyle::Nintendo => "Always shows Nintendo buttons.",
+            GlyphStyle::Steam => "Always shows Steam buttons.",
         },
         Opt::PadNintendoButtons => {
             if pad.nintendo_letters {
@@ -210,6 +223,11 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                             Opt::PadPlayInBackground,
                             "The controller keeps playing while this window isn't focused, and losing focus won't pause.",
                         ),
+                        switch(Switch::MixedInput, "horizon.options.mixed_input.tooltip"),
+                        switch(
+                            Switch::TrackpadShortcuts,
+                            "horizon.options.trackpad_shortcuts.tooltip",
+                        ),
                     ],
                 ),
                 (
@@ -228,6 +246,11 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                             Opt::PadLookDeadzone,
                             "How far the right stick moves before the view turns. Raise it if the view drifts.",
                         ),
+                        option(
+                            Opt::PadFlickStick,
+                            "The right stick turns you at once by the angle you push it, like a compass: flick right to face right. Let go to re-arm it.",
+                        ),
+                        option(Opt::PadFlickStickSensitivity, "How far a flick turns you."),
                     ],
                 ),
                 (
@@ -413,6 +436,7 @@ fn glyphs_name(style: GlyphStyle) -> String {
         GlyphStyle::Xbox => "horizon.options.glyphs.xbox",
         GlyphStyle::PlayStation => "horizon.options.glyphs.playstation",
         GlyphStyle::Nintendo => "horizon.options.glyphs.nintendo",
+        GlyphStyle::Steam => "horizon.options.glyphs.steam",
     })
 }
 
@@ -422,10 +446,10 @@ impl Item {
         match self {
             Item::Option(Opt::PadEnabled) => Some(c.enabled),
             Item::Option(Opt::PadVibration) => Some(c.vibration),
-            Item::Switch(Switch::BlockVibration) => Some(c.block_vibration),
-            Item::Switch(Switch::ImpulseTriggers) => Some(c.impulse_triggers),
+            Item::Switch(setting) => Some(setting.on(s)),
             Item::Option(Opt::PadPlayInBackground) => Some(c.play_in_background),
             Item::Option(Opt::PadAdaptiveTriggers) => Some(c.adaptive_triggers),
+            Item::Option(Opt::PadFlickStick) => Some(c.flick_stick),
             Item::Option(Opt::PadInvertX) => Some(c.invert_x),
             Item::Option(Opt::PadInvertY) => Some(c.invert_y),
             Item::Option(Opt::PadCraftOnServers) => Some(c.craft_on_servers),
@@ -489,7 +513,6 @@ fn binding(action: &'static str, pad: &PadSettings, glyphs: Glyphs) -> Binding {
         capture: Capture::Pad(action),
         shown: Shown::Pad {
             glyph: Glyph::of(GlyphOf::Bound(action), pad, glyphs),
-            cancel: Glyph::menu(MenuJob::Start, glyphs),
         },
         shared,
         reset: if pad.is_default(action) {
@@ -660,7 +683,7 @@ mod tests {
     use super::*;
     use crate::{
         gamepad::Button,
-        hud::{HudAtlas, HudBatch},
+        hud::HudBatch,
         settings_shell::{Columns, Hosted, Shell, Target},
     };
     use winit::keyboard::KeyCode as K;
@@ -683,12 +706,7 @@ mod tests {
     fn key(ui: &mut Ui, s: &mut Settings, key: K) -> Vec<Output> {
         ui.key(s, key, None, false, SIZE)
     }
-    fn atlas() -> HudAtlas {
-        HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-            "/nonexistent/horizon-test-assets".into(),
-        ))
-        .unwrap()
-    }
+    use crate::hud::test_atlas as atlas;
     /// Draw a frame, as the options screen does with what it waits on, and the frame's widgets.
     fn draw(ui: &mut Ui, s: &Settings, waiting: Option<Capture>) -> HudBatch {
         let atlas = atlas();
@@ -789,7 +807,12 @@ mod tests {
         ] {
             assert!(items.contains(&Item::Option(opt)), "{opt:?}");
         }
-        for setting in [Switch::BlockVibration, Switch::ImpulseTriggers] {
+        for setting in [
+            Switch::BlockVibration,
+            Switch::ImpulseTriggers,
+            Switch::MixedInput,
+            Switch::TrackpadShortcuts,
+        ] {
             assert!(items.contains(&Item::Switch(setting)), "{setting:?}");
         }
     }
@@ -813,6 +836,15 @@ mod tests {
             ui.click(&mut s, at, SIZE, false, false, false);
             assert!(!read(&s) && ui.changed(), "{item:?}");
         }
+        let mut general = self::ui(Page::General);
+        draw(&mut general, &s, None);
+        let at = general.point_at(&s, SIZE, Item::Switch(Switch::MixedInput));
+        general.click(&mut s, at, SIZE, false, false, false);
+        assert!(s.controller.mixed_input && general.changed());
+        assert!(!s.controller.trackpad_shortcuts);
+        let at = general.point_at(&s, SIZE, Item::Switch(Switch::TrackpadShortcuts));
+        general.click(&mut s, at, SIZE, false, false, false);
+        assert!(s.controller.trackpad_shortcuts);
     }
 
     /// Undo comes with a change, the game's binding of a button too, and goes when a value is
@@ -847,8 +879,8 @@ mod tests {
         assert!(!ui.changed());
     }
 
-    /// A press makes the host wait for a button; meanwhile the row is marked and the strip names
-    /// the button that cancels. Cancelled, it reads as before and nothing changed.
+    /// A press makes the host wait for a button; meanwhile the row is marked and the strip says
+    /// a click or a key cancels (no pad button is reserved, so Start stays bindable).
     #[test]
     fn a_binding_row_waits_for_a_button_and_cancelling_changes_nothing() {
         let mut s = Settings::default();
@@ -868,9 +900,8 @@ mod tests {
         let waiting = Some(Capture::Pad(JUMP));
         let shown = drawn(&mut ui, &s, waiting);
         assert!(shown.ends_with("> A <"), "{shown}");
-        let start = Glyph::menu(MenuJob::Start, Glyphs::default()).label();
         let said = strip(&mut ui, &s, waiting, jump).unwrap();
-        assert!(said.contains(start) && said.contains("cancels"), "{said}");
+        assert!(said.contains("cancels"), "{said}");
         // Another row's wait doesn't mark this one.
         let other = Some(Capture::Pad("key.sneak"));
         let unmarked = drawn(&mut ui, &s, other);

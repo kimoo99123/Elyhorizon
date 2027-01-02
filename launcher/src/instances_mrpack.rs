@@ -27,7 +27,7 @@ pub fn game_of(index: &Value) -> Result<(String, Option<Loader>), String> {
             "neoforge" => Kind::NeoForge,
             other => {
                 return Err(format!(
-                    "The pack needs {other}, which Horizon can't install."
+                    "The pack needs {other}, which KNG Client can't install."
                 ))
             }
         };
@@ -39,7 +39,7 @@ pub fn game_of(index: &Value) -> Result<(String, Option<Loader>), String> {
             .ok_or_else(|| format!("The pack's {key} has no version."))?;
         if !plausible_version(version) {
             return Err(format!(
-                "The pack's {key} version isn't one Horizon can use."
+                "The pack's {key} version isn't one KNG Client can use."
             ));
         }
         loader = Some(Loader {
@@ -72,7 +72,7 @@ pub fn import(file: &Path, progress: &dyn Fn(&str, f32)) -> Result<Instance, Str
         let made = instances::create_java(name, &minecraft)?;
         *made_id.borrow_mut() = Some(made.id.clone());
         match &loader {
-            Some(loader) => instances::edit(&made.id, |m| {
+            Some(loader) => instances::edit_id(&made.id, |m| {
                 m.java.get_or_insert_with(Default::default).loader = Some(loader.clone())
             }),
             None => Ok(made),
@@ -80,7 +80,7 @@ pub fn import(file: &Path, progress: &dyn Fn(&str, f32)) -> Result<Instance, Str
     });
     // A pack that failed half way leaves no instance behind.
     if let (Err(_), Some(id)) = (&made, made_id.into_inner()) {
-        let _ = instances::delete(&id);
+        let _ = instances::delete_id_with_selection(&id);
     }
     made
 }

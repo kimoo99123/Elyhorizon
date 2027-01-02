@@ -8,12 +8,193 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+fn write_registry_report(resources: &Path) {
+    fs::write(resources.join("registries.json"), "{}").unwrap();
+}
+
+/// A world the game has open is not read while it writes it, and the copy
+/// leaves the lock file out.
+#[test]
+fn a_world_open_in_the_game_is_not_copied() {
+    let dir = scratch("copy-open");
+    let from = dir.join("saves/Open");
+    fs::create_dir_all(&from).unwrap();
+    fs::write(from.join("level.dat"), b"level").unwrap();
+    let to = dir.join("server/world");
+    {
+        let _game = crate::worlds::lock_world(&from).unwrap();
+        let error = copy_world(&from, &to).unwrap_err();
+        assert!(error.contains("is open in the game"), "{error}");
+        assert!(!to.exists(), "nothing is written while the game holds it");
+    }
+    copy_world(&from, &to).unwrap();
+    assert_eq!(fs::read(to.join("level.dat")).unwrap(), b"level");
+    assert!(!to.join("session.lock").exists(), "the lock file stays out");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A version's staging folders keep the whole name: `with_extension` turned
+/// 26.3 into `26.copying`, so two versions shared one staging folder.
+#[test]
+fn a_versions_staging_folder_keeps_its_whole_name() {
+    let files = Path::new("game-files/horizon-client/26.3");
+    assert_eq!(
+        staging(files, "copying"),
+        PathBuf::from("game-files/horizon-client/26.3.copying")
+    );
+    assert_eq!(
+        staging(files, "old"),
+        PathBuf::from("game-files/horizon-client/26.3.old")
+    );
+    assert_ne!(
+        staging(files, "copying"),
+        staging(Path::new("game-files/horizon-client/26.4.1"), "copying"),
+        "two versions do not stage into one folder"
+    );
+}
+
+/// A folder just copied is renamed once a scanner lets go of a file in it.
+#[cfg(windows)]
+#[test]
+fn a_folder_with_a_file_held_for_a_moment_is_still_renamed() {
+    let dir = scratch("busy-rename");
+    let (from, to) = (dir.join("26.3.copying"), dir.join("26.3"));
+    fs::create_dir_all(&from).unwrap();
+    fs::write(from.join("file"), b"game").unwrap();
+    let held = fs::File::open(from.join("file")).unwrap();
+    let refused = fs::rename(&from, &to).unwrap_err();
+    assert_eq!(refused.raw_os_error(), Some(5), "{refused}");
+    let scanner = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        drop(held);
+    });
+    runtime_setup::rename_folder(&from, &to).unwrap();
+    scanner.join().unwrap();
+    assert_eq!(fs::read(to.join("file")).unwrap(), b"game");
+    assert!(!from.exists());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Only a refusal is tried again, and it is the error once the waits are spent.
+#[cfg(windows)]
+#[test]
+fn a_busy_rename_gives_up_after_its_waits() {
+    let run = |code: i32| {
+        let mut tries = 0;
+        let result = runtime_setup::retry_busy(&[0, 0], || {
+            tries += 1;
+            Err(std::io::Error::from_raw_os_error(code))
+        });
+        (result.unwrap_err().raw_os_error(), tries)
+    };
+    assert_eq!(run(5), (Some(5), 3));
+    assert_eq!(run(32), (Some(32), 3));
+    assert_eq!(run(2), (Some(2), 1), "a missing folder is not waited for");
+}
+
+#[test]
+fn free_port_wraps_and_finds_65535() {
+    // Deterministic: availability is asked of the predicate, never of real sockets.
+    // 65535 itself is searched (the range is inclusive): with 65534 taken the
+    // only candidate the predicate offers is 65535.
+    assert_eq!(free_port_by(65534, &[65534], &|p| p == 65535), Some(65535));
+    // With 65535 taken the search wraps to the unprivileged range, never 0.
+    assert_eq!(free_port_by(65535, &[65535], &|p| p == 1024), Some(1024));
+    // A taken start moves up one.
+    assert_eq!(free_port_by(25565, &[25565], &|p| p == 25566), Some(25566));
+    // Exhausted: no candidate is verified free, so no port is reported (never the
+    // taken/unbindable `from` presented as free).
+    assert_eq!(free_port_by(25565, &[], &|_| false), None);
+    assert_eq!(free_port_by(65535, &[65535], &|_| false), None);
+}
+
 #[test]
 fn folder_names_are_plain() {
     assert_eq!(slug("Ludo's Survival!"), "ludo-s-survival");
     assert_eq!(slug("  "), "server");
     assert_eq!(slug("Été 2026"), "t-2026");
+    // Windows device names are not folder names.
+    assert_eq!(slug("CON"), "con-1");
+    assert_eq!(slug("nul"), "nul-1");
+    assert_eq!(slug("LPT9"), "lpt9-1");
+    assert_eq!(slug("console"), "console");
+    assert_eq!(slug("com10"), "com10");
     assert_eq!(service_suffix(Path::new("/x/My World")), "my-world");
+}
+
+/// A server whose folder is unreadable right now stays listed: creating or
+/// forgetting another one writes back every entry the file held, not just the
+/// ones `list()` shows.
+#[test]
+fn a_mutation_keeps_servers_whose_folder_is_missing() {
+    let dir = scratch("keep-missing");
+    let file = dir.join("servers.json");
+    let entry = |name: &str, slug: &str| Entry {
+        name: name.into(),
+        dir: dir.join(slug),
+        host: None,
+    };
+    let present = entry("Present", "servers/present");
+    fs::create_dir_all(&present.dir).unwrap();
+    save_list_at(
+        &file,
+        &[present.clone(), entry("Unplugged", "servers/unplugged")],
+    )
+    .unwrap();
+    assert_eq!(list_in(&file).len(), 1, "the unplugged one is not shown");
+    add_in(&file, entry("Third", "servers/third")).unwrap();
+    let names: Vec<String> = entries_at(&file)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, ["Present", "Unplugged", "Third"]);
+    forget_in(&file, &present.dir).unwrap();
+    let names: Vec<String> = entries_at(&file)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(names, ["Unplugged", "Third"]);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A list that is there but unreadable is not silently rewritten from
+/// nothing: another window's half-written file must not erase every server.
+#[test]
+fn an_unreadable_list_is_not_rewritten() {
+    let dir = scratch("unreadable-list");
+    let file = dir.join("servers.json");
+    fs::write(&file, "{not json").unwrap();
+    let entry = Entry {
+        name: "New".into(),
+        dir: dir.join("servers/new"),
+        host: None,
+    };
+    let error = add_in(&file, entry).unwrap_err();
+    assert!(error.contains("servers.json"), "{error}");
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "{not json",
+        "the file is left as it is"
+    );
+    assert!(
+        list_in(&file).is_empty(),
+        "the page shows none rather than failing"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_panel_port_never_lands_on_the_game_port() {
+    // Everything below the game port is taken or busy, and the game port
+    // itself binds: the panel scan must skip it, not select it.
+    let (port, panel) = create_ports_with(&[], |p| p >= 25565);
+    assert_eq!(port, 25565);
+    assert_eq!(panel, 25566);
+    // The common case: distinct first choices.
+    let (port, panel) = create_ports_with(&[25565, 8130], |_| true);
+    assert_eq!((port, panel), (25566, 8131));
 }
 
 #[test]
@@ -66,18 +247,26 @@ fn create_asks_init_and_config_set() {
 fn programs_are_laid_out_as_install_sh_does() {
     let root = scratch("runtime");
     let version = root.join("versions/v1");
-    fs::create_dir_all(version.join(".local/horizon-client/26.3")).unwrap();
+    fs::create_dir_all(
+        version
+            .join(".local/horizon-client")
+            .join(crate::browser::GAME),
+    )
+    .unwrap();
     fs::write(version.join(PROGRAM), "server").unwrap();
     fs::write(version.join("horizon-client"), "game").unwrap();
     fs::write(version.join(".installed"), "").unwrap();
     crate::game_app::ensure(&version).unwrap();
     fs::write(
-        version.join(".local/horizon-client/26.3/horizon-resources.json"),
+        version
+            .join(".local/horizon-client")
+            .join(crate::browser::GAME)
+            .join("horizon-resources.json"),
         "{}",
     )
     .unwrap();
     let rt = root.join("runtime");
-    set_up_in(&rt, &version, "v1", "26.3").unwrap();
+    set_up_in(&rt, &version, "v1", crate::browser::GAME).unwrap();
     assert_eq!(
         fs::read_to_string(rt.join("current").join(PROGRAM)).unwrap(),
         "server"
@@ -90,20 +279,26 @@ fn programs_are_laid_out_as_install_sh_does() {
     assert!(!rt.join("releases/v1/Horizon.app").exists());
     // The release finds the game files where horizon-server looks: .local beside it.
     assert!(rt
-        .join("current/.local/horizon-client/26.3/horizon-resources.json")
+        .join("current/.local/horizon-client")
+        .join(crate::browser::GAME)
+        .join("horizon-resources.json")
         .is_file());
     // Again with newer game files: only they change, swapped in whole.
     fs::write(
-        version.join(".local/horizon-client/26.3/horizon-resources.json"),
+        version
+            .join(".local/horizon-client")
+            .join(crate::browser::GAME)
+            .join("horizon-resources.json"),
         "{\"new\":1}",
     )
     .unwrap();
-    set_up_in(&rt, &version, "v1", "26.3").unwrap();
+    set_up_in(&rt, &version, "v1", crate::browser::GAME).unwrap();
     assert_eq!(
-        fs::read_to_string(game_files(&rt, "26.3").join("horizon-resources.json")).unwrap(),
+        fs::read_to_string(game_files(&rt, crate::browser::GAME).join("horizon-resources.json"))
+            .unwrap(),
         "{\"new\":1}"
     );
-    assert!(!game_files(&rt, "26.3").with_extension("old").exists());
+    assert!(!staging(&game_files(&rt, crate::browser::GAME), "old").exists());
     fs::remove_dir_all(&root).unwrap();
 }
 
@@ -111,28 +306,36 @@ fn programs_are_laid_out_as_install_sh_does() {
 fn a_release_carries_the_completion_marker_the_game_opens() {
     let root = scratch("runtime-marker");
     let version = root.join("versions/v1");
-    fs::create_dir_all(version.join(".local/horizon-client/26.3")).unwrap();
+    fs::create_dir_all(
+        version
+            .join(".local/horizon-client")
+            .join(crate::browser::GAME),
+    )
+    .unwrap();
     fs::write(version.join(PROGRAM), "server").unwrap();
     fs::write(version.join(crate::backend::CLIENT), "game").unwrap();
     fs::write(version.join(".installed"), "").unwrap();
     fs::write(
-        version.join(".local/horizon-client/26.3/horizon-resources.json"),
+        version
+            .join(".local/horizon-client")
+            .join(crate::browser::GAME)
+            .join("horizon-resources.json"),
         "{}",
     )
     .unwrap();
     let rt = root.join("runtime");
-    set_up_in(&rt, &version, "v1", "26.3").unwrap();
+    set_up_in(&rt, &version, "v1", crate::browser::GAME).unwrap();
     let marker = rt.join("releases/v1/.installed");
     assert!(marker.is_file());
     assert_eq!(fs::metadata(&marker).unwrap().len(), 0);
     // A release an older launcher laid down has no marker: setting up again restores it.
     fs::remove_file(&marker).unwrap();
-    set_up_in(&rt, &version, "v1", "26.3").unwrap();
+    set_up_in(&rt, &version, "v1", crate::browser::GAME).unwrap();
     assert!(marker.is_file());
     assert_eq!(fs::metadata(&marker).unwrap().len(), 0);
     // The engine opens an empty regular file: a marker that is not one is replaced, not trusted.
     fs::write(&marker, "installed").unwrap();
-    set_up_in(&rt, &version, "v1", "26.3").unwrap();
+    set_up_in(&rt, &version, "v1", crate::browser::GAME).unwrap();
     assert_eq!(fs::metadata(&marker).unwrap().len(), 0);
     fs::remove_dir_all(&root).unwrap();
 }
@@ -171,14 +374,17 @@ fn the_engine_finds_every_unit_it_leases_registered() {
     // A prepared version, the runtime `set_up` lays down from it, and a server folder.
     let data = backend::data_dir();
     let version = data.join("versions/v1");
-    let prepared = version.join(".local/horizon-client/26.3");
+    let prepared = version
+        .join(".local/horizon-client")
+        .join(crate::browser::GAME);
     fs::create_dir_all(&prepared).unwrap();
     fs::write(version.join(PROGRAM), "server").unwrap();
     fs::write(version.join(crate::backend::CLIENT), "game").unwrap();
     fs::write(version.join(".installed"), "").unwrap();
     fs::write(prepared.join("horizon-resources.json"), "{}").unwrap();
+    write_registry_report(&prepared);
     let rt = runtime_root();
-    set_up_in(&rt, &version, "v1", "26.3").unwrap();
+    set_up_in(&rt, &version, "v1", crate::browser::GAME).unwrap();
     let server = data.join("servers/survival");
     fs::create_dir_all(&server).unwrap();
     // A release an older launcher laid down has no marker, and run_managed supplies it.
@@ -188,7 +394,7 @@ fn the_engine_finds_every_unit_it_leases_registered() {
     let mut engine = Command::new(rt.join("current").join(crate::backend::CLIENT));
     engine
         .arg("--resources")
-        .arg(game_files(&rt, "26.3"))
+        .arg(game_files(&rt, crate::browser::GAME))
         .current_dir(&server);
     let leases = lease_engine(&engine, &data).unwrap();
 
@@ -222,6 +428,80 @@ fn the_engine_finds_every_unit_it_leases_registered() {
     assert!(
         missing.is_empty(),
         "units the game cannot lease: {missing:?}"
+    );
+}
+
+/// When the server list cannot be saved, the just-initialized folder goes
+/// away with the failure instead of staying orphaned and unlisted (its ports
+/// would not be reserved either, as `ports_taken` reads the list).
+#[cfg(unix)]
+#[test]
+fn a_server_whose_listing_fails_leaves_no_folder_behind() {
+    use std::os::unix::fs::PermissionsExt;
+    // A child process's own launcher home, like the lease test's.
+    const ACTOR: &str = "HORIZON_SERVER_CREATE_TEST_ACTOR";
+    if std::env::var_os(ACTOR).is_none() {
+        let launcher_home = tempfile::tempdir().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--include-ignored",
+                "--exact",
+                "servers::tests::a_server_whose_listing_fails_leaves_no_folder_behind",
+                "--nocapture",
+            ])
+            .env(ACTOR, "1")
+            .env("HORIZON_LAUNCHER_HOME", launcher_home.path())
+            .env("HORIZON_HOME", launcher_home.path().join("home"))
+            .env("XDG_DATA_HOME", launcher_home.path().join("xdg-data"))
+            .env("XDG_CONFIG_HOME", launcher_home.path().join("xdg-config"))
+            .env("HORIZON_LAUNCHER_NO_SELF_UPDATE", "1")
+            .env("HORIZON_NO_AUDIO", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(
+            stdout.contains("test result: ok. 1 passed;"),
+            "exact-name child did not run one test:\n{stdout}\n{stderr}"
+        );
+        return;
+    }
+    // A prepared version laid out as the lease test's, with a stub server
+    // program that accepts every command.
+    let data = backend::data_dir();
+    let version = data.join("versions/v1");
+    let prepared = version
+        .join(".local/horizon-client")
+        .join(horizon_platform::version::VERSION_ID);
+    fs::create_dir_all(&prepared).unwrap();
+    fs::write(version.join(PROGRAM), "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(version.join(PROGRAM), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(version.join(crate::backend::CLIENT), "game").unwrap();
+    fs::write(version.join(".installed"), "").unwrap();
+    fs::write(prepared.join("horizon-resources.json"), "{}").unwrap();
+    write_registry_report(&prepared);
+    set_up_in(
+        &runtime_root(),
+        &version,
+        "v1",
+        horizon_platform::version::VERSION_ID,
+    )
+    .unwrap();
+    assert!(program().is_some() && game_files_ready());
+    // A directory at `servers.json` fails `add()` (while `ports_taken()` tolerates an unreadable
+    // list), so `create()` still creates the folder, runs `init` and `settings`, then fails when
+    // updating the listing and removes the new folder.
+    fs::create_dir_all(data.join("servers.json")).unwrap();
+    let spec = NewServer {
+        name: "Friends".into(),
+        eula: true,
+        ..NewServer::default()
+    };
+    let error = create(&spec, Some("v1"), &|_| {}).unwrap_err();
+    assert!(
+        !data.join("servers/friends").exists(),
+        "no orphan folder behind the failed listing: {error:?}"
     );
 }
 
@@ -263,17 +543,17 @@ fn problems_say_what_to_do() {
     assert!(port.message.contains("already used"), "{}", port.message);
     assert!(matches!(port.fix, Some(Fix::UsePort(p)) if p > 25565));
     let files = Problem::explain_with(
-        "horizon-server: no prepared game files. Horizon reads them from",
+        "horizon-server: no prepared game files. KNG Client reads them from",
         "",
         &dir,
     );
-    assert_eq!(files.fix, Some(Fix::Prepare));
+    assert_eq!(files.fix, Some(Fix::Prepare(None)));
     let reports = Problem::explain_with(
         "",
         "**** FAILED TO BIND TO PORT!\nThe exception was: registries.json not found next to the resources",
         &dir,
     );
-    assert_eq!(reports.fix, Some(Fix::Prepare));
+    assert_eq!(reports.fix, Some(Fix::Prepare(None)));
     let other = Problem::explain_with("horizon-server: a server is already running in x", "", &dir);
     assert_eq!(other, Problem::plain("A server is already running in x"));
     fs::remove_dir_all(&dir).unwrap();
@@ -470,5 +750,5 @@ fn only_horizon_server_tasks_are_background_servers() {
 #[test]
 fn a_server_command_refuses_the_game_home() {
     let refused = command(&crate::backend::game_home(), &["status"]).unwrap_err();
-    assert!(refused.contains("Horizon"), "{refused}");
+    assert!(refused.contains("KNG Client"), "{refused}");
 }

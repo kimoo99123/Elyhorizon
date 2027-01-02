@@ -10,6 +10,7 @@
 use quote::{ToTokens, format_ident, quote};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use syn::visit::Visit;
 use syn::{ImplItem, Item};
 
@@ -125,10 +126,12 @@ const PLACE_MACROS: &[&str] = &[
 
 /// One source module: its items, from its file or its inline `mod` block.
 pub(crate) struct Module {
-    pub(crate) items: Vec<Item>,
+    /// Shared: a path is followed by reading its modules' items while more modules are parsed.
+    pub(crate) items: Rc<Vec<Item>>,
 }
 
 /// The game crate's modules by path, parsed lazily from the pinned source.
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct Source {
     root: PathBuf,
     /// The crates whose modules are in `files`.
@@ -330,6 +333,7 @@ impl Source {
                     })
                     .ok_or_else(|| format!("no module {path}"))?
             };
+            let items = Rc::new(items);
             self.parsed.insert(path.to_owned(), Module { items });
         }
         Ok(&self.parsed[path])
@@ -354,7 +358,7 @@ impl Source {
         };
         let items = module.items.clone();
         let mut out = module_macros(&items);
-        for item in &items {
+        for item in items.iter() {
             if let Item::Mod(child) = item
                 && child.attrs.iter().any(|a| a.path().is_ident("macro_use"))
             {
@@ -541,7 +545,7 @@ pub(crate) fn find(source: &mut Source, target: &str) -> Result<Found, (&'static
         .items
         .clone();
     let mut found = Vec::new();
-    for item in &items {
+    for item in items.iter() {
         match item {
             Item::Fn(function) if owner.is_empty() && function.sig.ident == name => {
                 found.push(Found {
@@ -975,6 +979,7 @@ pub fn generate(
                     }
                 }
                 sig.constness = None;
+                sized_self(&mut declared);
                 // `Game<'_>` and `Game<'g>` alike are named with elided lifetimes in expressions.
                 let mut elided = (**self_ty).clone();
                 struct Elide;
@@ -1055,6 +1060,7 @@ pub fn generate(
         }
     }
     let mut bridge_traits = Vec::new();
+    let mut bridge_names = Vec::new();
     for bridge in &extras.bridges {
         match bridge_trait(&mut source, bridge) {
             Ok((path, trait_name, tokens)) => {
@@ -1068,6 +1074,7 @@ pub fn generate(
                     syn::parse_str(&path.replacen("horizon_client", "crate", 1))
                         .expect("a module path");
                 bridge_traits.push(quote!(pub use #mirror::#trait_name;));
+                bridge_names.push(trait_name);
             }
             Err((code, why)) => refusals.push(refuse(&bridge.id, code, why)),
         }
@@ -1095,7 +1102,11 @@ pub fn generate(
     }
     let mut libs = Vec::new();
     for (source_crate, tree) in &mut trees {
-        let bridges = source_crate == "horizon_client" && !bridge_traits.is_empty();
+        let bridges: &[syn::Ident] = if source_crate == "horizon_client" {
+            &bridge_names
+        } else {
+            &[]
+        };
         let (used, roots) = if source_crate != "horizon_client" {
             let mut used = extras.idents.clone();
             idents_in(&tree_tokens(tree), &mut used);
@@ -1131,7 +1142,7 @@ pub fn generate(
                     .collect());
             }
         };
-        let bridge_module = bridges.then(|| {
+        let bridge_module = (!bridges.is_empty()).then(|| {
             quote! {
                 /// The bridges' traits, which every mirror module imports.
                 #[doc(hidden)]
@@ -1524,6 +1535,72 @@ fn qualify_self_sig(
     syn::visit_mut::VisitMut::visit_signature_mut(&mut QualifySelf::new(owner, self_ty, path), sig);
 }
 
+/// A signature declared in a generated helper trait, with the `Sized` bound a by-value `Self`
+/// needs there: in the trait `Self` may be unsized, so `Option<Self>` (or `Self` itself) in a
+/// parameter or the return fails with E0277 without it. A `Self` behind a reference, a pointer
+/// or a `Box`/`Rc`/`Arc` needs no bound and gets none.
+fn sized_self(sig: &mut syn::Signature) {
+    struct ByValue(bool);
+    impl ByValue {
+        /// Behind a reference or pointer a bare `Self` may stay unsized, but a container
+        /// around it (`&Option<Self>`) still needs the bound.
+        fn visit_pointee(&mut self, ty: &syn::Type) {
+            if !matches!(ty, syn::Type::Path(path) if path.path.is_ident("Self")) {
+                syn::visit::Visit::visit_type(self, ty);
+            }
+        }
+    }
+    impl<'ast> syn::visit::Visit<'ast> for ByValue {
+        fn visit_type(&mut self, ty: &'ast syn::Type) {
+            match ty {
+                syn::Type::Reference(reference) => self.visit_pointee(&reference.elem),
+                syn::Type::Ptr(ptr) => self.visit_pointee(&ptr.elem),
+                syn::Type::Path(path) if path.path.is_ident("Self") => self.0 = true,
+                syn::Type::Path(path)
+                    if path.path.segments.last().is_some_and(|segment| {
+                        matches!(segment.ident.to_string().as_str(), "Box" | "Rc" | "Arc")
+                    }) && matches!(
+                        &path.path.segments.last().expect("a segment").arguments,
+                        syn::PathArguments::AngleBracketed(args)
+                            if args.args.len() == 1
+                                && matches!(&args.args[0], syn::GenericArgument::Type(inner) if matches!(inner, syn::Type::Path(inner) if inner.path.is_ident("Self")))
+                    ) => {}
+                _ => syn::visit::visit_type(self, ty),
+            }
+        }
+    }
+    let mut by_value = ByValue(false);
+    if let Some(receiver) = sig.receiver() {
+        if receiver.reference.is_some() {
+            by_value.visit_pointee(&receiver.ty);
+        } else {
+            syn::visit::Visit::visit_type(&mut by_value, &receiver.ty);
+        }
+    }
+    for input in &sig.inputs {
+        if let syn::FnArg::Typed(typed) = input {
+            syn::visit::Visit::visit_type(&mut by_value, &typed.ty);
+        }
+    }
+    syn::visit::Visit::visit_return_type(&mut by_value, &sig.output);
+    if !by_value.0 {
+        return;
+    }
+    let clause = sig.generics.make_where_clause();
+    let already = clause.predicates.iter().any(|predicate| {
+        matches!(predicate, syn::WherePredicate::Type(predicate)
+            if matches!(&predicate.bounded_ty, syn::Type::Path(path) if path.path.is_ident("Self"))
+                && predicate.bounds.iter().any(|bound| matches!(bound,
+                    syn::TypeParamBound::Trait(trait_bound)
+                        if matches!(trait_bound.modifier, syn::TraitBoundModifier::None)
+                            && trait_bound.path.segments.last()
+                                .is_some_and(|segment| segment.ident == "Sized"))))
+    });
+    if !already {
+        clause.predicates.push(syn::parse_quote!(Self: Sized));
+    }
+}
+
 /// An invoker's signature moves into a trait of its own, where `Self::Item` names nothing: an
 /// item of the trait `owner` implements is written `<Type as Trait>::Item`, and any other is
 /// refused, naming it.
@@ -1583,7 +1660,7 @@ fn crate_mirror(
     source: &mut Source,
     krate: &str,
     tree: &mut Tree,
-    bridges: bool,
+    bridges: &[syn::Ident],
     used: Option<&BTreeSet<String>>,
 ) -> Result<proc_macro2::TokenStream, String> {
     crate_mirror_rooted(source, krate, tree, bridges, used, None)
@@ -1594,7 +1671,7 @@ fn crate_mirror_rooted(
     source: &mut Source,
     krate: &str,
     tree: &mut Tree,
-    bridges: bool,
+    bridges: &[syn::Ident],
     used: Option<&BTreeSet<String>>,
     roots: Option<&BTreeSet<String>>,
 ) -> Result<proc_macro2::TokenStream, String> {
@@ -1611,7 +1688,7 @@ fn mirror(
     source: &mut Source,
     path: &str,
     tree: &Tree,
-    bridges: bool,
+    bridges: &[syn::Ident],
     used: Option<&BTreeSet<String>>,
     files: Option<&[PathBuf]>,
 ) -> Result<proc_macro2::TokenStream, String> {
@@ -1624,7 +1701,7 @@ fn mirror_rooted(
     source: &mut Source,
     path: &str,
     tree: &Tree,
-    bridges: bool,
+    bridges: &[syn::Ident],
     used: Option<&BTreeSet<String>>,
     roots: Option<&BTreeSet<String>>,
     files: Option<&[PathBuf]>,
@@ -1640,7 +1717,7 @@ fn mirror_rooted(
                         .items,
                 );
             }
-            items
+            Rc::new(items)
         }
         None => source.module(path)?.items.clone(),
     };
@@ -1760,9 +1837,12 @@ fn mirror_rooted(
             || !matches!(syn::parse2::<Item>((*copy).clone()),
                 Ok(Item::Fn(item)) if !functions.contains(&item.sig.ident.to_string()))
     });
-    let bridge_import = bridges.then(|| {
+    // By name, and as `_` since only the methods are called: horizon-mixins takes a glob as one
+    // that may shadow `format!`/`vec!`/`matches!`, and would refuse every mod's mixin into a
+    // function that calls one of them.
+    let bridge_import = (!bridges.is_empty()).then(|| {
         quote!(
-            use crate::__fnr_bridges::*;
+            use crate::__fnr_bridges::{#(#bridges as _),*};
         )
     });
     // The explicit re-exports name every item the module defines; the glob is there only for
@@ -1848,6 +1928,7 @@ fn bridge_trait(
             }
         }
         sig.ident = method.clone();
+        sized_self(&mut sig);
         invoker_self_items(&mut sig, owner).map_err(|why| ("E_MIXIN_BRIDGE_TARGET", why))?;
         let call = match &owner.trait_ {
             Some((_, path, _)) => quote!(<#self_ty as #path>::#original(#(#args),*)),
@@ -2268,15 +2349,7 @@ mod tests {
         std::fs::write(package.join("src/lib.rs"), "pub mod render {}\n").unwrap();
         let mut source = Source {
             root: root.path().to_owned(),
-            loaded: BTreeSet::new(),
-            files: BTreeMap::new(),
-            parsed: BTreeMap::new(),
-            local_macros: BTreeSet::new(),
-            libraries: BTreeMap::new(),
-            owners: BTreeMap::new(),
-            cache: Cache::default(),
-            hashes: BTreeMap::new(),
-            stale: None,
+            ..Default::default()
         };
         assert!(source.load("horizon_mod_render"));
         assert_eq!(
@@ -2390,29 +2463,22 @@ mod tests {
     #[test]
     fn lower_ancestors_do_not_export_unwidened_private_items() {
         let mut source = Source {
-            root: PathBuf::new(),
-            loaded: BTreeSet::new(),
-            files: BTreeMap::new(),
             parsed: BTreeMap::from([(
                 "lower::ancestor".to_owned(),
                 Module {
                     items: syn::parse_file("fn private_helper() {} pub fn public_helper() {}")
                         .unwrap()
-                        .items,
+                        .items
+                        .into(),
                 },
             )]),
-            local_macros: BTreeSet::new(),
-            libraries: BTreeMap::new(),
-            owners: BTreeMap::new(),
-            cache: Cache::default(),
-            hashes: BTreeMap::new(),
-            stale: None,
+            ..Default::default()
         };
         let ancestor = mirror(
             &mut source,
             "lower::ancestor",
             &Tree::default(),
-            false,
+            &[],
             None,
             None,
         )
@@ -2424,14 +2490,14 @@ mod tests {
         target.copies.push(quote!(
             pub fn copy() {}
         ));
-        let target = mirror(&mut source, "lower::ancestor", &target, false, None, None)
+        let target = mirror(&mut source, "lower::ancestor", &target, &[], None, None)
             .unwrap()
             .to_string();
         assert!(target.contains("private_helper"));
         source.parsed.insert(
             "horizon_client::game".to_owned(),
             Module {
-                items: syn::parse_file("fn game_helper() {}").unwrap().items,
+                items: syn::parse_file("fn game_helper() {}").unwrap().items.into(),
             },
         );
         assert!(
@@ -2439,7 +2505,7 @@ mod tests {
                 &mut source,
                 "horizon_client::game",
                 &Tree::default(),
-                false,
+                &[],
                 None,
                 None
             )
@@ -2453,29 +2519,22 @@ mod tests {
     fn a_module_and_a_function_of_one_name_are_re_exported_once() {
         // `mobs.rs` has `pub mod render;` and `pub fn render`: one `use` imports both.
         let mut source = Source {
-            root: PathBuf::new(),
-            loaded: BTreeSet::new(),
-            files: BTreeMap::new(),
             parsed: BTreeMap::from([(
                 "lower::mobs".to_owned(),
                 Module {
                     items: syn::parse_file("pub mod render {} pub fn render() {}")
                         .unwrap()
-                        .items,
+                        .items
+                        .into(),
                 },
             )]),
-            local_macros: BTreeSet::new(),
-            libraries: BTreeMap::new(),
-            owners: BTreeMap::new(),
-            cache: Cache::default(),
-            hashes: BTreeMap::new(),
-            stale: None,
+            ..Default::default()
         };
         let out = mirror(
             &mut source,
             "lower::mobs",
             &Tree::default(),
-            false,
+            &[],
             None,
             None,
         )
@@ -2500,22 +2559,15 @@ mod tests {
         .unwrap();
         let mut source = Source {
             root: dir.clone(),
-            loaded: BTreeSet::new(),
             files: BTreeMap::from([("fixture".to_owned(), vec![file])]),
-            parsed: BTreeMap::new(),
-            local_macros: BTreeSet::new(),
-            libraries: BTreeMap::new(),
-            owners: BTreeMap::new(),
-            cache: Cache::default(),
-            hashes: BTreeMap::new(),
-            stale: None,
+            ..Default::default()
         };
         let used = BTreeSet::from(["Arc".to_owned()]);
         let out = mirror(
             &mut source,
             "fixture",
             &Tree::default(),
-            false,
+            &[],
             Some(&used),
             None,
         )
@@ -2539,17 +2591,10 @@ mod tests {
         std::fs::write(&included, "use std::rc::Rc;").unwrap();
         let mut source = Source {
             root: dir.clone(),
-            loaded: BTreeSet::new(),
             files: BTreeMap::from([("fixture".to_owned(), vec![outer, included])]),
-            parsed: BTreeMap::new(),
-            local_macros: BTreeSet::new(),
-            libraries: BTreeMap::new(),
-            owners: BTreeMap::new(),
-            cache: Cache::default(),
-            hashes: BTreeMap::new(),
-            stale: None,
+            ..Default::default()
         };
-        let out = mirror(&mut source, "fixture", &Tree::default(), false, None, None).unwrap();
+        let out = mirror(&mut source, "fixture", &Tree::default(), &[], None, None).unwrap();
         let parsed: syn::File = syn::parse2(out).unwrap();
         let imports: Vec<String> = uses(&parsed.items)
             .iter()
@@ -2557,6 +2602,72 @@ mod tests {
             .collect();
         assert_eq!(imports, ["std :: sync :: Arc", "std :: rc :: Rc"]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// horizon-mixins refuses a bare `format!`, `vec!` or `matches!` in a module with a glob
+    /// import, so one mod's bridge must not put one into the modules other mods' mixins target.
+    #[test]
+    fn bridges_are_imported_by_name_into_every_mirror_module() {
+        let mut source = Source {
+            parsed: BTreeMap::from(
+                [
+                    ("horizon_client::game", "pub mod hud {} pub struct Game;"),
+                    (
+                        "horizon_client::game::hud",
+                        "fn lines() -> Vec<u8> { vec![1] }",
+                    ),
+                ]
+                .map(|(path, text)| {
+                    let items = syn::parse_file(text).unwrap().items.into();
+                    (path.to_owned(), Module { items })
+                }),
+            ),
+            ..Default::default()
+        };
+        let mut tree = Tree::default();
+        let hud = tree.children.entry("hud".to_owned()).or_default();
+        hud.own.insert("lines".to_owned());
+        hud.copies.push(quote!(
+            fn lines() -> Vec<u8> {
+                vec![1]
+            }
+        ));
+        let bridges = [
+            format_ident!("__Fnr_Bridge_first"),
+            format_ident!("__Fnr_Bridge_second"),
+        ];
+        let out = mirror(
+            &mut source,
+            "horizon_client::game",
+            &tree,
+            &bridges,
+            None,
+            None,
+        )
+        .unwrap();
+        let game: syn::File = syn::parse2(out).unwrap();
+        let hud = game
+            .items
+            .iter()
+            .find_map(|item| match item {
+                Item::Mod(item) if item.ident == "hud" => item.content.clone(),
+                _ => None,
+            })
+            .unwrap()
+            .1;
+        for items in [&game.items, &hud] {
+            let imports: Vec<String> = items
+                .iter()
+                .filter_map(|item| match item {
+                    Item::Use(item) => Some(item.tree.to_token_stream().to_string()),
+                    _ => None,
+                })
+                .collect();
+            let bridged = "crate :: __fnr_bridges :: \
+                           { __Fnr_Bridge_first as _ , __Fnr_Bridge_second as _ }";
+            assert!(imports.iter().any(|i| i == bridged), "{imports:?}");
+            assert!(!imports.iter().any(|i| i.contains('*')), "{imports:?}");
+        }
     }
 
     #[test]
@@ -2600,7 +2711,11 @@ mod tests {
         assert!(lib.contains(
             "pubmod__fnr_bridges{pubusecrate::game::__Fnr_Bridge___horizon_mixins_m_ticks;}"
         ));
-        assert!(lib.contains("usecrate::__fnr_bridges::*;"));
+        assert!(
+            lib.contains("usecrate::__fnr_bridges::__Fnr_Bridge___horizon_mixins_m_ticksas_;"),
+            "{}",
+            crate_.libs[0].1
+        );
         let error = generate_here(
             &[],
             &Extras {
@@ -3000,6 +3115,69 @@ mod census {
         assert_eq!(
             invoker_self_items(&mut sig, &owner).unwrap_err(),
             "an invoker's signature names `Self::Other`, which a bridge cannot name; bridge a function whose signature spells the type out"
+        );
+    }
+
+    #[test]
+    fn a_by_value_self_in_a_helper_declaration_gets_its_sized_bound() {
+        let declared = |sig: syn::Signature| {
+            let mut sig = sig;
+            sized_self(&mut sig);
+            sig.to_token_stream().to_string().replace(' ', "")
+        };
+        // The #18578 case: `Option<Self>` in a helper trait is E0277 without the bound.
+        assert_eq!(
+            declared(syn::parse_quote!(fn next(&self) -> Option<Self>)),
+            "fnnext(&self)->Option<Self>whereSelf:Sized"
+        );
+        assert_eq!(
+            declared(syn::parse_quote!(fn take(&self, other: Self) -> bool)),
+            "fntake(&self,other:Self)->boolwhereSelf:Sized"
+        );
+        // Behind a reference or a box, `Self` may stay unsized: no bound is added.
+        assert_eq!(
+            declared(syn::parse_quote!(fn peek(&self) -> Option<&Self>)),
+            "fnpeek(&self)->Option<&Self>"
+        );
+        assert_eq!(
+            declared(syn::parse_quote!(fn boxed(&self) -> Box<Self>)),
+            "fnboxed(&self)->Box<Self>"
+        );
+        // A bound already written is not written twice.
+        assert_eq!(
+            declared(syn::parse_quote!(fn next(&self) -> Option<Self> where Self: Sized)),
+            "fnnext(&self)->Option<Self>whereSelf:Sized"
+        );
+        assert_eq!(
+            declared(syn::parse_quote!(fn next(&self) -> Option<Self> where Self: Clone + Sized)),
+            "fnnext(&self)->Option<Self>whereSelf:Clone+Sized"
+        );
+        // A trait whose name merely starts with `Sized` is not the bound.
+        assert_eq!(
+            declared(syn::parse_quote!(fn next(&self) -> Option<Self> where Self: SizedMarker)),
+            "fnnext(&self)->Option<Self>whereSelf:SizedMarker,Self:Sized"
+        );
+        // A boxed receiver may stay unsized; a bare one may not.
+        assert_eq!(
+            declared(syn::parse_quote!(fn boxed(self: Box<Self>) -> bool)),
+            "fnboxed(self:Box<Self>)->bool"
+        );
+        assert_eq!(
+            declared(syn::parse_quote!(fn owned(self) -> bool)),
+            "fnowned(self)->boolwhereSelf:Sized"
+        );
+        // A container behind a reference or pointer still needs the bound.
+        assert_eq!(
+            declared(syn::parse_quote!(fn peek(&self) -> &Option<Self>)),
+            "fnpeek(&self)->&Option<Self>whereSelf:Sized"
+        );
+        assert_eq!(
+            declared(syn::parse_quote!(fn peek(&self) -> *const Option<Self>)),
+            "fnpeek(&self)->*constOption<Self>whereSelf:Sized"
+        );
+        assert_eq!(
+            declared(syn::parse_quote!(fn peek(&self) -> *const Self)),
+            "fnpeek(&self)->*constSelf"
         );
     }
 }

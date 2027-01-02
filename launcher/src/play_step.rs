@@ -2,7 +2,10 @@
 //! the assets, updating registry mods, reading the sign-in, a pack's carried mods and the Java
 //! jars can take minutes on a modded instance, and the window said only "Starting".
 use horizon_launcher::backend::{self, Msg};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Instant;
 
 /// Says the start's step: a line on stderr, so a terminal run shows where Play stops (#12179),
 /// and `shown` to the window's label and Console.
@@ -48,10 +51,23 @@ impl PlayStep {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
+
+    /// Closing the window sets the Stop of the start under way, which `backend::start_game`
+    /// reads once the run folder is set up; a start that ended (its Stop dropped) is left alone.
+    #[test]
+    fn closing_the_window_stops_the_start_under_way() {
+        let stop = Arc::new(AtomicBool::new(false));
+        track(&stop);
+        stop_on_quit();
+        assert!(stop.load(Ordering::Relaxed));
+        drop(stop);
+        stop_on_quit();
+    }
 
     /// The steps a start's thread says reach the window in their order, each shown as it arrives
-    /// and kept for the Console, and the step clears when the start ends; one said after the end
-    /// is dropped.
+    /// and kept for the Console, each timed once it ends, and the step clears when the start
+    /// ends; one said after the end is dropped.
     #[test]
     fn steps_reach_the_window_in_order_and_clear_when_the_start_ends() {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -60,14 +76,21 @@ mod tests {
             "Reading the sign-in…",
             "Preparing Java jars…",
         ];
+        let names = ["assets", "sign_in", "jars"];
         std::thread::spawn(move || {
-            for step in steps {
-                say(&tx, "a step", step.to_owned());
+            let mut timed = Steps::new(&tx);
+            for (name, step) in names.into_iter().zip(steps) {
+                timed.say(name, "a step", step.to_owned());
             }
-            let _ = tx.send(Msg::JarClient {
-                run: None,
-                prepared: Box::new(Err("refused".into())),
-            });
+            timed.end();
+            send_now(
+                &tx,
+                Msg::JarClient {
+                    run: None,
+                    started: Box::new(Err("refused".into())),
+                    found: Box::default(),
+                },
+            );
             say(&tx, "late", "Too late…".to_owned());
         })
         .join()
@@ -75,8 +98,13 @@ mod tests {
 
         let mut step = PlayStep::default();
         let (mut starting, mut shown, mut console) = (true, Vec::new(), Vec::new());
+        let mut times = Vec::new();
         for message in rx.try_iter() {
             match message {
+                Msg::PlayTime(name, _) => {
+                    times.push(name);
+                    continue;
+                }
                 Msg::PlayStep(said) => console.extend(step.said(starting, said)),
                 Msg::JarClient { .. } => starting = false,
                 _ => panic!("another message"),
@@ -85,6 +113,7 @@ mod tests {
             shown.push(step.now().map(str::to_owned));
         }
         assert_eq!(console, steps);
+        assert_eq!(times, names, "every step timed once, in order");
         let some = |s: &str| Some(s.to_owned());
         assert_eq!(
             shown,

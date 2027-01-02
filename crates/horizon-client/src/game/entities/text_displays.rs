@@ -1,6 +1,7 @@
 //! Server text displays: metadata, interpolation, billboard transforms and world text.
-use super::Game;
+use super::{Game, dragon::wrap64};
 use horizon_assets::item_model::DisplayContext;
+use horizon_client::gfx::native_entity::EntityKind;
 use horizon_client::{
     gfx::TEXT_POLYGON_OFFSET_OVERLAY,
     items::ItemStack,
@@ -53,6 +54,28 @@ pub(super) struct RemoteTextDisplay {
     /// `Entity.vehicle`: the mob it rides (`SetPassengers`), which places it
     /// every tick (`positionRider`), as NPC plugins hang a name over a head.
     pub(super) vehicle: Option<u32>,
+    /// `Entity.DATA_CUSTOM_NAME` synced by the server.
+    pub(super) custom_name: Option<horizon_client::text::Text>,
+    /// When the level took it in, among the displays: `ClientLevel.entitiesForRendering`
+    /// keeps entities in the order they were added (`EntityLookup`'s linked map), and that is
+    /// the order they draw in.
+    spawned: u64,
+}
+
+/// The order displays were added in (`RemoteTextDisplay::spawned`).
+static SPAWNED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `displays` that pass `keep` in the order the level took them in, as vanilla draws its
+/// entities. A server's GUI made of displays draws a translucent card over the panel spawned
+/// before it; in the map's own order, which changes as displays come and go, the card could
+/// draw first and hide the panel behind it from the depth test.
+fn in_spawn_order(
+    displays: &mut std::collections::HashMap<i32, RemoteTextDisplay>,
+    keep: impl Fn(&RemoteTextDisplay) -> bool,
+) -> Vec<(&i32, &mut RemoteTextDisplay)> {
+    let mut order: Vec<_> = displays.iter_mut().filter(|(_, d)| keep(d)).collect();
+    order.sort_unstable_by_key(|(_, d)| d.spawned);
+    order
 }
 
 /// `Display.RENDER_STATE_IDS` and `TextDisplay.TEXT_RENDER_STATE_IDS`: the
@@ -88,6 +111,8 @@ impl RemoteTextDisplay {
             last_progress: 0.0,
             lines: None,
             vehicle: None,
+            custom_name: None,
+            spawned: SPAWNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
     /// `Camera.alignWithEntity`'s view of a display, a server cutscene's
@@ -107,6 +132,11 @@ impl RemoteTextDisplay {
             mount: None,
         }
     }
+    /// `DisplayRenderer` uses `Entity.getYRot(partial)` and `getXRot(partial)`. Only yaw wraps.
+    fn render_rotation(&self, partial: f32) -> [f32; 2] {
+        let view = self.camera_view();
+        [view.view_y_rot(partial), view.view_x_rot(partial)]
+    }
     /// Where a passenger of this display sits, this tick and the last
     /// (`Display`'s box is 0 by 0, so its passenger attachment is its feet).
     pub(super) fn seat(&self) -> (glam::DVec3, glam::DVec3) {
@@ -114,14 +144,19 @@ impl RemoteTextDisplay {
     }
     /// `Entity.positionRider` through `setPos`: where its vehicle seats it this
     /// tick. The previous position stays the last tick's, so it moves smoothly
-    /// with the vehicle; a teleport's interpolation no longer applies.
+    /// with the vehicle; a teleport's position no longer applies. Its turn does:
+    /// `ClientLevel.tickPassenger` runs the rider's `InterpolationHandler` as any
+    /// other entity's (`Entity.commonTick`), before `rideTick` seats it.
     pub(super) fn ride(&mut self, at: glam::DVec3) {
         self.position = at;
         self.target = at;
-        self.steps = 0;
     }
     pub(super) fn position(&self) -> glam::DVec3 {
         self.position
+    }
+    /// The pose of this tick, not of the frame between two.
+    pub(super) fn tick_rotation(&self) -> [f32; 2] {
+        self.rotation
     }
     fn progress(&self, partial: f32) -> f32 {
         if self.duration <= 0 {
@@ -160,6 +195,17 @@ impl RemoteTextDisplay {
         }
     }
     pub fn metadata(&mut self, values: &[(u8, i32, Value)]) {
+        for (index, _, value) in values {
+            match (index, value) {
+                (2, Value::OptText(name)) => {
+                    self.custom_name = name.as_ref().map(horizon_client::entity_nbt::name_text);
+                }
+                (2, Value::Text(name)) => {
+                    self.custom_name = Some(horizon_client::entity_nbt::name_text(name));
+                }
+                _ => {}
+            }
+        }
         self.start_dirty |= values.iter().any(|v| v.0 == 8);
         self.duration_dirty |= values.iter().any(|v| v.0 == 9);
         self.dirty |= values.iter().any(|v| renders(v.0));
@@ -170,11 +216,15 @@ impl RemoteTextDisplay {
         self.previous = self.position;
         self.old_rotation = self.rotation;
         if self.steps > 0 {
-            self.position += (self.target - self.position) / f64::from(self.steps);
-            for i in 0..2 {
-                self.rotation[i] +=
-                    angle(self.target_rotation[i] - self.rotation[i]) / self.steps as f32;
-            }
+            // `LinearInterpolationHandler.doInterpolate`.
+            let alpha = 1.0 / f64::from(self.steps);
+            self.position += (self.target - self.position) * alpha;
+            let [yaw, pitch] = self.rotation.map(f64::from);
+            let [to_yaw, to_pitch] = self.target_rotation.map(f64::from);
+            self.turn(
+                (yaw + alpha * wrap64(to_yaw - yaw)) as f32 % 360.0,
+                (pitch + alpha * (to_pitch - pitch)) as f32,
+            );
             self.steps -= 1;
         }
         if self.start_dirty {
@@ -196,29 +246,47 @@ impl RemoteTextDisplay {
         self.start_dirty = false;
         self.duration_dirty = false;
     }
-    fn move_to(&mut self, position: [f64; 3], rotation: Option<(f32, f32)>) {
-        self.target = position.into();
-        if let Some((yaw, pitch)) = rotation {
-            self.target_rotation = [yaw, pitch];
+    /// `AbstractInterpolationHandler.interpolateTo`, over `teleport_duration` ticks. What the
+    /// packet leaves out keeps its own target, and a target sent again does not start over.
+    fn move_to(&mut self, position: Option<[f64; 3]>, rotation: Option<(f32, f32)>) {
+        let moving = self.steps > 0;
+        let (at, turned) = if moving {
+            (self.target, self.target_rotation)
+        } else {
+            (self.position, self.rotation)
+        };
+        let target = position.map_or(at, glam::DVec3::from);
+        let target_rotation = rotation.map_or(turned, <[f32; 2]>::from);
+        let steps = self.data.teleport_duration;
+        if steps != 0 && moving && (target, target_rotation) == (at, turned) {
+            return;
         }
-        self.steps = self.data.teleport_duration.clamp(0, 59);
-        if self.steps == 0 {
-            self.position = self.target;
-            self.previous = self.target;
-            self.rotation = self.target_rotation;
+        self.target = target;
+        self.target_rotation = target_rotation;
+        self.steps = steps;
+        if steps == 0 {
+            self.position = target;
+            self.previous = target;
+            self.turn(target_rotation[0], target_rotation[1]);
             self.old_rotation = self.rotation;
         }
     }
-}
-fn angle(d: f32) -> f32 {
-    (d + 180.0).rem_euclid(360.0) - 180.0
+    /// `Entity.setYRot` and `setXRot`, which keeps a pitch within a quarter turn of level.
+    fn turn(&mut self, yaw: f32, pitch: f32) {
+        if yaw.is_finite() {
+            self.rotation[0] = yaw;
+        }
+        if pitch.is_finite() {
+            self.rotation[1] = (pitch % 360.0).clamp(-90.0, 90.0);
+        }
+    }
 }
 
 impl Game<'_> {
     pub(super) fn move_remote_text_display(
         &mut self,
         id: i32,
-        position: [f64; 3],
+        position: Option<[f64; 3]>,
         rotation: Option<(f32, f32)>,
     ) {
         if let Some(d) = self.text_displays.get_mut(&id) {
@@ -230,14 +298,15 @@ impl Game<'_> {
             display.tick();
         }
     }
-    /// The camera's yaw and pitch as `DisplayRenderer` reads them (the
-    /// front view turns around).
+    /// The active camera's yaw and pitch as `DisplayRenderer` reads them
+    /// (`Camera.yRot` / `Camera.xRot`), covering a spectated entity's view,
+    /// third-person front mirroring, a bed's view and a mod's camera pose
+    /// rather than the local player's own look.
     fn display_camera_angles(&self) -> [f32; 2] {
-        if self.camera_type == horizon_client::camera::CameraType::ThirdPersonFront {
-            [self.yaw + 180.0, -self.pitch]
-        } else {
-            [self.yaw, self.pitch]
-        }
+        let (yaw, pitch) = self
+            .posed_rotation
+            .unwrap_or((self.view.y_rot, self.view.x_rot));
+        [yaw, pitch]
     }
     /// `DisplayRenderer.getBlockLightLevel` and `getSkyLightLevel`: the
     /// brightness override, else the light at the entity.
@@ -302,15 +371,26 @@ impl Game<'_> {
     ) {
         let angles = self.display_camera_angles();
         let scale = self.view_scale();
+        // Asked while the displays are still in place, for a mod that reads them.
+        let looks = if Self::item_looks_change() {
+            self.display_item_looks(camera, partial, scale)
+        } else {
+            Default::default()
+        };
         let mut displays = std::mem::take(&mut self.text_displays);
+        let renderer = &self.pack.item_renderer;
+        let mut items =
+            horizon_client::item_render::ItemDisplayFrame::new(renderer, &self.gui.atlas.sprites);
+        let lights = horizon_client::block_entity_render::diffuse_lights(self.nether_lighting());
         for shows in [Shows::Block, Shows::Item] {
-            let kind = if shows == Shows::Block {
-                "minecraft:block_display"
+            let (kind, span) = if shows == Shows::Block {
+                ("minecraft:block_display", "eg_block_displays")
             } else {
-                "minecraft:item_display"
+                ("minecraft:item_display", "eg_item_displays")
             };
+            let _span = horizon_client::spans::guard(span);
             self.mark_entity(out.len(), kind);
-            for (id, display) in displays.iter_mut().filter(|(_, d)| d.shows == shows) {
+            for (id, display) in in_spawn_order(&mut displays, |d| d.shows == shows) {
                 display.last_progress = display.progress(partial as f32);
                 let d = display.shown.blend(&display.from, display.last_progress);
                 let position = display.previous.lerp(display.position, partial);
@@ -319,20 +399,45 @@ impl Game<'_> {
                 let Some(seen) = sight.filter(|s| s.camera || display.block.is_some()) else {
                     continue;
                 };
-                let rotation = std::array::from_fn(|i| {
-                    display.old_rotation[i]
-                        + angle(display.rotation[i] - display.old_rotation[i]) * partial as f32
-                });
+                let rotation = display.render_rotation(partial as f32);
                 let matrix = glam::Mat4::from_translation((position - camera).as_vec3())
                     * d.matrix(rotation, angles);
                 if !matrix.is_finite() {
                     continue;
                 }
                 let light = Self::display_light(&self.world, &d, position);
+                // The outline color comes from the latest metadata, outside the interpolated pose.
+                let outline = || {
+                    seen.camera
+                        .then(|| self.display_outline(*id as u32, kind, display.data.glow_color))
+                        .flatten()
+                };
+                if !self.mod_entity_pre(camera, out, || {
+                    super::native_thing_draw::Thing::new(
+                        *id as u32,
+                        kind,
+                        partial as f32,
+                        display.previous,
+                        display.position,
+                    )
+                    .turned(Some(display.old_rotation), display.rotation)
+                    .aged(display.age as f32)
+                    .lit(light)
+                    .seen(seen.camera)
+                    .outlined(outline())
+                }) {
+                    continue;
+                }
                 let start = out.len();
                 if let Some(state) = display.block {
                     // BlockModelResolver.update: model seed 42.
-                    self.block_model_vertices(state, 42, matrix, light, true, out);
+                    if self.block_model_vertices(state, 42, matrix, light, true, out) {
+                        // `BlockModelRenderState.setupModel`: a model with a translucent face is
+                        // drawn whole from the translucent item sheet, after every opaque entity.
+                        for vertex in &mut out[start..] {
+                            vertex.layer |= horizon_client::gfx::TRANSLUCENT_ITEM_OVERLAY;
+                        }
+                    }
                     // CompositeBlockModel.update: the special model of a chest,
                     // head, banner and the like comes on top of the block model.
                     if self
@@ -343,9 +448,12 @@ impl Game<'_> {
                         .strip_prefix("minecraft:")
                         .is_some_and(has_special_model)
                     {
-                        let packed =
-                            ((((light & 0xFF) / 16) << 4) | (((light >> 8) & 0xFF) / 16)) as u8;
-                        self.special_block_model(state, matrix, packed, out);
+                        self.special_block_model(
+                            state,
+                            matrix,
+                            super::minecarts::special_light(light),
+                            out,
+                        );
                     }
                     if seen.camera {
                         self.lit_entity(start..out.len());
@@ -365,23 +473,92 @@ impl Game<'_> {
                         9 => DisplayContext::OnShelf,
                         _ => DisplayContext::None,
                     };
-                    // updateForNonLiving: seeded by the entity id.
-                    let state = self.resolve_item(stack, context, None, *id);
                     let pose = matrix * glam::Mat4::from_rotation_y(std::f32::consts::PI);
-                    self.submit_item_world(&state, pose, light, out);
+                    let item_start = out.len();
+                    self.mark_material(item_start, &stack.item, EntityKind::Item);
+                    let drawn = looks
+                        .get(id)
+                        .map_or_else(|| self.drawn_stack(stack), std::borrow::Cow::Borrowed);
+                    if let Some((model, hdr)) = self.static_item_for_draw(&drawn, context) {
+                        let mut sink = self.item_world_sink(hdr, light, lights, out);
+                        items.submit(model, &self.item_host(), pose, &mut sink);
+                    } else {
+                        // updateForNonLiving: seed a dynamic model by the entity id.
+                        let state = self.resolve_drawn_into(
+                            &drawn,
+                            context,
+                            None,
+                            *id,
+                            horizon_client::cit::Hand::Main,
+                            Vec::new(),
+                        );
+                        self.submit_item_world(&state, pose, light, out);
+                    }
+                    self.lit_item(item_start..out.len(), self.posed_vertices());
                 }
-                // The outline color comes from the latest metadata, outside the interpolated pose.
-                if seen.camera
-                    && start != out.len()
-                    && let Some(rgb) =
-                        self.display_outline(*id as u32, kind, display.data.glow_color)
+                if start != out.len()
+                    && let Some(rgb) = outline()
                 {
                     self.mark_outline(&out[start..], rgb);
                 }
+                self.mod_entity_post(camera, out);
             }
         }
         self.mark_entity(out.len(), "");
         self.text_displays = displays;
+    }
+    /// The `drawn_text` answers that differ, for the text displays [`Self::text_display_geometry`]
+    /// is about to draw.
+    fn replaced_display_texts(
+        &self,
+        camera: glam::DVec3,
+        partial: f64,
+        scale: f64,
+    ) -> std::collections::HashMap<i32, std::sync::Arc<horizon_client::text::Text>> {
+        let mut replaced = std::collections::HashMap::new();
+        for (&id, display) in &self.text_displays {
+            if display.shows != Shows::Text {
+                continue;
+            }
+            let progress = display.progress(partial as f32);
+            let shown = display.shown.blend(&display.from, progress).text;
+            let position = display.previous.lerp(display.position, partial);
+            if shown.is_empty() || !self.display_in_view(camera, position, &display.data, scale) {
+                continue;
+            }
+            // Legacy `§` codes reach the mods as styles, as in the Tab list and sidebar.
+            let input = shown.resolved();
+            let mut text = (*input).clone();
+            self.drawn_text(mod_api::DrawnTextKind::TextDisplay, &mut text);
+            if text != *input {
+                replaced.insert(id, std::sync::Arc::new(text));
+            }
+        }
+        replaced
+    }
+    /// What the mods' item looks answer for the item displays on screen.
+    fn display_item_looks(
+        &self,
+        camera: glam::DVec3,
+        partial: f64,
+        scale: f64,
+    ) -> std::collections::HashMap<i32, horizon_client::items::ItemStack> {
+        let mut looks = std::collections::HashMap::new();
+        for (&id, display) in &self.text_displays {
+            let Some(stack) = display
+                .item
+                .as_ref()
+                .filter(|_| display.shows == Shows::Item)
+            else {
+                continue;
+            };
+            let position = display.previous.lerp(display.position, partial);
+            let sight = self.display_sight(camera, position, &display.data, scale);
+            if sight.is_some_and(|s| s.camera) {
+                looks.insert(id, self.drawn_stack(stack).into_owned());
+            }
+        }
+        looks
     }
     /// `TextDisplayRenderer.submitInner` uses zero for the text outline color.
     pub(super) fn text_display_geometry(
@@ -391,82 +568,120 @@ impl Game<'_> {
         normal: &mut Vec<Vertex>,
         see_through: &mut Vec<Vertex>,
     ) {
+        let _span = horizon_client::spans::guard("eg_text_displays");
         self.text_display_vertices = 0;
         self.mark_translucent_entity(normal.len(), "minecraft:text_display");
         let angles = self.display_camera_angles();
         let scale = self.view_scale();
         let background = self.settings.text_background(0.25);
+        // Asked while the displays are still in place, for a mod that reads them.
+        let replaced = mod_api::__private::listened(mod_api::HookId::DrawnText)
+            .then(|| self.replaced_display_texts(camera, partial, scale));
         let mut displays = std::mem::take(&mut self.text_displays);
-        for display in displays.values_mut().filter(|d| d.shows == Shows::Text) {
+        // Drawn after every opaque line (`CachedQuads::blended_and_solid`): a background a pack's
+        // shader spreads over the screen must not hide the texts of the displays after it.
+        let mut blended = Vec::new();
+        for (id, display) in in_spawn_order(&mut displays, |d| d.shows == Shows::Text) {
             display.last_progress = display.progress(partial as f32);
-            let d = display.shown.blend(&display.from, display.last_progress);
+            let mut d = display.shown.blend(&display.from, display.last_progress);
             let position = display.previous.lerp(display.position, partial);
             if d.text.is_empty() || !self.display_in_view(camera, position, &display.data, scale) {
                 // Out of view: its glyphs stay cached for when it comes back.
                 continue;
             }
-            let cached = display.lines.take();
-            let rotation = std::array::from_fn(|i| {
-                display.old_rotation[i]
-                    + angle(display.rotation[i] - display.old_rotation[i]) * partial as f32
-            });
-            let mut cached = cached
-                .filter(|c| {
-                    c.matches(
-                        &d,
-                        background,
-                        self.gui.atlas.font.epoch(),
-                        self.gui.atlas.revision,
-                    )
-                })
-                .unwrap_or_else(|| CachedQuads::new(&self.gui.atlas, &d, background));
+            if let Some(text) = replaced.as_ref().and_then(|r| r.get(id)) {
+                d.text = text.clone();
+                if d.text.is_empty() {
+                    continue;
+                }
+            }
+            let rotation = display.render_rotation(partial as f32);
+            let cached = match &mut display.lines {
+                Some(cached) => {
+                    cached.refresh(&self.gui.atlas, &d, background);
+                    cached
+                }
+                empty @ None => empty.insert(CachedQuads::new(&self.gui.atlas, &d, background)),
+            };
             // A visited display keeps its geometry even when its transformed
             // bounds miss the frustum; rebuilding just to reject it costs more.
             self.map_patches.append(&mut cached.batch.patches);
-            let cached = display.lines.insert(cached);
             let matrix = glam::Mat4::from_translation((position - camera).as_vec3())
                 * d.matrix(rotation, angles)
                 * cached.lines.pose();
             if !matrix.is_finite() {
                 continue;
             }
-            if text_display::no_culling(display.data.width, display.data.height) {
+            if cached.batch.vertices.is_empty() {
+                continue;
+            }
+            // Vanilla never frustum-tests a display without a culling box. Testing the glyphs'
+            // transformed bounds is Horizon's shortcut, true only while they draw where they
+            // are: a pack's `core/text` may move them anywhere (GameUI puts its menus at
+            // y = -200000 and its vertex shader pins them to the screen).
+            if text_display::no_culling(display.data.width, display.data.height)
+                && !self.gui.atlas.text_shaders.has_world()
+            {
                 let (lo, hi) = cached.transformed_bounds(matrix);
-                if cached.batch.vertices.is_empty()
-                    || self
-                        .view_frustum
-                        .as_ref()
-                        .is_some_and(|v| !v.intersects(lo, hi))
+                if self
+                    .view_frustum
+                    .as_ref()
+                    .is_some_and(|v| !v.intersects(lo, hi))
                 {
                     continue;
                 }
             }
-            let batch = &cached.batch;
             let light = Self::display_light(&self.world, &d, position);
+            if !self.mod_entity_pre(camera, normal, || {
+                super::native_thing_draw::Thing::new(
+                    *id as u32,
+                    "minecraft:text_display",
+                    partial as f32,
+                    display.previous,
+                    display.position,
+                )
+                .turned(Some(display.old_rotation), display.rotation)
+                .aged(display.age as f32)
+                .lit(light)
+            }) {
+                continue;
+            }
             // Font.DisplayMode: SEE_THROUGH over everything, else POLYGON_OFFSET.
             let through = d.flags & 2 != 0;
-            let (out, layer) = if through {
-                (&mut *see_through, 2)
+            let layer = if through {
+                2
             } else {
-                (&mut *normal, TEXT_POLYGON_OFFSET_OVERLAY)
+                TEXT_POLYGON_OFFSET_OVERLAY
             };
-            for quad in batch.vertices.as_chunks::<6>().0 {
-                for i in text_display::CORNERS {
-                    let v = quad[i];
-                    let point =
-                        matrix.transform_point3(glam::Vec3::new(v.pos[0], v.pos[1], v.depth));
-                    out.push(v.world_text_vertex(point.to_array(), layer, light));
+            let put = |vertices: &[horizon_client::hud::HudVertex], out: &mut Vec<Vertex>| {
+                for quad in vertices.as_chunks::<6>().0 {
+                    for i in text_display::CORNERS {
+                        let v = quad[i];
+                        let point =
+                            matrix.transform_point3(glam::Vec3::new(v.pos[0], v.pos[1], v.depth));
+                        out.push(v.world_text_vertex(point.to_array(), layer, light));
+                    }
                 }
+            };
+            let (blends, solid) = cached.blended_and_solid();
+            if through {
+                put(blends, see_through);
+                put(solid, see_through);
+            } else {
+                put(blends, &mut blended);
+                put(solid, normal);
             }
-            self.text_display_vertices += batch.vertices.len() / 6 * 4;
+            self.text_display_vertices += cached.batch.vertices.len() / 6 * 4;
+            self.mod_entity_post(camera, normal);
         }
+        normal.append(&mut blended);
         self.text_displays = displays;
     }
 }
 
 /// Whether vanilla's built-in block models give this block a special model,
 /// drawn by its block-entity renderer.
-fn has_special_model(block: &str) -> bool {
+pub(super) fn has_special_model(block: &str) -> bool {
     matches!(
         block,
         "bell"
@@ -489,6 +704,38 @@ fn has_special_model(block: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Displays draw in the order the level took them in, whatever order the map keeps.
+    #[test]
+    fn displays_draw_in_the_order_they_were_added() {
+        use super::{RemoteTextDisplay, Shows, in_spawn_order};
+        let ids = [56664, 56665, 56644, 56645, 56674, 7, 90000, 3];
+        let mut displays = std::collections::HashMap::new();
+        for id in ids {
+            let shows = if id % 2 == 0 {
+                Shows::Text
+            } else {
+                Shows::Item
+            };
+            displays.insert(id, RemoteTextDisplay::new(shows, [0.0; 3], 0.0));
+        }
+        let all: Vec<i32> = in_spawn_order(&mut displays, |_| true)
+            .into_iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(all, ids);
+        let text: Vec<i32> = in_spawn_order(&mut displays, |d| d.shows == Shows::Text)
+            .into_iter()
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(text, [56664, 56644, 56674, 90000]);
+        // An entity added again under its id is the newest.
+        displays.insert(56644, RemoteTextDisplay::new(Shows::Text, [0.0; 3], 0.0));
+        let last = in_spawn_order(&mut displays, |_| true)
+            .last()
+            .map(|(id, _)| **id);
+        assert_eq!(last, Some(56644));
+    }
+
     use super::*;
     #[test]
     fn culled_display_keeps_quads_across_frame_rollover() {
@@ -502,12 +749,8 @@ mod tests {
         let allocation = cache.batch.vertices.as_ptr();
         display.lines = Some(cache);
         for _ in 0..2 {
-            let cached = display
-                .lines
-                .take()
-                .filter(|c| c.matches(&d, 0, atlas.font.epoch(), atlas.revision))
-                .unwrap_or_else(|| panic!("culled display rebuilt its glyphs"));
-            let cached = display.lines.insert(cached);
+            let cached = display.lines.as_mut().unwrap();
+            cached.refresh(&atlas, &d, 0);
             let matrix = glam::Mat4::from_translation(glam::Vec3::Z * 5.0) * cached.lines.pose();
             let (lo, _) = cached.transformed_bounds(matrix);
             assert!(lo.z > 0.0, "the display is behind the camera");
@@ -564,6 +807,25 @@ mod tests {
     }
 
     #[test]
+    fn fading_text_repaints_and_changes_draw_order_with_opacity() {
+        let atlas = horizon_client::hud::HudAtlas::boot();
+        let mut d = TextDisplayData {
+            text: std::sync::Arc::new(horizon_client::text::Text::literal("Shop")),
+            ..Default::default()
+        };
+        let mut cache = CachedQuads::new(&atlas, &d, 0);
+        let solid = cache.blended_and_solid().1;
+        assert!(!solid.is_empty());
+        let count = cache.batch.vertices.len();
+        d.opacity = 70;
+        cache.refresh(&atlas, &d, 0);
+        let (blended, solid) = cache.blended_and_solid();
+        assert_eq!(blended.len(), count);
+        assert!(solid.is_empty());
+        assert_eq!(blended.last().unwrap().color >> 24, 70);
+    }
+
+    #[test]
     fn transformed_text_bounds_reach_into_view_but_not_from_behind() {
         let atlas = horizon_client::hud::HudAtlas::boot();
         let d = TextDisplayData {
@@ -588,6 +850,17 @@ mod tests {
     }
 
     #[test]
+    fn a_display_pitches_through_level_between_ticks() {
+        let mut d = RemoteTextDisplay::new(Shows::Item, [0.0; 3], 350.0);
+        d.move_to(None, Some((350.0, -90.0)));
+        d.metadata(&[(10, 1, Value::Int(1))]);
+        d.move_to(None, Some((10.0, 90.0)));
+        d.tick();
+        assert_eq!(d.render_rotation(0.5), [360.0, 0.0]);
+        assert_eq!(d.render_rotation(1.0), [10.0, 90.0]);
+    }
+
+    #[test]
     fn metadata_and_position_interpolation_keep_their_separate_clocks() {
         let mut d = RemoteTextDisplay::new(Shows::Text, [0.0; 3], 0.0);
         d.tick();
@@ -599,7 +872,7 @@ mod tests {
         ]);
         d.tick();
         assert_eq!(d.shown.blend(&d.from, d.progress(0.5)).translation[0], 0.5);
-        d.move_to([2.0, 0.0, 0.0], Some((90.0, 0.0)));
+        d.move_to(Some([2.0, 0.0, 0.0]), Some((90.0, 0.0)));
         d.tick();
         assert_eq!(d.position.x, 1.0);
         assert_eq!(d.rotation[0], 45.0);
@@ -638,7 +911,7 @@ mod tests {
                 horizon_client::text_display::display_data(&game.persist.raw[&12], false);
             let mut client = RemoteTextDisplay::new(Shows::Text, [0.0; 3], 0.0);
             client.metadata(&metadata);
-            client.move_to(entity.position(game).unwrap(), None);
+            client.move_to(entity.position(game), None);
             client.tick();
             assert_eq!(client.position.x, 2.0);
             for _ in 0..3 {
@@ -655,7 +928,7 @@ mod tests {
     fn a_ridden_display_moves_from_seat_to_seat() {
         let mut d = RemoteTextDisplay::new(Shows::Text, [0.0, 64.0, 0.0], 0.0);
         d.metadata(&[(10, 1, Value::Int(3))]);
-        d.move_to([9.0, 64.0, 9.0], None);
+        d.move_to(Some([9.0, 64.0, 9.0]), None);
         let seat = glam::DVec3::new(0.0, 65.8, 0.0);
         d.ride(seat);
         assert_eq!(d.position, seat);
@@ -664,5 +937,314 @@ mod tests {
         let next = glam::DVec3::new(1.0, 65.8, 0.0);
         d.ride(next);
         assert_eq!((d.previous, d.position), (seat, next));
+    }
+
+    /// The turn a rider is sent is eased over its `teleport_duration` like any other display's:
+    /// only its position is the vehicle's.
+    #[test]
+    fn a_ridden_display_keeps_turning() {
+        let seat = glam::DVec3::new(0.0, 65.8, 0.0);
+        let mut d = RemoteTextDisplay::new(Shows::Item, seat.to_array(), 0.0);
+        d.metadata(&[(10, 1, Value::Int(4))]);
+        d.move_to(None, Some((40.0, 0.0)));
+        for yaw in [10.0, 20.0, 30.0, 40.0, 40.0] {
+            d.tick();
+            d.ride(seat);
+            assert_eq!((d.rotation[0], d.position), (yaw, seat));
+        }
+    }
+
+    /// A server may send the same target every tick: the move still ends on time. A pitch past
+    /// straight up stops there.
+    #[test]
+    fn a_target_sent_again_does_not_start_over() {
+        let mut d = RemoteTextDisplay::new(Shows::Item, [0.0; 3], 0.0);
+        d.metadata(&[(10, 1, Value::Int(4))]);
+        for (x, pitch) in [(1.0, 30.0), (2.0, 60.0), (3.0, 90.0), (4.0, 90.0)] {
+            d.move_to(Some([4.0, 0.0, 0.0]), Some((0.0, 120.0)));
+            d.tick();
+            assert_eq!((d.position.x, d.rotation[1]), (x, pitch));
+        }
+    }
+
+    /// `DisplayRenderer.extractRenderState` reads `entityRenderDispatcher.camera`'s
+    /// `yRot` and `xRot`, not the local player's own look: while spectating another
+    /// entity, turning the player with the mouse must not rotate billboarded
+    /// displays, and camera-pose / freecam overrides must orient them too.
+    #[test]
+    #[ignore = "daily"]
+    fn billboard_displays_follow_active_camera_not_player_look() {
+        use crate::game::{
+            native_entity_refs::tests::with_client_game, native_lifecycle::NativeLifecycle,
+        };
+        use horizon_client::{level_loading::Reason, motion::PlayerMotion};
+        use horizon_core::geometry::Vec3;
+        use horizon_protocol::{
+            connection::Pipe,
+            packets::play::{self, Clientbound as C, PositionPath, SpawnInfo},
+        };
+
+        with_client_game(|game| {
+            game.native_lifecycle = NativeLifecycle::default();
+            let (client, _server) = Pipe::pair();
+            game.connect_local(client, "DisplayCameraTest").unwrap();
+            let spawn = SpawnInfo {
+                dimension_type: 0,
+                dimension: "minecraft:overworld".into(),
+                game_type: 3,
+                previous_game_type: None,
+                flat: true,
+                last_death: None,
+                portal_cooldown: 0,
+                sea_level: 63,
+            };
+            game.enter_remote_dimension(&spawn, false, Reason::Other);
+            let remote = game.remote.as_mut().unwrap();
+            remote.logged_in = true;
+            remote.entity_id = 7;
+            game.player = Some(PlayerMotion::new(game.motion, Vec3::ZERO).unwrap());
+            game.yaw = 0.0;
+            game.pitch = 0.0;
+
+            let entity_types = game
+                .remote
+                .as_ref()
+                .unwrap()
+                .builtin
+                .get("minecraft:entity_type")
+                .unwrap();
+            let item_display = entity_types.id("minecraft:item_display").unwrap();
+            let text_display = entity_types.id("minecraft:text_display").unwrap();
+
+            // Camera entity at (0, 64, 0) facing yaw=90, pitch=-15.
+            game.handle_packet(C::AddEntity(play::AddEntity {
+                id: 21,
+                uuid: 21,
+                kind: item_display,
+                position: [0.0, 64.0, 0.0],
+                velocity: [0.0; 3],
+                pitch: 0,
+                yaw: 0,
+                head_yaw: 0,
+                data: 0,
+            }))
+            .unwrap();
+            game.handle_packet(C::EntityPositionSync(play::EntityPositionSync {
+                id: 21,
+                path: PositionPath::Linear([0.0, 64.0, 0.0]),
+                yaw: 90.0,
+                pitch: -15.0,
+                head_yaw: 90.0,
+                on_ground: false,
+            }))
+            .unwrap();
+
+            // Center-billboard text display riding the camera 4 blocks ahead in camera space.
+            game.handle_packet(C::AddEntity(play::AddEntity {
+                id: 22,
+                uuid: 22,
+                kind: text_display,
+                position: [0.0, 64.0, 0.0],
+                velocity: [0.0; 3],
+                pitch: 0,
+                yaw: 0,
+                head_yaw: 0,
+                data: 0,
+            }))
+            .unwrap();
+            game.handle_packet(C::SetPassengers(play::SetPassengers {
+                vehicle: 21,
+                passengers: vec![22],
+            }))
+            .unwrap();
+            game.handle_packet(C::SetEntityData(play::SetEntityData {
+                id: 22,
+                values: vec![
+                    (11, 26, Value::Floats(vec![0.0, 0.0, -4.0])),
+                    (15, 0, Value::Byte(3)), // BillboardConstraints::CENTER
+                    (
+                        23,
+                        5,
+                        Value::Text(horizon_core::nbt::Tag::String("Credits".into())),
+                    ),
+                    (27, 0, Value::Byte(2)), // SEE_THROUGH
+                ],
+            }))
+            .unwrap();
+            game.handle_packet(C::SetCamera(play::SetCamera { camera_id: 21 }))
+                .unwrap();
+
+            game.tick_text_displays();
+            game.position_riders();
+
+            let (camera, yaw, pitch) = game.camera_view(1.0).unwrap();
+            assert_eq!((yaw, pitch), (90.0, -15.0));
+            game.posed_rotation = Some((yaw, pitch));
+
+            let centroid = |game: &mut Game<'_>| -> glam::Vec3 {
+                let mut normal = Vec::new();
+                let mut see_through = Vec::new();
+                game.text_display_geometry(camera, 1.0, &mut normal, &mut see_through);
+                assert!(!see_through.is_empty(), "text display produced no geometry");
+                let sum = see_through.iter().fold(glam::Vec3::ZERO, |acc, v| {
+                    acc + glam::Vec3::from_array(v.pos)
+                });
+                sum / see_through.len() as f32
+            };
+
+            // Forward for (yaw=90, pitch=-15) is (-cos 15, +sin 15, 0).
+            let expected_forward = glam::Vec3::new(
+                -15.0_f32.to_radians().cos(),
+                15.0_f32.to_radians().sin(),
+                0.0,
+            );
+            let before_turn = centroid(game);
+            assert!(
+                (before_turn.dot(expected_forward) - 4.0).abs() < 0.25 && before_turn.z.abs() < 0.5,
+                "display should sit 4 blocks ahead of the spectated camera, got {before_turn:?}"
+            );
+
+            // Moving the mouse still turns the local player, but must not move the display.
+            game.turn_player(400.0, 120.0);
+            assert!(
+                game.yaw.abs() > 1.0 && game.pitch.abs() > 1.0,
+                "mouse look turns the local player while spectating"
+            );
+            let after_turn = centroid(game);
+            assert_eq!(
+                after_turn, before_turn,
+                "turning the player while spectating must not rotate billboarded displays"
+            );
+
+            // A mod camera_pose override also orients display billboards.
+            game.posed_rotation = Some((180.0, 0.0));
+            let posed = centroid(game);
+            assert!(
+                (posed.z + 4.0).abs() < 0.25 && posed.x.abs() < 0.5,
+                "display should sit 4 blocks along -Z for posed yaw 180, got {posed:?}"
+            );
+        });
+    }
+
+    /// `BlockModelRenderState.setupModel`: a stained glass display is drawn with the translucent
+    /// items, after the opaque display behind it, whichever was added first.
+    #[test]
+    #[ignore = "daily"]
+    fn a_glass_block_display_does_not_hide_the_one_behind_it() {
+        crate::game::native_entity_refs::tests::with_client_game(|game| {
+            for (id, name) in [
+                (1, "minecraft:blue_stained_glass"),
+                (2, "minecraft:gold_block"),
+            ] {
+                let state = game.pack.assets.registry.default_state(name).unwrap();
+                let mut d = RemoteTextDisplay::new(Shows::Block, [0.0, 64.0, -2.0], 0.0);
+                d.block = Some(state);
+                d.tick();
+                game.text_displays.insert(id, d);
+            }
+            let mut out = Vec::new();
+            game.block_item_display_geometry(glam::DVec3::new(0.0, 64.0, 0.0), 1.0, &mut out);
+            let overlays: Vec<u32> = out.iter().step_by(4).map(|v| v.layer & 0xffff).collect();
+            let glass = horizon_client::gfx::TRANSLUCENT_ITEM_OVERLAY;
+            assert_eq!(overlays, [[glass; 6], [0; 6]].concat());
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_display_redraws_obfuscated_glyphs_without_accumulating_earlier_frames() {
+        super::super::native_entity_refs::tests::with_client_game(|game| {
+            let mut display = RemoteTextDisplay::new(Shows::Text, [0.0, 0.0, -5.0], 0.0);
+            display.data.text =
+                std::sync::Arc::new(horizon_client::text::Text::literal("Shop\n§k0123456789"));
+            display.tick();
+            game.text_displays.insert(1, display);
+            let mut draw = |seed| {
+                game.gui.atlas.font.reseed(seed);
+                let mut out = Vec::new();
+                game.text_display_geometry(glam::DVec3::ZERO, 1.0, &mut out, &mut Vec::new());
+                out.into_iter().map(|v| (v.pos, v.uv)).collect::<Vec<_>>()
+            };
+            let first = draw(12);
+            assert_ne!(draw(34), first);
+            assert_eq!(draw(12), first);
+        });
+    }
+
+    /// A mod's `drawn_text` answer is what a text display is wrapped and drawn from, while the
+    /// display keeps the server's text.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mod_replaces_a_text_display_s_text_only_as_drawn() {
+        use crate::game::native_entity_refs::tests::with_client_game;
+        use mod_api::{ClientHost, DrawnTextEvent, DrawnTextKind, Hooks, ModEntry};
+
+        struct Longer;
+
+        #[mod_api::__subscriptions]
+        impl Hooks for Longer {
+            fn drawn_text(&self, _: &dyn ClientHost, event: &mut DrawnTextEvent<'_>) {
+                assert_eq!(event.kind, DrawnTextKind::TextDisplay);
+                *event.text = mod_api::Text::literal("A far longer stand-in");
+            }
+        }
+
+        struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+        #[mod_api::__subscriptions]
+        impl Hooks for Recorder {
+            fn drawn_text(&self, _: &dyn ClientHost, event: &mut DrawnTextEvent<'_>) {
+                self.0.lock().unwrap().push(format!("{:?}", event.text));
+            }
+        }
+
+        with_client_game(|game| {
+            let mut display = RemoteTextDisplay::new(Shows::Text, [0.0, 0.0, -5.0], 0.0);
+            display.metadata(&[(
+                23,
+                5,
+                Value::Text(horizon_core::nbt::Tag::String("Zed".into())),
+            )]);
+            display.tick();
+            game.text_displays.insert(1, display);
+            let width = |game: &mut Game<'_>| {
+                let (mut normal, mut through) = (Vec::new(), Vec::new());
+                game.text_display_geometry(glam::DVec3::ZERO, 1.0, &mut normal, &mut through);
+                let display = &game.text_displays[&1];
+                assert_eq!(display.shown.text.plain(), "Zed");
+                let width = display.lines.as_ref().unwrap().lines.width;
+                (width, normal.len() + through.len())
+            };
+            let stock = width(game);
+            let mods = vec![ModEntry::new("longer", Box::new(Longer))].into();
+            let replaced = mod_platform::testing::with_mods(mods, || width(game));
+            assert!(replaced.0 > stock.0 * 3.0, "{replaced:?} against {stock:?}");
+            assert!(replaced.1 > stock.1, "{replaced:?} against {stock:?}");
+            assert_eq!(width(game), stock);
+
+            // A component's `§` codes reach the mods as styles, and an answer left alone
+            // replaces nothing.
+            let legacy = horizon_core::nbt::Tag::compound([(
+                "text",
+                horizon_core::nbt::Tag::String("§cZed".into()),
+            )]);
+            let display = game.text_displays.get_mut(&1).unwrap();
+            display.metadata(&[(23, 5, Value::Text(legacy))]);
+            display.tick();
+            let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mods = vec![ModEntry::new("recorder", Box::new(Recorder(seen.clone())))].into();
+            mod_platform::testing::with_mods(mods, || {
+                let scale = game.view_scale();
+                let replaced = game.replaced_display_texts(glam::DVec3::ZERO, 1.0, scale);
+                assert!(replaced.is_empty());
+            });
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert!(
+                seen[0].contains("Zed") && !seen[0].contains('§'),
+                "{}",
+                seen[0]
+            );
+        });
     }
 }

@@ -1,13 +1,13 @@
-//! Nightly (docs/release-flow.md): the only build Horizon ships since 2026-10-28, main plus the pull
+//! Nightly (docs/release-flow.md): the only build KNG Client ships since 2026-10-28, main plus the pull
 //! requests the trusted reviewers picked, published as the `nightly` pre-release a few times a day.
 //! Every launcher installs it as its update (`backend::horizon_update`), as its own version
 //! `nightly-<date>-<commit>`, beside the player's worlds, which it never touches. Its checksums must
-//! be the ones Horizon's releases list pins (`backend::install`).
+//! be the ones KNG Client's releases list pins (`backend::install`).
 //!
 //! Before that it was opt-in and played in its own "Nightly" instance (`instances/nightly/`):
 //! that instance, and its worlds, stay, and keep following the Nightly.
 use crate::backend::{self, Release};
-use crate::instances::{self, Channel};
+use crate::instances;
 use horizon_release_sign::NIGHTLY;
 
 /// The id of the instance (its folder in `instances/`) the opt-in Nightly played in.
@@ -15,20 +15,23 @@ pub const INSTANCE: &str = "nightly";
 
 /// The version a nightly installs as: `nightly-2026-10-28-0c02067`, from its title
 /// ("Nightly 2026-10-28 · 0c02067"), else its publication date.
-pub fn version_of(release: &Release) -> String {
+pub fn version_of(release: &Release) -> Option<String> {
     let mut words = release
         .name
         .strip_prefix("Nightly ")
         .unwrap_or_default()
         .split(" · ");
-    let date = words.next().filter(|d| is_date(d)).unwrap_or(&release.date);
+    let date = words
+        .next()
+        .filter(|d| is_date(d))
+        .or_else(|| is_date(&release.date).then_some(release.date.as_str()))?;
     let commit = words
         .next()
         .filter(|c| !c.is_empty() && c.chars().all(|c| c.is_ascii_hexdigit()));
-    match commit {
+    Some(match commit {
         Some(commit) => format!("{NIGHTLY}-{date}-{commit}"),
         None => format!("{NIGHTLY}-{date}"),
-    }
+    })
 }
 
 /// The date of a nightly's version (`nightly-2026-10-28-0c02067`), or None for any other version.
@@ -178,13 +181,16 @@ fn is_date(text: &str) -> bool {
                 c.is_ascii_digit()
             }
         })
+        && chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").is_ok()
 }
 
 /// After a Nightly update, older automatically installed Nightlies can go once no instance
 /// plays them. Manual and legacy installs stay.
 pub fn after_update(version: &str) {
     let installed = backend::installed();
-    let settings = backend::Settings::load();
+    let Ok(settings) = backend::Settings::load_checked() else {
+        return;
+    };
     let Ok(protected) = instances::protected_versions(&installed, &settings) else {
         return;
     };
@@ -215,7 +221,7 @@ pub struct StableBuild {
     pub week: Option<String>,
 }
 
-/// The last game release before Horizon shipped only Nightlies (docs/release-flow.md, "Nightly
+/// The last game release before KNG Client shipped only Nightlies (docs/release-flow.md, "Nightly
 /// channel"). It and every older tag stay full releases on GitHub, so `releases/latest` keeps
 /// pointing at a game build for servers, but they are too old to be Stable.
 const LAST_BEFORE_NIGHTLIES: &str = "v0.2.97";
@@ -339,11 +345,17 @@ fn newest_stable_release(installed: &[String]) -> Option<String> {
     newest(installed, |tag| {
         backend::is_game_tag(tag) && !tag.contains('-') && !before_nightlies(tag)
     })
+    .or_else(|| {
+        selected
+            .filter(|tag| !before_nightlies(tag))
+            .map(str::to_owned)
+    })
+    .or_else(|| newest(installed, |tag| date_of(tag).is_some()))
 }
 
-/// Reconstructs what the old Stable resolver played before the global pick became an instance pin.
-pub(crate) fn legacy_stable_latest(installed: &[String], selected: Option<&str>) -> Option<String> {
-    newest_stable_release(installed)
+/// Latest follows the newest installed Nightly. Keep an installed fallback until one arrives.
+pub fn latest_for(installed: &[String], selected: Option<&str>) -> Option<String> {
+    newest(installed, |tag| date_of(tag).is_some())
         .or_else(|| {
             selected
                 .filter(|tag| !before_nightlies(tag))
@@ -352,7 +364,7 @@ pub(crate) fn legacy_stable_latest(installed: &[String], selected: Option<&str>)
         .or_else(|| newest(installed, |tag| date_of(tag).is_some()))
 }
 
-/// The installed build a Horizon instance on Latest plays for its channel.
+/// The installed build a KNG Client instance on Latest plays for its channel.
 pub fn latest_for(
     channel: Channel,
     installed: &[String],
@@ -364,10 +376,8 @@ pub fn latest_for(
                 .iter()
                 .find(|tag| Some(tag.as_str()) == selected)
                 .cloned()
-        }),
-        Channel::Stable => stable_latest(installed),
-    }
-    .or_else(|| installed.first().cloned())
+        })
+        .or_else(|| installed.first().cloned())
 }
 
 fn newest(installed: &[String], keep: impl Fn(&str) -> bool) -> Option<String> {
@@ -390,193 +400,6 @@ fn newest(installed: &[String], keep: impl Fn(&str) -> bool) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn build(tag: &str, nightly: bool, asset: bool) -> Release {
-        Release {
-            tag: tag.into(),
-            name: String::new(),
-            body: String::new(),
-            date: String::new(),
-            time: String::new(),
-            asset: asset.then(|| ("horizon.tar.gz".into(), 1)),
-            prerelease: false,
-            nightly: nightly.then(|| "nightly".into()),
-        }
-    }
-
-    #[test]
-    fn stable_is_a_build_a_week_until_real_releases_exist() {
-        // 2026-11-09 is a Monday, 2026-11-08 the Sunday before it.
-        let mut releases = vec![
-            build("nightly-2026-11-13-aaaaaaa", true, true),
-            build("nightly-2026-11-12-bbbbbbb", true, true),
-            build("nightly-2026-11-10-ccccccc", true, true),
-            build("nightly-2026-11-08-ddddddd", true, true),
-            build("nightly-2026-11-03-eeeeeee", true, true),
-            // No build for this platform: not a candidate.
-            build("nightly-2026-11-14-fffffff", true, false),
-            // The releases from before the Nightlies are full releases, but not Stable.
-            build("v0.2.97", false, true),
-            build("v0.2.97.1", false, true),
-            build("v0.2.96", false, true),
-            build("v2026.10.19.15", false, true),
-        ];
-        let weekly = |tag: &str, week: &str| StableBuild {
-            tag: tag.into(),
-            week: Some(week.into()),
-        };
-        assert_eq!(
-            stable_builds(&releases),
-            [
-                weekly("nightly-2026-11-13-aaaaaaa", "2026-11-09"),
-                weekly("nightly-2026-11-08-ddddddd", "2026-11-02"),
-            ]
-        );
-        releases.insert(0, build("v0.3.0", false, true));
-        assert_eq!(
-            stable_builds(&releases),
-            [StableBuild {
-                tag: "v0.3.0".into(),
-                week: None
-            }]
-        );
-    }
-
-    #[test]
-    fn a_stable_install_that_fails_its_check_reads_the_list_again_and_retries_once() {
-        let old = build("nightly-2026-11-13-aaaaaaa", true, true);
-        let new = build("nightly-2026-11-13-bbbbbbb", true, true);
-        let tries = std::cell::RefCell::new(Vec::new());
-        let install = |fails: &'static [&'static str]| {
-            let tries = &tries;
-            move |r: &Release| {
-                tries.borrow_mut().push(r.tag.clone());
-                match fails.contains(&r.tag.as_str()) {
-                    true => Err(format!("{}: checksum mismatch", r.tag)),
-                    false => Ok(()),
-                }
-            }
-        };
-        // `nightly` moved on: the fresh list's target is installed, in the same press.
-        let mut read = None;
-        let (done, result) = install_stable(
-            old.clone(),
-            || Ok(vec![new.clone()]),
-            |_, next| read = next.map(|n| n.tag.clone()),
-            |_| false,
-            install(&["nightly-2026-11-13-aaaaaaa"]),
-        );
-        assert_eq!((done.tag.as_str(), result), (new.tag.as_str(), Ok(())));
-        assert_eq!(read.as_deref(), Some(new.tag.as_str()));
-        assert_eq!(*tries.borrow(), [old.tag.clone(), new.tag.clone()]);
-        // The new target already installed (by the command line, say): nothing downloaded.
-        tries.borrow_mut().clear();
-        let mut read = None;
-        let (done, result) = install_stable(
-            old.clone(),
-            || Ok(vec![new.clone()]),
-            |_, next| read = next.map(|n| n.tag.clone()),
-            |tag| tag == new.tag,
-            install(&["nightly-2026-11-13-aaaaaaa"]),
-        );
-        assert_eq!((done.tag.as_str(), result), (new.tag.as_str(), Ok(())));
-        assert_eq!(read.as_deref(), Some(new.tag.as_str()));
-        assert_eq!(*tries.borrow(), std::slice::from_ref(&old.tag));
-        // Only once: the retry failing too is the error shown.
-        tries.borrow_mut().clear();
-        let (done, result) = install_stable(
-            old.clone(),
-            || Ok(vec![new.clone()]),
-            |_, _| {},
-            |_| false,
-            install(&["nightly-2026-11-13-aaaaaaa", "nightly-2026-11-13-bbbbbbb"]),
-        );
-        assert_eq!(done.tag, new.tag);
-        assert!(result.is_err());
-        assert_eq!(tries.borrow().len(), 2);
-        // The list still offers the same build, or can't be read: no retry.
-        for fresh in [Ok(vec![old.clone()]), Err("offline".to_string())] {
-            tries.borrow_mut().clear();
-            let (done, result) = install_stable(
-                old.clone(),
-                || fresh,
-                |_, _| {},
-                |_| false,
-                install(&["nightly-2026-11-13-aaaaaaa"]),
-            );
-            assert_eq!(done.tag, old.tag);
-            assert!(result.is_err());
-            assert_eq!(tries.borrow().len(), 1);
-        }
-    }
-
-    #[test]
-    fn a_failed_stable_download_is_not_offered_again() {
-        let target = build("nightly-2026-11-13-aaaaaaa", true, true);
-        let list = [target.clone(), build("v0.2.97", false, true)];
-        let offer = |installed: &[String], failed: Option<&Release>| {
-            stable_offer(&list, installed, failed).map(|r| r.tag)
-        };
-        assert_eq!(offer(&[], None), Some(target.tag.clone()));
-        assert_eq!(offer(&[], Some(&target)), None);
-        // Another build of the same tag (a new title or file) is offered.
-        let mut moved = target.clone();
-        moved.asset = Some(("other.tar.gz".into(), 2));
-        assert_eq!(offer(&[], Some(&moved)), Some(target.tag.clone()));
-        // Installed: nothing to offer.
-        assert_eq!(offer(std::slice::from_ref(&target.tag), None), None);
-    }
-
-    #[test]
-    fn stable_on_latest_plays_an_installed_build_never_a_pre_nightly_release() {
-        let installed = |tags: &[&str]| tags.iter().map(|t| t.to_string()).collect::<Vec<_>>();
-        let nightlies = [
-            "nightly-2026-11-13-aaaaaaa",
-            "nightly-2026-11-08-ddddddd",
-            "v0.2.97",
-            "v0.2.97.1",
-        ];
-        // The release from before the Nightlies, selected: the newest Nightly instead.
-        assert_eq!(
-            latest_for(Channel::Stable, &installed(&nightlies), Some("v0.2.97")).as_deref(),
-            Some("nightly-2026-11-13-aaaaaaa")
-        );
-        assert_eq!(
-            latest_for(Channel::Stable, &installed(&nightlies), Some("v0.2.97.1")).as_deref(),
-            Some("nightly-2026-11-13-aaaaaaa")
-        );
-        // A release after them wins.
-        let with_release = [&["v0.3.0"], &nightlies[..]].concat();
-        assert_eq!(
-            latest_for(
-                Channel::Stable,
-                &installed(&with_release),
-                Some("nightly-2026-11-13-aaaaaaa")
-            )
-            .as_deref(),
-            Some("v0.3.0")
-        );
-        // A weekly install immediately advances Stable Latest, even with an older global pick.
-        assert_eq!(
-            latest_for(
-                Channel::Stable,
-                &installed(&nightlies),
-                Some("nightly-2026-11-08-ddddddd")
-            )
-            .as_deref(),
-            Some("nightly-2026-11-13-aaaaaaa")
-        );
-        // Without an eligible Stable or Nightly, fall back to the newest installed build.
-        assert_eq!(
-            latest_for(
-                Channel::Stable,
-                &installed(&["v0.2.97", "v0.2.96"]),
-                Some("v0.2.96")
-            )
-            .as_deref(),
-            Some("v0.2.97")
-        );
-    }
-
     fn release(name: &str, date: &str) -> Release {
         Release {
             tag: NIGHTLY.into(),
@@ -585,21 +408,32 @@ mod tests {
             date: date.into(),
             time: String::new(),
             asset: Some(("https://example/horizon.zip".into(), 1)),
+            withdrawn: false,
             prerelease: true,
             nightly: None,
+            minecraft: None,
         }
     }
 
     #[test]
     fn a_nightly_installs_under_its_date_and_commit() {
         let r = release("Nightly 2026-10-28 · 0c02067", "2026-10-28");
-        assert_eq!(version_of(&r), "nightly-2026-10-28-0c02067");
+        let version = version_of(&r).unwrap();
+        assert_eq!(version, "nightly-2026-10-28-0c02067");
         let untitled = release("Something else", "2026-10-29");
-        assert_eq!(version_of(&untitled), "nightly-2026-10-29");
-        assert_eq!(date_of(&version_of(&r)), Some("2026-10-28"));
+        assert_eq!(version_of(&untitled).as_deref(), Some("nightly-2026-10-29"));
+        assert_eq!(date_of(&version), Some("2026-10-28"));
         assert_eq!(date_of("v0.2.95"), None);
         assert_eq!(date_of("nightly"), None);
-        assert!(horizon_release_sign::is_nightly(&version_of(&r)));
+        assert!(horizon_release_sign::is_nightly(&version));
+    }
+
+    #[test]
+    fn a_nightly_needs_a_valid_date() {
+        assert_eq!(version_of(&release("Untitled", "../worlds/")), None);
+        assert_eq!(version_of(&release("Nightly 2026-02-30", "")), None);
+        let fallback = release("Nightly 2026-02-30", "2026-02-28");
+        assert_eq!(version_of(&fallback).as_deref(), Some("nightly-2026-02-28"));
     }
 
     #[test]
@@ -733,18 +567,17 @@ mod tests {
     fn latest_nightly_uses_the_newest_installed_nightly_or_the_installed_fallback() {
         let (old, newest) = ("nightly-2026-11-21-aaaaaaa", "nightly-2026-11-22-bbbbbbb");
         let installed = ["v0.2.97", old, newest].map(String::from);
-        let latest = |list: &[String], selected| latest_for(Channel::Nightly, list, selected);
-        assert_eq!(latest(&installed, Some(old)).as_deref(), Some(newest));
+        assert_eq!(latest_for(&installed, Some(old)).as_deref(), Some(newest));
         let without_nightlies = ["v0.2.97", "v0.2.96"].map(String::from);
         assert_eq!(
-            latest(&without_nightlies, Some("v0.2.96")).as_deref(),
+            latest_for(&without_nightlies, Some("v0.2.96")).as_deref(),
             Some("v0.2.96")
         );
         assert_eq!(
-            latest(&without_nightlies, Some(old)).as_deref(),
+            latest_for(&without_nightlies, Some(old)).as_deref(),
             Some("v0.2.97")
         );
-        assert_eq!(latest(&[], Some(old)), None);
+        assert_eq!(latest_for(&[], Some(old)), None);
     }
 
     #[test]

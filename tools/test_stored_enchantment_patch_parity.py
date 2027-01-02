@@ -42,17 +42,23 @@ def main():
                              for label, item, arg, patch in cases()), encoding='utf-8')
     source = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaStoredEnchantmentPatchOracle.java'
     sources = [Path(__file__), source, source.parent / 'ParityData.java', inputs, lab.ROOT / 'Cargo.lock',
-               lab.ROOT / 'crates/horizon-items/src/item_data.rs', lab.ROOT / 'crates/horizon-items/src/item_nbt.rs',
+               lab.ROOT / 'crates/horizon-items/src/item_data.rs',
+               lab.ROOT / 'crates/horizon-items/src/item_data/canonical.rs',
+               lab.ROOT / 'crates/horizon-items/src/item_data/decode.rs',
+               lab.ROOT / 'crates/horizon-items/src/item_data/encode.rs',
+               lab.ROOT / 'crates/horizon-items/src/item_data/prototypes.rs',
+               lab.ROOT / 'crates/horizon-items/src/item_data/stack.rs',
+               lab.ROOT / 'crates/horizon-items/src/item_nbt.rs',
                lab.ROOT / 'crates/horizon-items/examples/stored_enchantment_patch_probe.rs']
     hashes = base.source_hashes(sources)
     report = build / 'report.json'
     report.unlink(missing_ok=True)
 
-    def run(command, label, **kwargs):
+    def run(command, label, timeout=600, **kwargs):
         path = build / (label + '.log')
         with path.open('w', encoding='utf-8') as log:
             result = subprocess.run([str(c) for c in command], stdout=log, stderr=subprocess.STDOUT,
-                                    timeout=600, **kwargs)
+                                    timeout=timeout, **kwargs)
         if result.returncode:
             raise RuntimeError(f'{label} failed ({result.returncode}):\n{path.read_text(encoding="utf-8")[-12000:]}')
         return path
@@ -72,8 +78,10 @@ def main():
         run(['java', '-Xmx512M', '-Djava.awt.headless=true', '-Duser.home=' + tmp, '-cp',
              str(classes) + os.pathsep + cp, 'dev.horizonlab.parity.VanillaStoredEnchantmentPatchOracle',
              inputs, expected], 'java', cwd=scratch, env=env)
+        # A cold build at CARGO_BUILD_JOBS=2 under the parity runner's parallel
+        # load outlasts the shared 600 s timeout; the probe itself is quick.
         compiled = run(['cargo', 'build', '--locked', '-p', 'horizon-items', '--example',
-                        'stored_enchantment_patch_probe', '--message-format=json'], 'compile', cwd=lab.ROOT, env=env)
+                        'stored_enchantment_patch_probe', '--message-format=json'], 'compile', timeout=1800, cwd=lab.ROOT, env=env)
         binaries = []
         for line in compiled.read_text(encoding='utf-8').splitlines():
             if line.startswith('{'):

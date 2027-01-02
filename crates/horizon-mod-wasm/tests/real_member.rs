@@ -3,8 +3,6 @@
 #![allow(clippy::all, unused_comparisons, unreachable_patterns, dead_code)]
 #[path = "fixture/src/lending.rs"]
 mod lending;
-#[path = "support/no_hooks.rs"]
-mod no_hooks;
 use horizon_mod_package::manifest::Package;
 use horizon_mod_wasm::{WasmPackage, load};
 
@@ -109,9 +107,9 @@ fn real_member() {
         };
         let loaded = load(&std::fs::read(std).unwrap(), vec![package]);
         assert!(loaded.refused.is_empty(), "{:?}", loaded.refused);
-        assert_eq!(loaded.mods.len(), 1);
+        assert_eq!(loaded.manifests().len(), 1);
         loaded.initialize(&[info]).expect("guest initialization");
-        mod_api::testing::with_mods(loaded.mods.into(), || {
+        mod_api::testing::with_mods(loaded.into_mods().into(), || {
             mod_api::__private::install_parts(
                 mod_api::__private::mods(),
                 &mod_api::__private::part_tests::rule_schema(),
@@ -127,6 +125,13 @@ fn real_member() {
             // This harness now owns a live world, just like the engine thread that
             // invokes these gameplay hooks. Loading and registration above run in Packages.
             let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+            let wants_body = |id: &str| {
+                mod_api::__private::client_packet_body_listened(
+                    &mod_api::Identifier::parse(id).unwrap(),
+                )
+            };
+            assert!(wants_body("minecraft:ping"));
+            assert!(!wants_body("minecraft:level_chunk_with_light"));
             // Independent expected values cross the actual wasm guest boundary. Game packet
             // and observer behavior must be checked at the higher client layer, not by Quiet.
             for key in [
@@ -207,7 +212,12 @@ fn real_member() {
                 &mut entity,
             );
             assert_eq!(entity.data, [23]);
-            mod_api::__private::resolve_items(["minecraft:snowball", "minecraft:bow"]).unwrap();
+            mod_api::__private::resolve_items([
+                "minecraft:snowball",
+                "minecraft:bow",
+                "minecraft:paper",
+            ])
+            .unwrap();
             lending::check_death(
                 &mut Quiet,
                 mod_api::__private::item_key("minecraft:bow").unwrap(),

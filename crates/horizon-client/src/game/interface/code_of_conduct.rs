@@ -110,20 +110,26 @@ impl Game<'_> {
         };
         let file = multiplayer::servers_file(&saves());
         let _guard = servers::lock();
-        let (mut list, mut hidden) = servers::load_all(&file);
+        let mut list = match servers::ServerList::load_for_update(&file) {
+            Ok(list) => list,
+            Err(e) => {
+                log::warn!("Horizon: could not read {}: {e}", file.display());
+                return;
+            }
+        };
         let mut found = false;
-        for entry in list.iter_mut().filter(|s| &s.ip == address) {
+        for entry in list.shown.iter_mut().filter(|s| &s.ip == address) {
             entry.accepted_code_of_conduct = accepted;
             found = true;
         }
         // Not among the shown entries: the hidden ones (a Direct Connection's).
         if !found {
-            for entry in hidden.iter_mut().filter(|s| &s.ip == address) {
+            for entry in list.hidden.iter_mut().filter(|s| &s.ip == address) {
                 entry.accepted_code_of_conduct = accepted;
                 found = true;
             }
         }
-        if found && let Err(e) = servers::save_all(&file, &list, &hidden) {
+        if found && let Err(e) = list.save() {
             log::warn!("Horizon: could not save {}: {e}", file.display());
         }
     }
@@ -162,6 +168,7 @@ impl Game<'_> {
                 r.session.accept_code_of_conduct();
             }
             if self.player.is_some() && self.screen == Screen::Playing {
+                self.audio.resume();
                 self.capture(true);
             }
         }
@@ -200,7 +207,7 @@ impl Game<'_> {
         }
         ui::menu_background(batch, atlas, 0.0, 0.0, w, h, self.player.is_some());
         let layout = prompt.layout(&atlas.font, (w, h));
-        let cursor = self.cursor;
+        let cursor = self.cursor.pixel();
         let [ax, ay, aw, ah] = layout.area;
         let offset = prompt
             .scroll
@@ -273,7 +280,7 @@ impl Game<'_> {
     /// A left click: the box toggles, a button answers.
     pub(super) fn code_of_conduct_click(&mut self) -> Result<()> {
         let size = self.gui_size();
-        let cursor = self.cursor;
+        let cursor = self.cursor.input();
         let Some(prompt) = self.code_of_conduct.as_mut() else {
             return Ok(());
         };

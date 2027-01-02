@@ -4,123 +4,18 @@
 //! scoreboard, the mobs' views of the guests. Players walk, jump, swim, fall, are hurt, healed,
 //! given items, effects and an advancement, teleported and put in other modes.
 use crate::game::*;
-use horizon_client::{
-    chunk::Chunk,
-    lan::{Joined, NetConfig, Out, PlayerSender, guest::Guest, hub::HubConfig},
-    motion::PlayerMotion,
-};
-use horizon_protocol::packets::configuration::ClientInformation;
+use horizon_client::lan::{Out, guest::Guest};
 use std::fmt::Write as _;
-use std::sync::{Arc, atomic::AtomicI32, mpsc, mpsc::Receiver};
+use std::sync::mpsc::Receiver;
 
-/// A game with a guest for each `(connection, name, x)`, standing on a stone floor, and what
-/// each one is sent.
 fn game_of<'a>(
     resources: &'a mut Option<std::sync::Arc<crate::game::Resources>>,
     guests: &[(u32, &str, f64)],
-) -> (Game<'a>, Vec<(u32, mpsc::Receiver<Out>)>) {
-    let root = std::path::PathBuf::from(
-        std::env::var_os("HORIZON_TEST_RESOURCES")
-            .expect("set HORIZON_TEST_RESOURCES to prepared resources"),
-    );
-    let settings = Settings::default();
-    let loaded = load_resources(
-        horizon_assets::resource_source::ResourceRoot::directory(root.clone()),
-        Vec::new(),
-        None,
-        &root,
-        &settings,
-        std::time::Instant::now(),
-        false,
-        crate::game::execution_role::ExecutionRole::IntegratedServer,
-        &Progress::new(),
-        &mut |_, _| unreachable!(),
-    )
-    .unwrap();
-    let mut options = Options::parse(std::iter::empty()).unwrap().unwrap();
-    options.resources = root.clone();
-    options.execution_role = crate::game::execution_role::ExecutionRole::IntegratedServer;
-    let res = resources.insert(loaded.resources);
-    let mut game = Game::new(
-        res,
-        loaded.pack,
-        loaded.gui.unwrap(),
-        options,
-        settings,
-        Audio::silent(&horizon_assets::resource_source::ResourceSource::directory(
-            root.clone(),
-        )),
-        None,
-    )
-    .unwrap();
-    game.build_registries();
-    game.set_allow_commands(true);
-    for x in 0..2 {
-        game.world
-            .chunks
-            .insert((x, 0), Arc::new(Chunk::empty(x, 0)));
-        game.block_ticks
-            .add_empty_chunk(horizon_core::position::ChunkPos::new(x, 0))
-            .unwrap();
-    }
-    assert!(game.run_command("fill 0 99 0 31 99 15 stone"));
-    game.player = Some(PlayerMotion::new(game.motion, Vec3::new(2.5, 100.0, 2.5)).unwrap());
-    let net = NetConfig {
-        announce: false,
-        ..NetConfig::lan(0, "guest-turn-merge-test".into(), 8)
-    };
-    game.lan_host(
-        crate::game::lan::LanSettings {
-            port: 0,
-            guest_commands: true,
-            force_game_mode: false,
-        },
-        net,
-        HubConfig {
-            default_game_mode: 0,
-            guest_commands: true,
-            force_game_mode: false,
-            hardcore: false,
-            view_distance: 2,
-            simulation_distance: 2,
-            dimension: Dim::Overworld.id().into(),
-            allow_flight: false,
-            seed: 0,
-            max_players: 8,
-            integrated: false,
-            levels: Default::default(),
-            level_seeds: Default::default(),
-        },
-    )
-    .unwrap();
-    let mut received = Vec::new();
-    for &(conn, name, x) in guests {
-        let (tx, rx) = mpsc::channel();
-        received.push((conn, rx));
-        let mut guest = Guest::new(
-            Joined {
-                conn,
-                uuid: conn as u128,
-                name: name.into(),
-                properties: Vec::new(),
-                info: ClientInformation::new(2),
-                brand: "test".into(),
-                sender: PlayerSender::new(tx, Arc::default()),
-                latency: Arc::new(AtomicI32::new(0)),
-                address: "127.0.0.1:25565".parse().unwrap(),
-                expected: false,
-            },
-            conn as i32,
-            [x, 100.0, 8.5],
-            0,
-        );
-        guest.placed = true;
-        guest.loaded = true;
-        // The client has loaded: until then the player is invulnerable and its actions ignored.
-        guest.load_timeout = 0;
-        game.lan.as_mut().unwrap().hub.guests.push(guest);
-    }
-    (game, received)
+) -> (Game<'a>, Vec<(u32, Receiver<Out>)>) {
+    crate::game::lan_mobs::view_tests::game_with_entity_ids(resources, guests, |next, _| {
+        *next += 1;
+        *next as i32
+    })
 }
 
 const NAMES: [(u32, &str, f64); 6] = [
@@ -242,10 +137,55 @@ fn walk(game: &mut Game<'_>, conn: u32, delta: [f64; 3], on_ground: bool) {
         for k in 0..3 {
             g.position[k] += delta[k];
         }
-        g.moves.push((delta, on_ground));
+        g.moves.push(horizon_client::lan::guest::GuestMove {
+            from: g.previous_position,
+            to: g.position,
+            on_ground,
+            horizontal_collision: false,
+            vertical_collision: false,
+            vertical_collision_below: false,
+            rests_on_ground: false,
+            boundary: None,
+        });
         g.moves_from_ground = g.on_ground;
         g.on_ground = on_ground;
     });
+}
+
+/// The packet's `horizontalCollision` claim, carried on the committed move, reaches the
+/// server body's `setOnGroundWithMovement`: it is observable on the body's ground state
+/// after the guest tick, so restoring the hardcoded `false` there fails here (the
+/// pending-move test alone only sees the queued move).
+#[test]
+#[ignore = "daily"]
+fn a_guests_horizontal_collision_claim_reaches_its_server_body() {
+    let mut resources = None;
+    let (mut game, _received) = game_of(&mut resources, &[(1, "Claimer", 4.5)]);
+    for want in [true, false] {
+        rec(&mut game, 1, |g| {
+            g.previous_position = g.position;
+            g.position[0] += 0.1;
+            g.moves.push(horizon_client::lan::guest::GuestMove {
+                from: g.previous_position,
+                to: g.position,
+                on_ground: true,
+                horizontal_collision: want,
+                vertical_collision: true,
+                vertical_collision_below: true,
+                rests_on_ground: true,
+                boundary: None,
+            });
+            g.moves_from_ground = g.on_ground;
+            g.on_ground = true;
+        });
+        game.tick_guests();
+        let guest = &game.lan.as_ref().unwrap().hub.guests[0];
+        assert_eq!(
+            guest.motion.as_ref().map(|m| m.ground.horizontal_collision),
+            Some(want),
+            "horizontal-collision claim {want} on the server body"
+        );
+    }
 }
 
 /// The level's random from a fixed seed: a sound's seed and what else the game draws are the
@@ -780,7 +720,12 @@ struct Run {
     states: Vec<[bool; 4]>,
 }
 
+/// Runs `case` with the game's unseeded randoms (the sounds' seeds) the same in every run.
 fn play(case: &Case, merge: bool, skip: u64) -> Run {
+    horizon_client::random_source::repeat_seeds(1, || play_case(case, merge, skip))
+}
+
+fn play_case(case: &Case, merge: bool, skip: u64) -> Run {
     super::super::guest_body::NO_MERGE.set(!merge);
     super::super::guest_body::SKIP.set(skip);
     let mut resources = None;
@@ -881,6 +826,10 @@ fn every_case_the_gate_sends_to_the_old_path_runs_the_same_and_takes_the_path_ex
 }
 
 fn long_run(merge: bool, skip: u64) -> (Vec<String>, usize, usize) {
+    horizon_client::random_source::repeat_seeds(1, || long_run_of(merge, skip))
+}
+
+fn long_run_of(merge: bool, skip: u64) -> (Vec<String>, usize, usize) {
     super::super::guest_body::NO_MERGE.set(!merge);
     super::super::guest_body::SKIP.set(skip);
     let mut resources = None;

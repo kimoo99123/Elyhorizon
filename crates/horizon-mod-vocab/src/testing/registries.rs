@@ -10,8 +10,10 @@ use std::collections::{HashMap, HashSet};
 pub struct FakeRegistries {
     components: HashMap<(String, String), Tag>,
     containers: HashMap<String, usize>,
+    enchantment_effects: HashSet<(String, String)>,
     loaded: HashSet<String>,
     fluid_sounds: HashMap<String, (&'static str, &'static str)>,
+    fluid_buckets: HashMap<String, String>,
 }
 
 impl FakeRegistries {
@@ -44,13 +46,24 @@ impl FakeRegistries {
         crate::content::registry_keys::resolve_fluids(&ids, &[])
     }
     pub(super) fn resolved_item_id(key: crate::ItemKey) -> Option<&'static str> {
-        crate::parts::installed()?.resolved_items.get()?.id(key.0)
+        crate::parts::installed()?
+            .resolved_items
+            .get()?
+            .id(key.0)
+            .map(crate::parts::static_name)
     }
 
     /// Gives item `item` the default `component` `value`, as its item report would.
     pub fn item_component(&mut self, item: &str, component: &str, value: Tag) -> &mut Self {
         self.components
             .insert((item.to_owned(), component.to_owned()), value);
+        self
+    }
+    /// Marks item `item` as having enchantment effect `effect`, as
+    /// `ItemResource::has_enchantment_effect` asks.
+    pub fn item_enchantment_effect(&mut self, item: &str, effect: &str) -> &mut Self {
+        self.enchantment_effects
+            .insert((item.to_owned(), effect.to_owned()));
         self
     }
     /// Gives item `item` `slots` slots of the game's own, as `item_container` answers for a
@@ -69,6 +82,12 @@ impl FakeRegistries {
         empty: &'static str,
     ) -> &mut Self {
         self.fluid_sounds.insert(fluid.to_owned(), (pickup, empty));
+        self
+    }
+    /// Gives fluid `fluid` the bucket item `item`, so `fluid_bucket` and `bucket_fluid` answer
+    /// as the game does for a registered fluid's bucket.
+    pub fn fluid_bucket(&mut self, fluid: &str, item: &str) -> &mut Self {
+        self.fluid_buckets.insert(fluid.to_owned(), item.to_owned());
         self
     }
     /// Marks mod `id` as loaded.
@@ -93,6 +112,12 @@ impl FakeRegistries {
             _ => 64,
         }
     }
+    pub(super) fn has_enchantment_effect(&self, stack: &ItemStack, effect: &str) -> bool {
+        Self::resolved_item_id(stack.item()).is_some_and(|item| {
+            self.enchantment_effects
+                .contains(&(item.to_owned(), effect.to_owned()))
+        })
+    }
     /// The slots `stack` holds, when its item has any.
     pub(super) fn container_slots(&self, stack: &ItemStack) -> Option<Vec<Option<ItemStack>>> {
         self.containers
@@ -103,6 +128,43 @@ impl FakeRegistries {
     pub(super) fn fluid_sound(&self, fluid: &str, pickup: bool) -> Option<&'static str> {
         let (fill, empty) = self.fluid_sounds.get(fluid)?;
         Some(if pickup { fill } else { empty })
+    }
+    /// The bucket item registered for `fluid`, or vanilla's water/lava default.
+    pub(super) fn fluid_bucket_item(&self, fluid: &str) -> Option<&str> {
+        if let Some(item) = self.fluid_buckets.get(fluid) {
+            crate::content::registry_keys::fluid_key(fluid)?;
+            return Some(item.as_str());
+        }
+        match fluid {
+            "minecraft:water" | "water" | "minecraft:flowing_water" | "flowing_water" => {
+                Some("minecraft:water_bucket")
+            }
+            "minecraft:lava" | "lava" | "minecraft:flowing_lava" | "flowing_lava" => {
+                Some("minecraft:lava_bucket")
+            }
+            _ => None,
+        }
+    }
+    /// The fluid held by bucket `item`, or vanilla's water/lava default.
+    /// Returns `None` when more than one fluid claims the same bucket item.
+    pub(super) fn bucket_fluid_id(&self, item: &str) -> Option<&str> {
+        let mut found = None;
+        for (fluid, bucket) in &self.fluid_buckets {
+            if bucket == item {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(fluid.as_str());
+            }
+        }
+        if found.is_some() {
+            return found;
+        }
+        match item {
+            "minecraft:water_bucket" => Some("minecraft:water"),
+            "minecraft:lava_bucket" => Some("minecraft:lava"),
+            _ => None,
+        }
     }
     pub(super) fn is_loaded(&self, id: &str) -> bool {
         self.loaded.contains(id)
@@ -120,6 +182,24 @@ impl crate::Tags for FakeRegistries {
     fn is_in_tag(&self, item: crate::ItemKey, _: crate::TagKey) -> Option<bool> {
         Self::resolved_item_id(item)?;
         Some(false)
+    }
+    fn lookup_items(&self, tag: crate::TagKey) -> crate::ItemTagLookup {
+        match self.items(tag) {
+            Some(_) => crate::ItemTagLookup::Missing,
+            None => crate::ItemTagLookup::Unavailable,
+        }
+    }
+    fn lookup_blocks(&self, tag: crate::TagKey) -> crate::BlockTagLookup {
+        match self.blocks(tag) {
+            Some(_) => crate::BlockTagLookup::Missing,
+            None => crate::BlockTagLookup::Unavailable,
+        }
+    }
+    fn lookup_fluids(&self, tag: crate::TagKey) -> crate::FluidTagLookup {
+        match self.fluids(tag) {
+            Some(_) => crate::FluidTagLookup::Missing,
+            None => crate::FluidTagLookup::Unavailable,
+        }
     }
     fn items(&self, _: crate::TagKey) -> Option<Vec<crate::ItemKey>> {
         crate::parts::installed()?.resolved_items.get()?;
@@ -142,6 +222,24 @@ impl crate::Tags for FakeRegistries {
         Some(Vec::new())
     }
     fn fluid_tags(&self, _: crate::FluidKey) -> Option<Vec<crate::TagKey>> {
+        crate::parts::resolved_fluids().get()?;
+        Some(Vec::new())
+    }
+    fn entity_type_tags(&self, _: &str) -> Option<Vec<crate::TagKey>> {
+        Some(Vec::new())
+    }
+    fn block_entity_type_tags(&self, _: &str) -> Option<Vec<crate::TagKey>> {
+        Some(Vec::new())
+    }
+    fn item_tag_names(&self) -> Option<Vec<crate::Identifier>> {
+        crate::parts::installed()?.resolved_items.get()?;
+        Some(Vec::new())
+    }
+    fn block_tag_names(&self) -> Option<Vec<crate::Identifier>> {
+        crate::parts::installed()?.resolved_blocks.get()?;
+        Some(Vec::new())
+    }
+    fn fluid_tag_names(&self) -> Option<Vec<crate::Identifier>> {
         crate::parts::resolved_fluids().get()?;
         Some(Vec::new())
     }

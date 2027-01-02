@@ -5,8 +5,6 @@
 
 #[path = "mixed-output-fixture/src/lib.rs"]
 mod guest;
-#[path = "support/no_hooks.rs"]
-mod no_hooks;
 use mod_api::{
     Flow, Hooks, ItemStack, MixedOutputFixtureEvent, ModEntry, ServerHost, StackWriteError,
 };
@@ -199,8 +197,8 @@ fn generated_mixed_outputs_cross_real_guest_boundary() {
             }],
         );
         assert!(loaded.refused.is_empty(), "{:?}", loaded.refused);
-        assert_eq!(loaded.mods.len(), 1);
+        assert_eq!(loaded.manifests().len(), 1);
         loaded.initialize(&[info]).unwrap();
-        matrix(loaded.mods.into_iter().next().unwrap());
+        matrix(loaded.into_mods().into_iter().next().unwrap());
     });
 }

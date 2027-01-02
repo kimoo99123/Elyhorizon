@@ -215,7 +215,7 @@ impl Launcher {
                 return;
             }
         };
-        if !self.can_start(&tag) {
+        if self.game_running() || !self.can_start(&tag) {
             return;
         }
         self.starting_pack = Some(work);
@@ -257,6 +257,20 @@ impl Launcher {
     }
 
     /// The window changed its packs: a read still running is out of date, and is asked again.
+    /// The list without a removed pack, and the instance Play starts now ([`instances::remove_pack`]).
+    fn pack_removed(&mut self) {
+        self.reload_instances();
+        // An unsaved choice stays for Retry, unless it is the pack that just went.
+        let gone = (self.settings.instance.as_ref())
+            .is_some_and(|id| !self.instances.list.iter().any(|i| i.id == *id));
+        if gone || self.settings_save_error.is_none() {
+            self.settings.instance = backend::Settings::load().instance;
+            self.settings_baseline
+                .instance
+                .clone_from(&self.settings.instance);
+        }
+    }
+
     fn packs_changed(&mut self) {
         if self.packs_reading.changed() {
             self.packs_loaded = None;
@@ -300,7 +314,7 @@ impl Launcher {
             .child(pick("import-folder", "Import an instance folder…", true))
             .child(text(theme::CAPTION).w_full().text_color(t.muted).child(tr(
                 ".mrpack (Modrinth), .zip (CurseForge), or a Prism, MultiMC or CurseForge instance. \
-                 Horizon ports what it can on this computer, from your own downloads, and plays \
+                 KNG Client ports what it can on this computer, from your own downloads, and plays \
                  the pack as its own profile. Nothing is uploaded or shared.",
             )));
         let mut page = div().flex().flex_col().gap(px(16.));
@@ -367,9 +381,9 @@ impl Launcher {
         let t = self.theme;
         let mut list = div().flex().flex_col();
         for (i, found) in self.found_packs.iter().enumerate() {
-            let slug = modpacks::found_slug(found);
+            let imported = modpacks::imported_slug(&self.packs, found);
             let id = format!("found-{i}");
-            let right = if self.packs.iter().any(|p| p.slug == slug) {
+            let right = if let Some(slug) = imported {
                 button(id, "Open", Kind::Ghost, &t).on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| {
                         this.pack_open = Some(slug.clone());
@@ -405,7 +419,7 @@ impl Launcher {
             .child(list)
     }
 
-    /// The modpacks installed from Horizon's registry: each plays its own profile.
+    /// The modpacks installed from KNG Client's registry: each plays its own profile.
     fn registry_pack_rows(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let mut list = div().flex().flex_col();
@@ -444,8 +458,11 @@ impl Launcher {
                     .on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
                             if this.confirm_remove.as_ref() == Some(&key) {
-                                match horizon_pack::remove(&remove) {
-                                    Ok(()) => this.packs_loaded = None,
+                                match instances::remove_pack(&remove) {
+                                    Ok(()) => {
+                                        this.packs_loaded = None;
+                                        this.pack_removed();
+                                    }
                                     Err(e) => this.pack_error = Some(e),
                                 }
                                 this.confirm_remove = None;
@@ -457,7 +474,7 @@ impl Launcher {
                     )),
                 );
             let detail = trf(
-                "{version} from Horizon's registry, its own profile: {mods}",
+                "{version} from KNG Client's registry, its own profile: {mods}",
                 &[("version", &p.version), ("mods", &p.mods.join(", "))],
             );
             list = list.child(index_row(
@@ -522,7 +539,7 @@ impl Launcher {
                     .child(caps(tr(label)).text_color(t.muted)),
             );
         }
-        // Prepared, nothing preparing or running (`play_pack` checks the same).
+        // Prepared and nothing preparing; no game running either (`play_pack` checks the same).
         let can_play = self.can_start_selected();
         let mut buttons = div().flex().flex_wrap().items_center().gap(px(8.));
         let play_label = if p.mods.is_empty() {
@@ -534,7 +551,7 @@ impl Launcher {
             )
         };
         let mut play = button("pack-play", play_label, Kind::Primary, &t);
-        if !p.can_play() || !can_play || self.pack_busy {
+        if !p.can_play() || !can_play || self.game_running() || self.pack_busy {
             play = disabled(play);
         } else {
             let work = p.work.clone();
@@ -592,12 +609,13 @@ impl Launcher {
         .when(confirming, |b| b.text_color(t.danger))
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             if this.confirm_remove.as_ref() == Some(&slug) {
-                match modpacks::remove(&work) {
+                match instances::remove_pack(&work) {
                     Ok(()) => {
                         this.packs.retain(|p| p.slug != slug);
                         this.pack_open = this.packs.first().map(|p| p.slug.clone());
                         this.mods.report_list.reset();
                         this.packs_changed();
+                        this.pack_removed();
                     }
                     Err(e) => this.pack_error = Some(e),
                 }
@@ -628,7 +646,7 @@ impl Launcher {
             notes.push(trf("Left off: {line}.", &[("line", line)]));
         }
         if !can_play {
-            notes.push(tr("Playing needs a prepared Horizon version (Play page).").into());
+            notes.push(tr("Playing needs a prepared KNG Client version (Play page).").into());
         }
         let mut rows: Vec<&horizon_port_pack::report::Row> = p
             .rows
@@ -727,7 +745,7 @@ impl Launcher {
                 }))
                 .child(counts)
                 .child(buttons)
-                .children(self.client_error.clone().map(|e| notice(e, &t)))
+                .children(self.client_error.clone().map(|e| notice(tr(&e).into(), &t)))
                 .children(notes.into_iter().map(|n| {
                     text(theme::CAPTION)
                         .max_w(px(720.))

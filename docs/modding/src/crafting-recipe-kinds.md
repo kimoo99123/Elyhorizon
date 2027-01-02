@@ -26,6 +26,13 @@ handler with its value. Counts must be 1 through 99; encoded values are limited
 to 1 MiB. Invalid result keys/counts refuse the result. Invalid remainder keys,
 counts or vector lengths use default item remainders.
 
+For frozen item tags, implement `CraftingRecipeKindV2` and call
+`register_crafting_recipe_serializer_v2` instead. `matches` and `assemble` take
+`&dyn LoopContext` before the value. Read tags with `is_in_tag`, `item_count`
+and `item_at`. `remaining_items` takes `&dyn CraftingRemainders` in the same
+position: use `default_remainder(cell)` for any row-major cell that should keep
+its component-aware default. Register only one version per serializer ID.
+
 The server rechecks the current grid before a take. It asks remainders once per
 take, including each shift-click iteration, before consuming inputs. A remainder
 returns to an empty cell, merges with the same item and components, otherwise
@@ -50,6 +57,13 @@ For custom decode/write logic, implement `RecipeSerializer` and use
 `register_read_only_recipe_serializer(serializer_id, recipe_type_id, serializer)`.
 Its value follows the same explicit Wire codec rule. Type declarations may be
 forward references; startup validates them after all mods register.
+
+Machine recipes are learnable by default. To keep a serializer's recipes out of `/recipe give`
+and vanilla recipe-book display numbering, implement `fn is_special(&self) -> bool { true }`
+on its `RecipeSerializer`, or use `register_special_raw_recipe_serializer` instead of
+`register_raw_recipe_serializer` for raw JSON. This choice applies at registration to that
+serializer only. Another serializer for the same machine can still produce ordinary recipes.
+Special recipes remain available through `recipes_of_type` and sync normally.
 
 Every engine serializer is registered too, including serializers in the
 `minecraft:` namespace. An **unregistered serializer refuses the entire recipe

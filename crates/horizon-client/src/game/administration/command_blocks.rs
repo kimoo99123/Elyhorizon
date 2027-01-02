@@ -290,9 +290,9 @@ pub(super) fn analog_signal(world: &World, pos: Pos) -> Option<i32> {
 }
 
 impl Game<'_> {
-    /// `Player.canUseGameMasterBlocks`: creative with game master commands.
+    /// `Player.canUseGameMasterBlocks`: `abilities.instabuild` with game master commands.
     pub(super) fn can_use_game_master_blocks(&self) -> bool {
-        self.creative && self.ui.registries.permission >= 2
+        self.instabuild() && self.ui.registries.permission >= 2
     }
     /// `CommandBlock.useWithoutItem` on a server's client, which opens the
     /// screen itself (`Player.openCommandBlock`) while the server only
@@ -320,8 +320,8 @@ impl Game<'_> {
             None => self.command_block(s.pos),
         }
     }
-    fn block_state_at(&self, pos: Pos) -> Option<&'static BlockState> {
-        let registry = self.pack.assets.registry;
+    fn block_state_at(&self, pos: Pos) -> Option<&BlockState> {
+        let registry = &self.pack.assets.registry;
         state_of(registry, self.world.block(pos.0, pos.1, pos.2))
     }
     fn schedule_command_block(&mut self, pos: Pos) {
@@ -340,16 +340,19 @@ impl Game<'_> {
             return;
         };
         let (auto, powered) = (c.auto, c.powered);
-        let mode = self
+        let Some(mode) = self
             .block_state_at(pos)
-            .and_then(|s| Mode::of_block(&s.name));
-        if !was_auto && auto && !powered && mode.is_some_and(|m| m != Mode::Sequence) {
+            .and_then(|s| Mode::of_block(&s.name))
+        else {
+            return;
+        };
+        if command_block::automatic_first_tick(was_auto, auto, powered, mode) {
             self.schedule_command_block_tick(pos);
         }
     }
     /// `CommandBlockEntity.scheduleTick`.
     fn schedule_command_block_tick(&mut self, pos: Pos) {
-        mark_condition_met(&mut self.world, self.pack.assets.registry, pos);
+        mark_condition_met(&mut self.world, &self.pack.assets.registry, pos);
         self.schedule_command_block(pos);
     }
     fn update_output_signal(&mut self, pos: Pos) {
@@ -376,10 +379,7 @@ impl Game<'_> {
         });
         let block = self.command_block(pos).cloned();
         let m = Measure(&self.gui.atlas.font);
-        let c = Commands {
-            dispatcher: super::chat::chat_tree(&self.remote),
-            registries: &self.ui.registries,
-        };
+        let c = super::chat::chat_commands(&self.remote, &self.ui.registries);
         let Some(screen) = self.command_block_screen.as_mut() else {
             return;
         };
@@ -406,19 +406,28 @@ impl Game<'_> {
         let Some(name) = self.block_state_at(pos).map(|s| s.name.as_str()) else {
             return;
         };
-        let auto = command_block::automatic_block(name);
+        let automatic = command_block::automatic_block(name);
         if defaults && let Some(c) = command_block_mut(&mut self.world, pos) {
             c.track_output = feedback;
-            c.auto = auto;
+            c.auto = automatic;
+        }
+        if !defaults {
+            // `updateCustomBlockEntityTag` loaded the carried data before the
+            // neighbour signal is taken: the fresh entity was not automatic, so
+            // carried automatic data takes the loaded-data first tick here,
+            // unless the carried `powered` flag or chain mode excludes it. An
+            // automatic block gets no rising-edge schedule below, so the two
+            // never stack.
+            self.command_block_loaded(pos, false);
         }
         let at = BlockPos::new(pos.0, pos.1, pos.2);
         let signal = self.with_level(|b, level, ticks| b.has_neighbor_signal(level, ticks, at));
-        let registry = self.pack.assets.registry;
+        let registry = &self.pack.assets.registry;
         if let Some((was, auto)) = set_powered(&mut self.world, registry, pos, signal)
             && signal
             && !was
             && !auto
-            && !command_block::automatic_block(name)
+            && !automatic
         {
             self.schedule_command_block(pos);
         }
@@ -427,7 +436,10 @@ impl Game<'_> {
     /// `CommandBlock.tick`.
     pub(super) fn command_block_tick(&mut self, pos: BlockPos) {
         let key = (pos.x, pos.y, pos.z);
-        let Some(state) = self.block_state_at(key) else {
+        let Some(state) = state_of(
+            &self.pack.assets.registry,
+            self.world.block(pos.x, pos.y, pos.z),
+        ) else {
             return;
         };
         let Some(mode) = Mode::of_block(&state.name) else {
@@ -437,10 +449,10 @@ impl Game<'_> {
             return;
         };
         if mode == Mode::Auto {
-            mark_condition_met(&mut self.world, self.pack.assets.registry, key);
+            mark_condition_met(&mut self.world, &self.pack.assets.registry, key);
         }
         match command_block::tick_action(mode, was_met, conditional(state)) {
-            Some(true) => self.command_block_execute(key, state),
+            Some(true) => self.command_block_execute(key, facing_step(state)),
             Some(false) => {
                 if let Some(c) = command_block_mut(&mut self.world, key) {
                     c.success_count = 0;
@@ -457,7 +469,7 @@ impl Game<'_> {
     }
     /// `CommandBlock.execute`: the command (or no successes without one),
     /// then the chain in front.
-    fn command_block_execute(&mut self, pos: Pos, state: &BlockState) {
+    fn command_block_execute(&mut self, pos: Pos, step: [i32; 3]) {
         let has_command = self
             .command_block(pos)
             .is_some_and(|c| !c.command.is_empty());
@@ -466,12 +478,11 @@ impl Game<'_> {
         } else if let Some(c) = command_block_mut(&mut self.world, pos) {
             c.success_count = 0;
         }
-        self.execute_chain(pos, facing_step(state));
+        self.execute_chain(pos, step);
     }
     /// `CommandBlock.executeChain`: the chain command blocks in front, each
     /// facing on to the next, up to `max_command_sequence_length`.
     fn execute_chain(&mut self, start: Pos, mut step: [i32; 3]) {
-        let registry = self.pack.assets.registry;
         let limit = self
             .ui
             .rules
@@ -481,7 +492,8 @@ impl Game<'_> {
         while remaining > 0 {
             remaining -= 1;
             pos = offset(pos, step);
-            let Some(state) = self.block_state_at(pos) else {
+            let registry = &self.pack.assets.registry;
+            let Some(state) = state_of(registry, self.world.block(pos.0, pos.1, pos.2)) else {
                 break;
             };
             if Mode::of_block(&state.name) != Some(Mode::Sequence) {
@@ -490,6 +502,7 @@ impl Game<'_> {
             let Some(c) = self.command_block(pos) else {
                 break;
             };
+            step = facing_step(state);
             if c.powered || c.auto {
                 if mark_condition_met(&mut self.world, registry, pos) {
                     if !self.perform_command_block(pos) {
@@ -502,7 +515,6 @@ impl Game<'_> {
                     c.success_count = 0;
                 }
             }
-            step = facing_step(state);
         }
         if remaining <= 0 {
             log::warn!(
@@ -538,26 +550,8 @@ impl Game<'_> {
             if let Some(c) = command_block_mut(&mut self.world, pos) {
                 c.last_output = None;
             }
-            let Some(state) = self.block_state_at(pos) else {
+            let Some(yaw) = self.block_state_at(pos).map(facing_yaw) else {
                 return false;
-            };
-            let source = Source {
-                entity: None,
-                pos: [
-                    f64::from(pos.0) + 0.5,
-                    f64::from(pos.1) + 0.5,
-                    f64::from(pos.2) + 0.5,
-                ],
-                rot: [facing_yaw(state), 0.0],
-                eyes: false,
-                silent: false,
-                store: None,
-                dimension: self.dim,
-                origin_dimension: self.dim,
-                origin_player: false,
-                level: None,
-                block: Some(pos),
-                cart: None,
             };
             // The mods' `command_block_command`: they may run the line themselves and answer.
             let (run, replies) = self.command_block_command_answer([pos.0, pos.1, pos.2], &command);
@@ -565,7 +559,40 @@ impl Game<'_> {
                 self.command_block_output(pos, reply);
             }
             let successes = if run {
-                self.run_as_game_master(&command, source)
+                // `BaseCommandBlock.performCommand`: the source is created
+                // inside the guard, and `Name` is only `getName().getString()`.
+                let name = self
+                    .command_block(pos)
+                    .map(|c| Text::plain(&c.name()))
+                    .unwrap_or_default();
+                // The stack's names provider is the constant `getName()` from
+                // when it is created, so capture it with the source: the
+                // command may destroy or rename this block before it acts.
+                let block_name = self
+                    .command_block(pos)
+                    .map(|c| super::commands::execute::capture_block_name(c.name()));
+                Self::executing_command_block(name, &command, || {
+                    let source = Source {
+                        entity: None,
+                        pos: [
+                            f64::from(pos.0) + 0.5,
+                            f64::from(pos.1) + 0.5,
+                            f64::from(pos.2) + 0.5,
+                        ],
+                        rot: [yaw, 0.0],
+                        eyes: false,
+                        silent: false,
+                        store: None,
+                        dimension: self.dim,
+                        origin_dimension: self.dim,
+                        origin_player: false,
+                        level: None,
+                        block: Some(pos),
+                        cart: None,
+                        block_name,
+                    };
+                    self.run_as_game_master(&command, source)
+                })
             } else {
                 0
             };
@@ -581,6 +608,32 @@ impl Game<'_> {
             };
         }
         true
+    }
+    /// `BaseCommandBlock.performCommand`'s guard: a command that throws is
+    /// rethrown as a `ReportedException` whose report is titled "Executing
+    /// command block" and carries the block's `Command` and `Name` details
+    /// (`CrashReport.forThrowable`). Horizon's crash flow is its panic hook,
+    /// which snapshots the report details when the panic begins — before
+    /// any `catch_unwind` here can run — so the two details are set before
+    /// the command runs and cleared when it returns normally; on a throw
+    /// they stay for the report the hook already wrote, and the panic
+    /// resumes unchanged. A command that merely fails returns its result
+    /// with no details left behind.
+    pub(super) fn executing_command_block<T>(
+        name: String,
+        command: &str,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        horizon_client::crash::set_detail("Command", command.to_owned());
+        horizon_client::crash::set_detail("Name", name);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)) {
+            Ok(done) => {
+                horizon_client::crash::clear_detail("Command");
+                horizon_client::crash::clear_detail("Name");
+                done
+            }
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
     /// `Commands.performPrefixedCommand` for a `BaseCommandBlock`: `command`
     /// from `source` at game master level, and how many of its results
@@ -604,12 +657,32 @@ impl Game<'_> {
         {
             let time = chrono::Local::now().format("[%H:%M:%S] ").to_string();
             c.last_output = Some(Text::literal(time).append(message));
+            // BaseCommandBlock.sendSystemMessage: onUpdated after stamping,
+            // so LAN guests see the new output live.
+            self.mark_block_entity_updated(pos);
+            // Keep an open edit screen for this block (never a minecart's,
+            // as in `command_block_data_arrived`) showing the new output.
+            if self
+                .command_block_screen
+                .as_ref()
+                .is_some_and(|s| s.cart.is_none() && s.pos == pos)
+                && let Some(block) = self.command_block(pos).cloned()
+                && let Some(screen) = self.command_block_screen.as_mut()
+            {
+                screen.show_previous(&block);
+            }
         }
     }
     /// `CommandSourceStack.sendSuccess` from a command block: its output when
     /// `send_command_feedback`, and `broadcastToAdmins` when `broadcast` and
     /// `command_block_output`.
-    pub(super) fn command_block_success(&mut self, pos: Pos, message: Text, broadcast: bool) {
+    pub(super) fn command_block_success(
+        &mut self,
+        pos: Pos,
+        message: Text,
+        broadcast: bool,
+        entity_name: Option<Text>,
+    ) {
         let Some(name) = self
             .command_block(pos)
             .filter(|c| c.track_output)
@@ -625,13 +698,12 @@ impl Game<'_> {
             self.command_block_output(pos, message.clone());
         }
         if broadcast
-            && feedback
             && self
                 .ui
                 .rules
                 .bool_at(horizon_client::gamerules::vanilla::COMMAND_BLOCK_OUTPUT)
         {
-            self.broadcast_source_to_admins(name, message);
+            self.broadcast_source_to_admins(entity_name.unwrap_or(name), message);
         }
     }
 
@@ -657,10 +729,7 @@ impl Game<'_> {
     ) {
         let (w, h) = self.gui_size();
         let m = Measure(&self.gui.atlas.font);
-        let c = Commands {
-            dispatcher: super::chat::chat_tree(&self.remote),
-            registries: &self.ui.registries,
-        };
+        let c = super::chat::chat_commands(&self.remote, &self.ui.registries);
         let mut command = ChatScreen::command_block(&m, &c, &block.command, w as i32, h as i32);
         command.auto_suggestions = self.settings.auto_suggestions;
         command.input.message = super::screen_info::tr("advMode.command", &[]);
@@ -669,6 +738,7 @@ impl Game<'_> {
         previous.message = super::screen_info::tr("advMode.previousOutput", &[]);
         previous.max_length = 32500;
         previous.text_color = UNEDITABLE;
+        previous.editable = false;
         previous.focused = false;
         let mut screen = CommandBlockScreen {
             pos,
@@ -692,6 +762,8 @@ impl Game<'_> {
         self.capture(true);
     }
     pub(super) fn draw_command_block(&mut self, batch: &mut HudBatch) {
+        self.ask_command_suggestions();
+        let cursor = self.cursor.pixel();
         let Some(s) = self.command_block_screen.as_ref() else {
             self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
             self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
@@ -746,7 +818,8 @@ impl Game<'_> {
             // 75 + 5 * 9 + 1 + getPreviousY() - 135, then the label's 4.
             let y = 125.0 + previous_y(s.cart.is_some()) - 135.0;
             batch.text_styled(atlas, &label, mid - 149.0, y, grey, true);
-            s.previous.draw(batch, atlas, None);
+            let hovered = s.previous.hovered_at(cursor);
+            s.previous.draw_hovered(batch, atlas, None, hovered);
         }
         let s = self.command_block_screen.as_ref().unwrap();
         let fallback;
@@ -758,7 +831,7 @@ impl Game<'_> {
             }
         };
         for &(b, x, y, bw) in buttons {
-            let hover = ui::hovered(self.cursor, x, y, bw, 20.0);
+            let hover = ui::hovered(cursor, x, y, bw, 20.0);
             let action = match b {
                 Button::Done => Some(horizon_client::widgets::Action::Done),
                 Button::Cancel => Some(horizon_client::widgets::Action::Cancel),
@@ -783,7 +856,7 @@ impl Game<'_> {
         // The command box, then its suggestions over the widgets: the build
         // made it at this size.
         let m = Measure(&atlas.font);
-        let mouse = (self.cursor.0.floor() as i32, self.cursor.1.floor() as i32);
+        let mouse = self.cursor.pixel_i32();
         let blink = s.opened.elapsed().as_millis() as u64;
         // The command box is added first.
         let mark = horizon_client::widgets::narratables_mark();
@@ -796,7 +869,10 @@ impl Game<'_> {
     }
     /// The wheel over the suggestion list (`CommandSuggestions.mouseScrolled`).
     pub(super) fn command_block_scroll(&mut self, amount: f32) {
-        let mouse = (self.cursor.0.floor() as i32, self.cursor.1.floor() as i32);
+        let mouse = (
+            self.cursor.input().0.floor() as i32,
+            self.cursor.input().1.floor() as i32,
+        );
         if let Some(s) = self.command_block_screen.as_mut() {
             s.command.scroll(mouse, f64::from(amount));
         }
@@ -816,12 +892,10 @@ impl Game<'_> {
             return;
         };
         let m = Measure(&self.gui.atlas.font);
-        let c = Commands {
-            dispatcher: super::chat::chat_tree(&self.remote),
-            registries: &self.ui.registries,
-        };
+        let c = super::chat::chat_commands(&self.remote, &self.ui.registries);
         s.command.server_suggestions(&m, &c, id, range, list);
         self.command_block_screen = Some(s);
+        self.ask_command_suggestions();
     }
     pub(super) fn command_block_click(&mut self) {
         let Some(mut s) = self.command_block_screen.take() else {
@@ -830,11 +904,8 @@ impl Game<'_> {
         // CommandSuggestions.mouseClicked first, then the command box.
         {
             let m = Measure(&self.gui.atlas.font);
-            let c = Commands {
-                dispatcher: super::chat::chat_tree(&self.remote),
-                registries: &self.ui.registries,
-            };
-            let (x, y) = (f64::from(self.cursor.0), f64::from(self.cursor.1));
+            let c = super::chat::chat_commands(&self.remote, &self.ui.registries);
+            let (x, y) = (self.cursor.position.0, self.cursor.position.1);
             if s.command.click(&m, &c, x, y) {
                 self.command_block_screen = Some(s);
                 return;
@@ -855,7 +926,7 @@ impl Game<'_> {
         };
         let hit = buttons
             .iter()
-            .find(|(_, x, y, bw)| ui::hovered(self.cursor, *x, *y, *bw, 20.0))
+            .find(|(_, x, y, bw)| ui::hovered(self.cursor.input(), *x, *y, *bw, 20.0))
             .map(|b| b.0);
         if hit.is_some() {
             self.audio.play_button_click();
@@ -903,6 +974,7 @@ impl Game<'_> {
         shortcut: Option<horizon_client::clipboard::EditShortcut>,
         text: Option<&str>,
     ) {
+        self.ask_command_suggestions();
         let ctrl = self.has_control_down_with_quirk();
         let shift = self.has_shift_down();
         // Windows' AltGr is Ctrl+Alt, and its characters still type.
@@ -911,10 +983,7 @@ impl Game<'_> {
             return;
         };
         let m = Measure(&self.gui.atlas.font);
-        let c = Commands {
-            dispatcher: super::chat::chat_tree(&self.remote),
-            registries: &self.ui.registries,
-        };
+        let c = super::chat::chat_commands(&self.remote, &self.ui.registries);
         if s.command.suggestions_key(&m, &c, key, shift) {
             self.command_block_screen = Some(s);
             return;
@@ -958,10 +1027,7 @@ impl Game<'_> {
             return;
         };
         let m = Measure(&self.gui.atlas.font);
-        let c = Commands {
-            dispatcher: super::chat::chat_tree(&self.remote),
-            registries: &self.ui.registries,
-        };
+        let c = super::chat::chat_commands(&self.remote, &self.ui.registries);
         s.command.type_text(&m, &c, &allowed);
         self.command_block_screen = Some(s);
     }
@@ -1003,7 +1069,7 @@ impl Game<'_> {
         let Some(g) = self.lan.as_ref().and_then(|host| host.hub.guest(conn)) else {
             return;
         };
-        let allowed = g.creative() && g.permission >= 2;
+        let allowed = g.abilities.instabuild && g.permission >= 2;
         let edit = CommandBlockEdit {
             pos: (p.pos[0], p.pos[1], p.pos[2]),
             command: p.command,
@@ -1031,7 +1097,7 @@ impl Game<'_> {
         if !host
             .hub
             .guest(conn)
-            .is_some_and(|g| g.creative() && g.permission >= 2)
+            .is_some_and(|g| g.abilities.instabuild && g.permission >= 2)
         {
             return;
         }
@@ -1058,7 +1124,7 @@ impl Game<'_> {
     /// What `handleSetCommandBlock` does once the player may edit the block.
     pub(super) fn apply_command_block(&mut self, s: &CommandBlockEdit) {
         let pos = s.pos;
-        let registry = self.pack.assets.registry;
+        let registry = &self.pack.assets.registry;
         let Some(current) = self.block_state_at(pos) else {
             return;
         };
@@ -1111,27 +1177,30 @@ impl Game<'_> {
         // CommandBlockEntity.setAutomatic, then onModeSwitch.
         let (was_auto, powered) = (c.auto, c.powered);
         c.auto = s.auto;
-        if !was_auto && s.auto && !powered && s.mode != Mode::Sequence {
+        if command_block::automatic_first_tick(was_auto, s.auto, powered, s.mode) {
             self.schedule_command_block_tick(pos);
         }
         if old_mode != s.mode && s.mode == Mode::Auto && (powered || s.auto) {
             self.schedule_command_block_tick(pos);
         }
+        let enabled = self
+            .ui
+            .rules
+            .bool_at(horizon_client::gamerules::vanilla::COMMAND_BLOCKS_WORK);
         if !command.is_empty() {
-            let key = if self
-                .ui
-                .rules
-                .bool_at(horizon_client::gamerules::vanilla::COMMAND_BLOCKS_WORK)
-            {
+            let key = if enabled {
                 "advMode.setCommand.success"
             } else {
                 "advMode.setCommand.disabled"
             };
             self.system_message(Text::translate(key, &[Text::literal(command)]));
         }
-        // `BaseCommandBlock.onUpdated`: the edited block entity is saved and
-        // its clients (and comparators) see the new command.
-        self.mark_block_entity_updated(pos);
+        // `BaseCommandBlock.onUpdated` (only when command blocks are enabled):
+        // the edited block entity is saved and its clients (and comparators)
+        // see the new command.
+        if enabled {
+            self.mark_block_entity_updated(pos);
+        }
     }
 }
 
@@ -1160,198 +1229,9 @@ impl CommandBlockTransition {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The edit screen's boxes are re-made at the build's size and its
-    /// buttons laid out once per build: a GUI scale change moves them with no
-    /// draw, and a minecart's screen opening over a block's at the same size
-    /// gets its own buttons. The rectangles are
-    /// `AbstractCommandBlockEditScreen.init` and `addExtraControls` worked by
-    /// hand for the test's 1280x720 window.
-    #[test]
-    #[ignore = "daily"]
-    fn the_edit_screen_is_laid_out_by_the_build() {
-        super::super::native_entity_refs::tests::with_game(|game| {
-            game.title = None;
-            // 1280x720 at GUI scale 3 is 427x240.
-            game.settings.gui_scale = 3;
-            let block = CommandBlock::default;
-            game.open_edit_screen((0, 0, 0), None, block(), Mode::Redstone, false);
-            assert_eq!(game.screen, Screen::CommandBlock);
-            game.build_screen();
-            let boxes = |game: &Game<'_>| {
-                let s = game.command_block_screen.as_ref().unwrap();
-                let (i, p) = (&s.command.input, &s.previous);
-                ([i.x, i.y, i.width, i.height], [p.x, p.y, p.width, p.height])
-            };
-            let buttons = |game: &Game<'_>, w, h| {
-                game.built_command_block(w, h)
-                    .map(|layout| layout.buttons.clone())
-            };
-            assert_eq!(boxes(game), ([63, 50, 300, 20], [63.0, 135.0, 276.0, 20.0]));
-            assert_eq!(
-                buttons(game, 427.0, 240.0),
-                Some(vec![
-                    (Button::Output, 343.0, 135.0, 20.0),
-                    (Button::Mode, 59.0, 165.0, 100.0),
-                    (Button::Conditional, 163.0, 165.0, 100.0),
-                    (Button::Auto, 267.0, 165.0, 100.0),
-                    (Button::Done, 59.0, 192.0, 150.0),
-                    (Button::Cancel, 217.0, 192.0, 150.0),
-                ])
-            );
-            // A minecart's screen at the same size: no mode switches, and the
-            // output toggle lower.
-            game.open_edit_screen((0, 0, 0), Some(7), block(), Mode::Redstone, false);
-            game.build_screen();
-            assert_eq!(
-                buttons(game, 427.0, 240.0),
-                Some(vec![
-                    (Button::Output, 343.0, 150.0, 20.0),
-                    (Button::Done, 59.0, 192.0, 150.0),
-                    (Button::Cancel, 217.0, 192.0, 150.0),
-                ])
-            );
-            // GUI scale 1 (1280x720): the build moves both boxes and the buttons.
-            game.settings.gui_scale = 1;
-            game.build_screen();
-            assert_eq!(
-                boxes(game),
-                ([490, 50, 300, 20], [490.0, 150.0, 276.0, 20.0])
-            );
-            assert_eq!(
-                buttons(game, 1280.0, 720.0),
-                Some(vec![
-                    (Button::Output, 770.0, 150.0, 20.0),
-                    (Button::Done, 486.0, 312.0, 150.0),
-                    (Button::Cancel, 644.0, 312.0, 150.0),
-                ])
-            );
-        });
-    }
-
-    #[test]
-    #[ignore = "daily"]
-    fn mode_switch_preserves_command_entity_output_and_state() {
-        super::super::native_entity_refs::tests::with_game(|game| {
-            game.options.dedicated = Some(Vec::new());
-            let pos = (1, 64, 1);
-            game.world.chunks.insert(
-                (0, 0),
-                std::sync::Arc::new(horizon_client::chunk::Chunk::empty(0, 0)),
-            );
-            let old = game
-                .pack
-                .assets
-                .registry
-                .default_state("minecraft:command_block")
-                .unwrap();
-            game.world.set(pos.0, pos.1, pos.2, old).unwrap();
-            let mut command = CommandBlock::default();
-            command.set_command("say preserved");
-            command.powered = true;
-            command.last_output = Some(Text::literal("previous output"));
-            game.world
-                .block_entities
-                .insert(pos, BlockEntity::CommandBlock(Box::new(command)));
-            for (mode, conditional) in [
-                (Mode::Sequence, false),
-                (Mode::Auto, false),
-                (Mode::Redstone, false),
-                (Mode::Redstone, true),
-            ] {
-                game.apply_command_block(&CommandBlockEdit {
-                    pos,
-                    command: "say updated".into(),
-                    track_output: true,
-                    mode,
-                    conditional,
-                    auto: false,
-                });
-                let entity = game
-                    .command_block(pos)
-                    .expect("state change kept the instance");
-                assert_eq!(entity.command, "say updated");
-                assert_eq!(entity.last_output_string(), "previous output");
-                assert!(entity.powered);
-                assert_eq!(game.block_state_at(pos).unwrap().name, mode.block());
-                assert_eq!(
-                    game.block_state_at(pos).unwrap().properties["conditional"],
-                    conditional.to_string()
-                );
-            }
-        });
-    }
-
-    #[test]
-    fn a_minecart_screen_has_no_mode_buttons_and_a_lower_output_row() {
-        let cart = CommandBlockScreen::buttons(400.0, 240.0, true);
-        let kinds: Vec<_> = cart.iter().map(|b| b.0).collect();
-        assert!(kinds == [Button::Output, Button::Done, Button::Cancel]);
-        // MinecartCommandBlockEditScreen.getPreviousY.
-        assert_eq!(cart[0].2, 150.0);
-        let block = CommandBlockScreen::buttons(400.0, 240.0, false);
-        assert_eq!(block.len(), 6);
-        assert_eq!(block[0].2, 135.0);
-        // Done and Cancel sit at the same height on both.
-        assert_eq!(cart[1].2, block[4].2);
-    }
-}
+#[path = "command_blocks/tests.rs"]
+mod tests;
 
 #[cfg(test)]
-mod narration_tests {
-    use super::*;
-    use horizon_client::widgets::What;
-
-    fn keys(key: &str, args: &[&str]) -> String {
-        if args.is_empty() {
-            key.to_owned()
-        } else {
-            format!("{key}({})", args.join(", "))
-        }
-    }
-
-    #[test]
-    fn the_switches_narrate_as_cycle_buttons_showing_their_value() {
-        let state = (true, Mode::Redstone, false, true);
-        let cycle = |b| button_narration(b, state, [0.0; 4], &keys).what;
-        let expect = |message: &str, next: &str| What::Cycle {
-            message: message.into(),
-            next: next.into(),
-            active: true,
-        };
-        assert_eq!(
-            cycle(Button::Output),
-            expect("options.generic_value(advMode.trackOutput, O)", "X")
-        );
-        assert_eq!(
-            cycle(Button::Mode),
-            expect(
-                "options.generic_value(advMode.mode, advMode.mode.redstone)",
-                "advMode.mode.sequence"
-            )
-        );
-        assert_eq!(
-            cycle(Button::Conditional),
-            expect(
-                "options.generic_value(advMode.type, advMode.mode.unconditional)",
-                "advMode.mode.conditional"
-            )
-        );
-        assert_eq!(
-            cycle(Button::Auto),
-            expect(
-                "options.generic_value(advMode.triggering, advMode.mode.autoexec.bat)",
-                "advMode.mode.redstoneTriggered"
-            )
-        );
-        assert_eq!(
-            cycle(Button::Done),
-            What::Button {
-                message: "gui.done".into(),
-                active: true
-            }
-        );
-    }
-}
+#[path = "command_blocks/narration_tests.rs"]
+mod narration_tests;

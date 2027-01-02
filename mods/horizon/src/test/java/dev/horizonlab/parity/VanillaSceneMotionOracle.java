@@ -7,6 +7,9 @@ import java.nio.file.*;
 import java.util.*;
 import net.minecraft.core.*;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.advancements.triggers.EnterBlockTrigger;
+import net.minecraft.advancements.triggers.EntityHurtPlayerTrigger;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.effect.*;
 import net.minecraft.world.damagesource.*;
@@ -17,6 +20,7 @@ import net.minecraft.world.entity.player.*;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.*;
 import net.minecraft.world.level.block.*;
+import net.minecraft.world.level.block.sounds.BlockSoundSets;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.border.WorldBorder;
 import net.minecraft.world.level.gameevent.GameEvent;
@@ -96,6 +100,8 @@ public final class VanillaSceneMotionOracle {
     }
     static final class Level extends net.minecraft.server.level.ServerLevel {
         Map<Long,Chunk> chunks;WorldBorder border;Actor actor;Sources sources;net.minecraft.util.RandomSource rng;
+        RegistryAccess registries;
+        @Override public RegistryAccess registryAccess(){return registries;}
         net.minecraft.server.MinecraftServer server;
         Rules rules;net.minecraft.world.Difficulty difficulty;long time;Waypoints waypoints;
         @Override public net.minecraft.server.waypoints.ServerWaypointManager getWaypointManager(){return waypoints;}
@@ -105,7 +111,7 @@ public final class VanillaSceneMotionOracle {
         @Override public net.minecraft.world.TickRateManager tickRateManager(){return TICK_RATE;}
         @Override public long getGameTime(){return time;}
         @Override public void broadcastDamageEvent(Entity actor,DamageSource source){this.actor.events.add("broadcast-damage");}
-        Level(){super(null,null,null,null,null,null,false,0L,List.of(),false);}
+        Level(){super(null,null,null,null,null,null,List.of(),false);}
         // LevelReader.containsAnyLiquid over the scene chunks (its section scan
         // needs level chunks): any fluid from the box's minimum block to its
         // maximum block, both included.
@@ -168,12 +174,16 @@ public final class VanillaSceneMotionOracle {
         @Override public void levelEvent(int event,BlockPos p,int data){actor.events.add("level-event "+event+" "+blockPos(p)+" "+data);}
     }
     static final class Actor extends ServerPlayer {
+        private static final StackWalker CRITERION_STACK=StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
         AttributeMap attrs;byte flags;boolean preparedInput;List<String> events;
         // Query overrides only while directly exercising the complete statistics
         // method; regular resident movement keeps its actual dry pose state.
         Integer statisticsFlags;
         Object sprintController;
         Pose scenePose=Pose.STANDING;
+        // The "passenger" operation's answer to isPassenger outside a
+        // statistics_context query (there only the query flags answer).
+        boolean scenePassenger;
         @Override public Pose getPose(){return scenePose;}
         @Override public void setPose(Pose pose){if(scenePose!=pose){scenePose=pose;super.refreshDimensions();}}
         public boolean fitPose(Pose pose){return super.canPlayerFitWithinBlocksAndEntitiesWhen(pose);}
@@ -187,6 +197,7 @@ public final class VanillaSceneMotionOracle {
         @Override public boolean isChangingDimension(){return false;}
         @Override public boolean isPermanentlyInvulnerable(){return false;}
         @Override public boolean isTemporarilyInvulnerable(){return false;}
+        @Override public boolean isSilent(){return false;}
         @Override public boolean fireImmune(){return false;}
         @Override public boolean is(net.minecraft.tags.TagKey<EntityType<?>> tag){return false;} // player: neither fall immune nor freeze-extra
         @Override public boolean isSleeping(){return false;}
@@ -196,7 +207,13 @@ public final class VanillaSceneMotionOracle {
         @Override protected void removeEntitiesOnShoulder(){}
         @Override public Collection<MobEffectInstance> getActiveEffects(){return List.of();}
         @Override public CombatTracker getCombatTracker(){return tracker;}
-        @Override public net.minecraft.server.PlayerAdvancements getAdvancements(){events.add("hurt-criterion");return advancements;}
+        @Override public net.minecraft.server.PlayerAdvancements getAdvancements(){
+            var trigger=CRITERION_STACK.walk(frames->frames.map(StackWalker.StackFrame::getDeclaringClass)
+                .filter(type->type==EnterBlockTrigger.class||type==EntityHurtPlayerTrigger.class).findFirst());
+            events.add(trigger.map(type->type==EnterBlockTrigger.class?"enter-block":"hurt-criterion")
+                .orElse("advancement-lookup"));
+            return advancements;
+        }
         @Override public void onSyncedDataUpdated(EntityDataAccessor<?> key){if(key!=healthKey&&key!=absorptionKey)throw new AssertionError(key);events.add(String.format("updated %d %08x %s",key.id(),Float.floatToIntBits(getEntityData().get(key==healthKey?healthKey:absorptionKey)),getEntityData().isDirty()));}
         @Override public void gameEvent(Holder<GameEvent> event){if(event==GameEvent.ENTITY_DAMAGE)events.add("entity-damage");else if(event==GameEvent.SPLASH)events.add("splash-event");else super.gameEvent(event);}
         @Override public void die(DamageSource source){dead=true;events.add("death-request");}
@@ -211,7 +228,7 @@ public final class VanillaSceneMotionOracle {
         @Override public BlockPos blockPosition(){return BlockPos.containing(position());}
         @Override public BlockState getInBlockState(){return level().getBlockState(blockPosition());}
         @Override public ItemStack getMainHandItem(){return ItemStack.EMPTY;}
-        @Override public boolean isPassenger(){return statisticsFlags!=null&&statFlag(0);}
+        @Override public boolean isPassenger(){return statisticsFlags!=null?statFlag(0):scenePassenger;}
         @Override public boolean isSwimming(){return statisticsFlags!=null?statFlag(1):super.isSwimming();}
         // LocalPlayer.isUnderWater: the resident player is the local one.
         @Override public boolean isUnderWater(){return wasUnderwater;}
@@ -229,10 +246,11 @@ public final class VanillaSceneMotionOracle {
         @Override public boolean isFallFlying(){return statisticsFlags!=null&&statFlag(8);}
         @Override public boolean isAutoSpinAttack(){return false;}
         @Override public boolean isSpectator(){return false;}
-        @Override public boolean isNoGravity(){return false;}
+        @Override public boolean isNoGravity(){return noGravity;}
         // Effects as flags (Weaving for WebBlock.entityInside, water effects for
         // travel and breathing), set without the effects' callbacks.
         boolean weaving;Set<Holder<MobEffect>> effectFlags;
+        boolean noGravity;
         @Override public boolean hasEffect(Holder<MobEffect> effect){return weaving&&effect==net.minecraft.world.effect.MobEffects.WEAVING||effectFlags.contains(effect);}
         @Override public MobEffectInstance getEffect(Holder<MobEffect> effect){return null;}
         @Override public MoveSimulationType getMoveSimulationType(){return MoveSimulationType.SERVER_AND_CLIENT;}
@@ -285,12 +303,12 @@ public final class VanillaSceneMotionOracle {
             }
         }
         void clock()throws Exception{sceneLevel.time++;tickCount++;if(cooldown.getInt(this)>0)cooldown.setInt(this,cooldown.getInt(this)-1);if(hurtTime>0)hurtTime--;}
-        // Entity.baseTick's fluid phase: wasEyeInWater, the real
-        // updateFluidInteraction, lava's fall halving and the first tick's end.
         // Player.tick's updateIsUnderwater, then Entity.baseTick's fluid phase:
-        // wasEyeInWater, the real updateFluidInteraction and updateSwimming,
-        // lava's fall halving and the first tick's end.
-        void fluidTick(){updateIsUnderwater();wasEyeInWater=isEyeInFluid(net.minecraft.tags.FluidTags.WATER);updateFluidInteraction();updateSwimming();if(isInLava())fallDistance*=0.5;firstTick=false;}
+        // the real updateFluidInteraction and updateSwimming, then the first
+        // tick's end. (26.4: no wasEyeInWater sample and no lava fall halving
+        // here; the halving is the fluid's fall-distance multiplier, applied
+        // by updateFallDistanceAndCheckFallDamage.)
+        void fluidTick(){updateIsUnderwater();updateFluidInteraction();updateSwimming();firstTick=false;}
         // LivingEntity.baseTick's air supply (server): the real decrease /
         // increase / drowning methods in its order.
         void airTick(){
@@ -303,7 +321,9 @@ public final class VanillaSceneMotionOracle {
                 }else if(getAirSupply()<getMaxAirSupply()&&MobEffectUtil.shouldEffectsRefillAirsupply(this))setAirSupply(increaseAirSupply(getAirSupply()));
             }else if(getAirSupply()<getMaxAirSupply())setAirSupply(increaseAirSupply(getAirSupply()));
         }
-        String fluidState(){return wasTouchingWater+" "+wasEyeInWater+" "+isEyeInFluid(net.minecraft.tags.FluidTags.WATER)+" "+firstTick+String.format(" %016x %016x",Double.doubleToLongBits(getFluidHeight(net.minecraft.tags.FluidTags.WATER)),Double.doubleToLongBits(getFluidHeight(net.minecraft.tags.FluidTags.LAVA)));}
+        // 26.4: isInWater() reads the water tracker's height and wasUnderwater
+        // is the pre-update eye sample updateIsUnderwater just took.
+        String fluidState(){return isInWater()+" "+wasUnderwater+" "+isEyeInFluid(net.minecraft.tags.FluidTags.WATER)+" "+firstTick+String.format(" %016x %016x",Double.doubleToLongBits(getFluidHeight(net.minecraft.tags.FluidTags.WATER)),Double.doubleToLongBits(getFluidHeight(net.minecraft.tags.FluidTags.LAVA)));}
         void playerMovementTick(Vec3 input,boolean jumping){
             fluidTick();
             aiStepWith(input,jumping);
@@ -316,7 +336,7 @@ public final class VanillaSceneMotionOracle {
             xxa=(float)input.x;yya=(float)input.y;zza=(float)input.z;
             try{aiStep.invoke((LivingEntity)this);}catch(Throwable t){if(t instanceof Exception e)throw e;throw new AssertionError(t);}
         }
-        void land(double dy,boolean ground,BlockPos pos){checkFallDamage(dy,ground,level().getBlockState(pos),pos);}
+        void land(double dy,boolean ground,BlockPos pos){updateFallDistanceAndCheckFallDamage(dy,ground,level().getBlockState(pos),pos);}
     }
     static String pos(Object v){var o=(Optional<?>)v;return o.isEmpty()?"none":((BlockPos)o.get()).getX()+","+((BlockPos)o.get()).getY()+","+((BlockPos)o.get()).getZ();}
     @SuppressWarnings("unchecked")
@@ -350,10 +370,7 @@ public final class VanillaSceneMotionOracle {
     @SuppressWarnings("unchecked") public static void main(String[] args)throws Exception{
         net.minecraft.SharedConstants.tryDetectVersion();net.minecraft.server.Bootstrap.bootStrap();Path dir=Path.of(args[1]);
         VanillaHeightmapOracle.bindTags(JsonParser.parseString(Files.readString(Path.of(args[2]).resolve("block-tags.json"))).getAsJsonObject());
-        // The vanilla data pack's #water and #lava fluid tags.
-        net.minecraft.core.registries.BuiltInRegistries.FLUID.prepareTagReload(new net.minecraft.tags.TagLoader.LoadResult<>(net.minecraft.core.registries.Registries.FLUID,Map.of(
-            net.minecraft.tags.FluidTags.WATER,List.<Holder<net.minecraft.world.level.material.Fluid>>of(net.minecraft.world.level.material.Fluids.FLOWING_WATER.builtInRegistryHolder(),net.minecraft.world.level.material.Fluids.WATER.builtInRegistryHolder()),
-            net.minecraft.tags.FluidTags.LAVA,List.<Holder<net.minecraft.world.level.material.Fluid>>of(net.minecraft.world.level.material.Fluids.FLOWING_LAVA.builtInRegistryHolder(),net.minecraft.world.level.material.Fluids.LAVA.builtInRegistryHolder())))).apply();
+        VanillaLevelShapeOracle.bindFluidTags(Path.of(args[2]).resolve("data/minecraft/tags/fluid"));
         var u=Class.forName("sun.misc.Unsafe");var f=u.getDeclaredField("theUnsafe");f.setAccessible(true);var unsafe=f.get(null);var allocate=u.getMethod("allocateInstance",Class.class);
         position=field(Entity.class,"position");blockPositionField=field(Entity.class,"blockPosition");history=field(Entity.class,"movementThisTick");support=field(Entity.class,"mainSupportingBlockPos");noBlocks=field(Entity.class,"onGroundNoBlocks");last=field(LivingEntity.class,"lastClimbablePos");stuck=field(Entity.class,"stuckSpeedMultiplier");
         var abilities=field(Player.class,"abilities");
@@ -371,6 +388,12 @@ public final class VanillaSceneMotionOracle {
         var description=JsonParser.parseString(Files.readString(dir.resolve("scene.json"))).getAsJsonObject();
         var trace=new Trace();trace.out=new PrintWriter(OutputStream.nullOutputStream());trace.fail=-1;
         var level=(Level)allocate.invoke(unsafe,Level.class);level.chunks=VanillaSceneCollisionOracle.scene(description,trace);level.border=new Border();
+        // Player.playStepSound reads the muffled step from the block sound registry.
+        var builtins=RegistryAccess.fromRegistryOfRegistries(BuiltInRegistries.REGISTRY);
+        var sounds=new RegistrySetBuilder().add(Registries.BLOCK_SOUND_SET,BlockSoundSets::bootstrap).build(builtins);
+        var registry=new MappedRegistry<>(Registries.BLOCK_SOUND_SET,com.mojang.serialization.Lifecycle.stable());
+        sounds.lookupOrThrow(Registries.BLOCK_SOUND_SET).listElements().forEach(entry->registry.register(entry.key(),entry.value(),RegistrationInfo.BUILT_IN));
+        level.registries=new RegistryAccess.ImmutableRegistryAccess(List.of(registry.freeze()));
         level.rng=net.minecraft.util.RandomSource.create(0);level.sources=(Sources)allocate.invoke(unsafe,Sources.class);
         level.sources.fall=damageSources.get("minecraft:fall");level.sources.stalagmite=damageSources.get("minecraft:stalagmite");level.sources.starve=damageSources.get("minecraft:starve");level.sources.freeze=damageSources.get("minecraft:freeze");level.sources.sweetBerryBush=damageSources.get("minecraft:sweet_berry_bush");level.sources.drown=damageSources.get("minecraft:drown");
         level.waypoints=(Waypoints)allocate.invoke(unsafe,Waypoints.class);level.waypoints.level=level;
@@ -391,8 +414,10 @@ public final class VanillaSceneMotionOracle {
                 p.attrs=new TrackedAttributes(VanillaEntityAttributeOracle.supplier(EntityTypes.PLAYER));write(field(LivingEntity.class,"attributes"),p,p.attrs);
                 write(field(Entity.class,"finalMovementsThisTick"),p,new ArrayList<>());write(field(Entity.class,"visitedBlocks"),p,new it.unimi.dsi.fastutil.longs.LongOpenHashSet());
                 write(field(Entity.class,"insideEffectCollector"),p,new net.minecraft.world.entity.InsideBlockEffectApplier.StepBasedCollector());
-                write(field(Entity.class,"fluidInteraction"),p,new net.minecraft.world.entity.EntityFluidInteraction(Set.of(net.minecraft.tags.FluidTags.WATER,net.minecraft.tags.FluidTags.LAVA)));
-                write(field(Entity.class,"random"),p,level.rng);field(Entity.class,"firstTick").setBoolean(p,true);
+                write(field(Entity.class,"fluidInteraction"),p,new net.minecraft.world.entity.EntityFluidInteraction());
+                // Keep Entity.random independent: splash and swim pitches must not spend level draws.
+                var entityRandom=net.minecraft.util.RandomSource.create(~0L);
+                write(field(Entity.class,"random"),p,entityRandom);field(Entity.class,"firstTick").setBoolean(p,true);
                 write(history,p,new ArrayDeque<>());write(support,p,Optional.empty());write(last,p,Optional.empty());write(stuck,p,Vec3.ZERO);write(abilities,p,new Abilities());
                 write(field(ServerPlayer.class,"shoulderEntityLeft"),p,new net.minecraft.nbt.CompoundTag());write(field(ServerPlayer.class,"shoulderEntityRight"),p,new net.minecraft.nbt.CompoundTag());
                 p.connection=(Connection)allocate.invoke(unsafe,Connection.class);
@@ -411,6 +436,7 @@ public final class VanillaSceneMotionOracle {
                 for(var value:row.getAsJsonArray("ops")){
                     var op=value.getAsJsonObject();switch(op.get("mode").getAsString()){
                         case "shift"->p.setShiftKeyDown(op.get("value").getAsBoolean());
+                        case "passenger"->p.scenePassenger=op.get("value").getAsBoolean();
                         case "pose_tick"->p.poseTick();
                         case "refresh_dimensions"->p.refreshDimensions();
                         case "refresh_attributes"->p.attributeTick();
@@ -441,7 +467,7 @@ public final class VanillaSceneMotionOracle {
                             try{var delta=VanillaSceneCollisionOracle.vector(op.get("value"));p.checkMovementStatistics(delta.x,delta.y,delta.z);}
                             finally{p.statisticsFlags=null;p.getAbilities().invulnerable=false;}
                         }
-                        case "seed"->level.rng.setSeed(op.get("value").getAsLong());
+                        case "seed"->{long seed=op.get("value").getAsLong();level.rng.setSeed(seed);entityRandom.setSeed(~seed);}
                         case "impulse"->p.setIgnoreFallDamageFromCurrentImpulse(op.get("ignore").getAsBoolean(),op.get("value").isJsonNull()?null:VanillaSceneCollisionOracle.vector(op.get("value")));
                         case "block","fill"->{var v=op.getAsJsonArray("position");var to=op.has("to")?op.getAsJsonArray("to"):v;var state=VanillaSceneCollisionOracle.state(op.get("name").getAsString());if(op.has("properties"))for(var property:op.getAsJsonObject("properties").entrySet())state=VanillaSceneCollisionOracle.property(state,state.getBlock().getStateDefinition().getProperty(property.getKey()),property.getValue().getAsString());
                             for(int x=v.get(0).getAsInt();x<=to.get(0).getAsInt();x++)for(int y=v.get(1).getAsInt();y<=to.get(1).getAsInt();y++)for(int z=v.get(2).getAsInt();z<=to.get(2).getAsInt();z++){var pos=new BlockPos(x,y,z);level.chunks.get(key(pos.getX()>>4,pos.getZ()>>4)).write(pos,Block.getId(state));}}
@@ -476,6 +502,7 @@ public final class VanillaSceneMotionOracle {
                             ((EntityEquipment)field(LivingEntity.class,"equipment").get(p)).set(net.minecraft.world.entity.EquipmentSlot.FEET,stack);
                         }
                         case "frozen"->p.frozen=op.get("value").getAsInt();
+                        case "no_gravity"->p.noGravity=op.get("value").getAsBoolean();
                         case "portal_tick"->p.portalTick(op.get("creative").getAsBoolean());
                         case "weaving"->p.weaving=op.get("value").getAsBoolean();
                         case "flying"->{var a=p.getAbilities();a.flying=op.get("value").getAsBoolean();a.mayfly=op.has("may_fly")?op.get("may_fly").getAsBoolean():a.flying;if(op.has("speed"))a.setFlyingSpeed(single(op.get("speed")));}

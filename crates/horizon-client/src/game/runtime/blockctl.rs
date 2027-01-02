@@ -51,6 +51,7 @@ impl Game<'_> {
     }
     fn put_block(&mut self, pos: [i32; 3], state: BlockStateId) -> Result<()> {
         self.world.block_entities.remove(&(pos[0], pos[1], pos[2]));
+        self.world.clear_block_stack_id((pos[0], pos[1], pos[2]));
         self.level_set(pos, state)?;
         if !self.world.block_entities.stateful_entity(state.0)
             && let Some(entity) = self.new_block_entity_for_state(state)
@@ -79,13 +80,6 @@ impl Game<'_> {
                 })
                 .ok_or(super::integrated::NO_ANSWER)?
                 .map_err(Into::into);
-        }
-        // Another server's world changes only through its own commands, which
-        // it checks as the player's; `getblock` and `container` read what this
-        // client has of it.
-        if self.remote.is_some() && matches!(words.first(), Some(&("setblock" | "fill"))) {
-            self.send_signed_chat_input(&format!("/{}", words.join(" ")));
-            return Ok(Some(json!({ "ok": true, "sent": true })));
         }
         let int = |i: usize| -> Result<i32> {
             Ok(words
@@ -150,6 +144,7 @@ impl Game<'_> {
                         .find(|s| s.is_none())
                         .ok_or("container is full")?;
                     *slot = Some(ItemStack {
+                        stack_id: horizon_core::provenance::StackId::NONE,
                         item: item.as_str().into(),
                         count,
                         damage: 0,

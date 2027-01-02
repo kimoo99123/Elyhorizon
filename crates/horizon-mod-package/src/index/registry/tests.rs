@@ -3,7 +3,7 @@
 use super::*;
 
 const HMOD: &str = "f891bde88f4b841fd35c4f3305bc8904b671ebe9d5ad28d5aecc57e8b23fc3ce";
-const HPACK: &str = "4ad64fdf094fe3d4a52d7b0d22ee8ea5889d0b76cc3f12c588db501a0ad0c4bd";
+const HPACK: &str = "12a192331e5a2766b285f79cf750beec96beefd75679da2c8df97250aeb51ac0";
 const HSHADER: &str = "9e7e2f54db26151ff30d4f39a0192b6f82144afa6507d4fffb3157977e15d178";
 
 fn fixtures() -> PathBuf {
@@ -38,7 +38,7 @@ key = "RWS/AoT50ekAULLFG7HiTPTE4eTQEONCCMbKsPE7JBxt3XJ37BY4w7bp"
 [[versions]]
 version = "0.1.0"
 published = "2026-10-24"
-game = "26.3"
+game = "26.4.1"
 file = "coords_hud-0.1.0.hmod"
 sha256 = "{HMOD}"
 signature = """{sig}"""
@@ -61,9 +61,9 @@ source = "https://github.com/horizon-rust/horizon-mods"
 [[versions]]
 version = "1.0.0"
 published = "2026-10-24"
-game = "26.3"
+game = "26.4.1"
 file = "cozy-1.0.0.hpack"
-sha256 = "4ad64fdf094fe3d4a52d7b0d22ee8ea5889d0b76cc3f12c588db501a0ad0c4bd"
+sha256 = "12a192331e5a2766b285f79cf750beec96beefd75679da2c8df97250aeb51ac0"
 "#;
 
 const GLOW: &str = r#"id = "glow"
@@ -81,7 +81,7 @@ source = "https://github.com/horizon-rust/horizon-mods"
 [[versions]]
 version = "1.0.0"
 published = "2026-10-26"
-game = "26.3"
+game = "26.4.1"
 file = "glow-1.0.0.hshader"
 sha256 = "9e7e2f54db26151ff30d4f39a0192b6f82144afa6507d4fffb3157977e15d178"
 "#;
@@ -168,7 +168,57 @@ fn builds_the_sample_index() {
     assert_eq!(built.revoked, sample.revoked);
     assert_eq!(built.generated, sample.generated);
     // What it writes reads back.
-    Index::parse(&serde_json::to_string_pretty(&built).unwrap()).unwrap();
+    assert_eq!(Index::parse(&encode(&built).unwrap()).unwrap(), built);
+}
+
+#[test]
+fn publication_checks_the_encoded_document_before_writing() {
+    let mut index = sample();
+    index.projects[0].description = "\"\\".repeat(16 << 10);
+    assert_eq!(Index::parse(&encode(&index).unwrap()).unwrap(), index);
+    index.projects[0].description.push('x');
+    assert!(encode(&index).unwrap_err().contains("64 KiB"));
+
+    index.generated = " ".repeat(super::super::record::MAX_INDEX as usize);
+    assert!(encode(&index).unwrap_err().contains("bytes"));
+}
+
+#[test]
+fn a_companion_package_builds_under_its_primary() {
+    let s = Scratch::new("companion");
+    s.write(
+        "mods/glow.toml",
+        &GLOW.replace(
+            "owners = [\"ludovic111\"]",
+            "owners = [\"ludovic111\"]\ncompanion_of = \"coords_hud\"",
+        ),
+    );
+    let built = s.build().unwrap();
+    assert_eq!(
+        built.project("glow").unwrap().companion_of.as_deref(),
+        Some("coords_hud")
+    );
+    assert_eq!(
+        built
+            .companions_of("coords_hud")
+            .iter()
+            .map(|p| p.id.as_str())
+            .collect::<Vec<_>>(),
+        ["glow"]
+    );
+    // Another publisher's package cannot join the group.
+    s.write(
+        "mods/glow.toml",
+        &GLOW.replace(
+            "owners = [\"ludovic111\"]",
+            "owners = [\"someone\"]\ncompanion_of = \"coords_hud\"",
+        ),
+    );
+    let errors = s.build().unwrap_err();
+    assert!(
+        errors.iter().any(|e| e.contains("does not share an owner")),
+        "{errors:?}"
+    );
 }
 
 #[test]
@@ -236,6 +286,30 @@ fn an_entry_is_named_by_its_id_and_has_only_known_fields() {
 }
 
 #[test]
+fn a_versions_hash_is_nothing_but_a_hash() {
+    let s = Scratch::new("hashes");
+    assert_eq!(load(&s.0.join("repo")).unwrap().0.len(), 3);
+    let long = format!("{HPACK}0");
+    for sha256 in [
+        "../../some/file",
+        "/etc/hostname",
+        "",
+        &HPACK.to_uppercase(),
+        &HPACK[1..],
+        &long,
+    ] {
+        s.write("mods/cozy.toml", &COZY.replace(HPACK, sha256));
+        let errors = load(&s.0.join("repo")).unwrap_err();
+        assert_eq!(
+            errors,
+            [format!(
+                "mods/cozy.toml: version 1.0.0: {sha256:?} is not a lowercase hex SHA-256"
+            )]
+        );
+    }
+}
+
+#[test]
 fn an_entry_written_reads_back() {
     let entry: Entry = toml::from_str(&hud_entry()).unwrap();
     let text = entry.to_toml().unwrap();
@@ -261,6 +335,46 @@ fn owners_and_owner_ids_must_name_the_same_accounts() {
     assert!(mismatch(&entry(
         "owner_ids = [136255825, 583231]\nowners = [\"ludovic111\"]"
     )));
+}
+
+#[test]
+fn companion_of_must_name_another_project() {
+    let base: Entry = toml::from_str(&hud_entry()).unwrap();
+    let mut grouped = base.clone();
+    grouped.companion_of = Some("glow".into());
+    assert!(
+        grouped
+            .check_fields()
+            .iter()
+            .all(|m| !m.contains("companion_of"))
+    );
+    let mut own = base.clone();
+    own.companion_of = Some("coords_hud".into());
+    assert!(
+        own.check_fields()
+            .iter()
+            .any(|m| m.contains("companion_of is its own id"))
+    );
+    let mut invalid = base.clone();
+    invalid.companion_of = Some("Glow!".into());
+    assert!(
+        invalid
+            .check_fields()
+            .iter()
+            .any(|m| m.contains("companion_of"))
+    );
+    // A change of group is pointed out to reviewers (like owners and keys).
+    let r = review(
+        std::slice::from_ref(&base),
+        std::slice::from_ref(&grouped),
+        "ludovic111",
+    );
+    assert!(
+        r.notes
+            .iter()
+            .any(|n| n.contains("its companion group (none) -> glow")),
+        "{r:?}"
+    );
 }
 
 #[test]
@@ -525,6 +639,100 @@ icon = "icons/cozy.png"
 "#;
 
 #[test]
+fn the_pack_must_pin_the_release_that_satisfies_its_members() {
+    let mut index = sample();
+    let mut core = index.projects[0].clone();
+    core.id = "core".into();
+    core.versions[0].version = "1.0.0".into();
+    let mut next = core.versions[0].clone();
+    next.version = "2.0.0".into();
+    next.file.sha256 = "b".repeat(64);
+    core.versions.insert(0, next);
+    index.projects.push(core);
+    index.projects[0].versions[0]
+        .dependencies
+        .push(super::super::Requirement {
+            id: "core".into(),
+            version: "^1".into(),
+            sha256: String::new(),
+        });
+    let pins = |n: usize| {
+        let v = &index.project("core").unwrap().versions[n];
+        super::super::Requirement {
+            id: "core".into(),
+            version: v.version.clone(),
+            sha256: v.file.sha256.clone(),
+        }
+    };
+    let (wrong, right) = (pins(0), pins(1));
+    assert!(check_pack_pins(&index).unwrap_err().contains("core ^1"));
+    index.projects[1].versions[0].requires.push(wrong);
+    index.check().unwrap();
+    assert!(check_pack_pins(&index).unwrap_err().contains("core ^1"));
+    index.projects[1].versions[0].requires[1] = right;
+    check_pack_pins(&index).unwrap();
+}
+
+#[test]
+fn optional_libraries_survive_release_publication_without_becoming_requirements() {
+    let s = Scratch::new("optional-libraries");
+    let mut entry: Entry = toml::from_str(&hud_entry()).unwrap();
+    entry.id = "overlay".into();
+    entry.name = "Overlay".into();
+    entry.repo = Some("acme/overlay".into());
+    entry.source = "https://github.com/acme/overlay".into();
+    entry.key = None;
+    entry.icon = Some("icons/overlay.png".into());
+    entry.versions.clear();
+    s.write("mods/overlay.toml", &entry.to_toml().unwrap());
+    s.write_bytes("icons/overlay.png", &png(128, 128));
+    let path = s.0.join("overlay.hmod");
+    let manifest = "id='overlay'\nname='Overlay'\nversion='1.0.0'\napi='0.2'\n\
+        capabilities=['registries']\n[dependencies]\ncoords_hud='^0.1'\n\
+        optional_lib={version='^2.3',optional=true}\n";
+    std::fs::write(&path, crate::Package::write_files(manifest, &[]).unwrap()).unwrap();
+    let release = Release {
+        tag: "v1.0.0",
+        asset: "overlay.hmod",
+        published: "2026-10-30",
+        game: "26.4.1",
+        signature: None,
+        notes: "",
+    };
+    let v = release_version(&entry, &release, &path).unwrap();
+    let repo = s.0.join("repo");
+    let (entries, revoked) = load(&repo).unwrap();
+    check_release_dependencies(&repo, &entries, &revoked, &v).unwrap();
+    std::fs::create_dir_all(repo.join(CACHE)).unwrap();
+    let cache = Cache {
+        versions: vec![v],
+        ..Cache::default()
+    };
+    s.write(
+        "versions/overlay.json",
+        &serde_json::to_string(&cache).unwrap(),
+    );
+    let text = encode(&s.build().unwrap()).unwrap();
+    let index = Index::parse(&text).unwrap();
+    let p = index.project("overlay").unwrap();
+    let v = index.installable(p, "26.4.1").unwrap();
+    assert!(v.requires.is_empty());
+    assert_eq!(v.dependencies.len(), 1);
+    assert_eq!(v.dependencies[0].id, "coords_hud");
+    assert_eq!(v.optional_dependencies.len(), 1);
+    assert_eq!(v.optional_dependencies[0].id, "optional_lib");
+    assert_eq!(v.optional_dependencies[0].version, "^2.3");
+    super::super::check_file(&index, p, v, &path).unwrap();
+
+    let mut changed = v.clone();
+    changed.optional_dependencies[0].version = "^3".into();
+    assert!(super::super::check_file(&index, p, &changed, &path).is_err());
+    // An index written before optional metadata existed is still valid.
+    changed.optional_dependencies.clear();
+    super::super::check_file(&index, p, &changed, &path).unwrap();
+}
+
+#[test]
 fn a_project_listed_by_its_repository_takes_its_versions_from_releases() {
     let s = Scratch::new("repo");
     s.write("mods/coords_hud.toml", &hud_entry());
@@ -551,7 +759,7 @@ fn a_project_listed_by_its_repository_takes_its_versions_from_releases() {
         published: "2026-10-30",
         notes,
         asset,
-        game: "26.3",
+        game: "26.4.1",
         signature: None,
     };
     let v = release_version(

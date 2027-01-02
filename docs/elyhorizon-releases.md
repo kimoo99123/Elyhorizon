@@ -1,8 +1,8 @@
 # Elyhorizon releases on GitHub
 
-`.github/workflows/elyhorizon-release.yml` builds Windows x64, Linux x86_64 and macOS arm64/x64 on GitHub-hosted
-runners. It does not require the upstream project's self-hosted runners, signing
-environment, or a personal access token. The release job uses GitHub's automatic
+`.github/workflows/elyhorizon-release.yml` currently builds Windows x64 only. Linux and macOS jobs are disabled.
+It does not require the upstream project's self-hosted runners, signing environment, or a personal access token.
+The release job uses GitHub's automatic
 `GITHUB_TOKEN` with `contents: write`; the build jobs have read access only.
 
 ## Publish from Actions
@@ -10,7 +10,7 @@ environment, or a personal access token. The release job uses GitHub's automatic
 1. Push the workflow and source changes to your repository's default branch.
 2. Open **Actions → Elyhorizon release → Run workflow**.
 3. Choose the branch and enter a new version, for example `0.2.1`.
-4. Leave **publish** enabled to create a release, or disable it to build only.
+4. Leave **publish** enabled to create a Windows-only release, or disable it to build only.
 
 Alternatively, push a tag such as `elyhorizon-v0.2.1`. That automatically builds
 and publishes that commit. Versions containing a suffix, such as `0.2.1-beta.1`,
@@ -27,17 +27,15 @@ feed. Run newer Elyhorizon installers from this repository's Releases page.
 
 ## Download
 
-The workflow runs launcher and authentication tests, builds both executables
-for each platform (static Windows C runtime, checked DLL imports) and uploads:
+The workflow runs launcher and authentication tests, builds both Windows executables
+(static C runtime, checked DLL imports) and uploads:
 
-- `Elyhorizon-<version>-windows-x64-setup.exe` (installer)
-- `Elyhorizon-<version>-windows-x64.zip` (portable alternative)
-- `Elyhorizon-<version>-linux-x86_64.AppImage`
-- `Elyhorizon-<version>-linux-x86_64.flatpak`
-- `Elyhorizon-<version>-linux-x86_64.tar.gz`
-- `Elyhorizon-<version>-macos-arm64.dmg` and `.zip`
-- `Elyhorizon-<version>-macos-x64.dmg` and `.zip`
-- `SHA256SUMS` (all platforms)
+- `KNG-Client-<version>-windows-x64-setup.exe` (installer)
+- `KNG-Client-<version>-windows-x64.zip` (portable alternative)
+- `SHA256SUMS` (Windows packages)
+
+The Linux and macOS packaging sections below describe dormant packaging scripts and compatibility requirements;
+those platforms are not built or published by the current workflow.
 
 The installer installs both the launcher and matching Horizon client under
 `%LOCALAPPDATA%\Programs\Elyhorizon`, creates a Start menu shortcut and optionally

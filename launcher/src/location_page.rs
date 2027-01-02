@@ -68,12 +68,13 @@ pub(super) fn data_path(label: &'static str, path: &std::path::Path) -> Div {
 
 impl Launcher {
     fn location_busy(&self) -> bool {
-        self.installing.is_some()
+        self.picker.builds.busy()
+            || self.installing.is_some()
             || !self.removing.is_empty()
             || self.importing_build
             || self.native_step.is_some()
             || self.preparing
-            || self.client.is_some()
+            || self.game_running()
             || self.starting_client.is_some()
             || self.starting_pack.is_some()
             || self.pack_busy
@@ -128,7 +129,7 @@ impl Launcher {
                                 Ok(true) => this.location_target = Some(path),
                                 Ok(false) => {
                                     this.location_error = Some(
-                                        tr("Choose an empty folder for Horizon's data.").into(),
+                                        tr("Choose an empty folder for KNG Client's data.").into(),
                                     );
                                 }
                                 Err(error) => this.location_picker_error(error.to_string()),

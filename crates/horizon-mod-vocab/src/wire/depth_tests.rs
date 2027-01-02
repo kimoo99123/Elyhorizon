@@ -166,6 +166,27 @@ fn datapack_schema_families_fit_the_guest_shadow_stack() {
 }
 
 #[test]
+fn nested_tag_lists_cannot_claim_the_same_elements_twice() {
+    // Each list separately fits the bytes following its header, but the
+    // outer list still needs four siblings after the inner list.
+    let mut out = Writer::new();
+    for word in [9u32, 5, 9, 5, 0, 0, 0, 0, 0] {
+        out.put(&word);
+    }
+    assert!(matches!(
+        Reader::decode::<Tag>(out.bytes()),
+        Err(WireError::Length)
+    ));
+
+    for _ in 0..4 {
+        out.put(&0u32);
+    }
+    let mut expected = vec![Tag::List(vec![Tag::End; 5])];
+    expected.extend([Tag::End, Tag::End, Tag::End, Tag::End]);
+    assert_eq!(Reader::decode::<Tag>(out.bytes()), Ok(Tag::List(expected)));
+}
+
+#[test]
 fn vanilla_trees_keep_their_depth_on_the_guest_shadow_stack() {
     std::thread::Builder::new()
         .stack_size(GUEST_STACK)
@@ -365,6 +386,48 @@ fn explosion_interactions_cross_in_vanillas_order() {
             Reader::decode::<ExplosionInteraction>(&bytes).unwrap(),
             interaction
         );
+    }
+}
+
+#[test]
+fn visual_shape_enums_keep_existing_tags_and_add_visual_at_two() {
+    use crate::block::types::BlockShapeKind;
+    use crate::world::types::ClipBlock;
+    for (kind, bytes) in [
+        (BlockShapeKind::Outline, [0, 0, 0, 0]),
+        (BlockShapeKind::Collision, [1, 0, 0, 0]),
+        (BlockShapeKind::Visual, [2, 0, 0, 0]),
+    ] {
+        let mut out = Writer::new();
+        out.put(&kind);
+        assert_eq!(out.bytes(), bytes);
+        assert_eq!(Reader::decode::<BlockShapeKind>(&bytes).unwrap(), kind);
+    }
+    for (mode, bytes) in [
+        (ClipBlock::Collider, [0, 0, 0, 0]),
+        (ClipBlock::Outline, [1, 0, 0, 0]),
+        (ClipBlock::Visual, [2, 0, 0, 0]),
+    ] {
+        let mut out = Writer::new();
+        out.put(&mode);
+        assert_eq!(out.bytes(), bytes);
+        assert_eq!(Reader::decode::<ClipBlock>(&bytes).unwrap(), mode);
+    }
+}
+
+#[test]
+fn package_side_contract_keeps_existing_tags_and_adds_both_optional_at_three() {
+    use crate::content::package_side::Side;
+    for (side, bytes) in [
+        (Side::Client, [0, 0, 0, 0]),
+        (Side::Both, [1, 0, 0, 0]),
+        (Side::Server, [2, 0, 0, 0]),
+        (Side::BothOptional, [3, 0, 0, 0]),
+    ] {
+        let mut out = Writer::new();
+        out.put(&side);
+        assert_eq!(out.bytes(), bytes);
+        assert_eq!(Reader::decode::<Side>(&bytes).unwrap(), side);
     }
 }
 

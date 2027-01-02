@@ -49,6 +49,8 @@ pub mod effect_attribute_modifiers;
 pub mod effect_notifications;
 pub mod effect_particles;
 pub mod effect_sync;
+pub mod enchantment_answers;
+pub mod enchantment_ids;
 pub mod entity_collision;
 pub mod entity_fluid;
 pub mod entity_fluid_tick;
@@ -63,6 +65,7 @@ pub mod fluid;
 pub mod fluid_box;
 pub mod fluid_definitions;
 pub mod fluid_flow;
+pub mod fluid_interactions;
 pub mod fluid_occupancy;
 pub mod fluid_shape;
 pub mod food;
@@ -70,6 +73,7 @@ pub mod food_properties;
 pub mod food_storage;
 pub mod free_space;
 pub mod fs_sync;
+pub mod gameplay_facts;
 pub mod ground_support;
 pub mod heightmap;
 pub mod holder_set;
@@ -80,6 +84,7 @@ pub mod item_cooldowns;
 pub mod item_defaults;
 pub mod item_durability;
 pub mod item_particles;
+pub mod item_predicate;
 pub mod item_stack_storage;
 pub mod item_template;
 pub mod item_use;
@@ -128,10 +133,12 @@ pub mod registry;
 pub mod registry_collision_scan;
 pub mod registry_fall_ray;
 pub mod registry_fluid;
+pub mod replaced_ids;
 pub mod retrogen;
 pub mod server_player_combat;
 pub mod server_player_damage;
-pub mod snbt_text;
+pub mod session_lock;
+pub use horizon_core::snbt_text;
 pub mod stored_consume;
 pub mod stored_effect_attributes;
 pub mod suffocation;
@@ -141,15 +148,24 @@ pub mod tag_layers;
 pub mod teleport_consume;
 #[cfg(test)]
 mod test_log;
+#[cfg(test)]
+pub(crate) mod test_prepared;
 pub mod tick_data;
 pub mod use_remainder;
 pub mod view_direction;
 pub mod water_splash;
 pub mod world_movement;
 pub mod world_ray;
+pub mod world_storage;
 pub mod worldgen;
 
+/// The game's DataVersion (26.4): what the prepared game data and the protocol carry.
 pub const DATA_VERSION: i32 = horizon_core::version::DATA_VERSION;
+
+/// The DataVersion Horizon saves worlds with and upgrades them to.
+pub const WORLD_DATA_VERSION: i32 = DATA_VERSION;
+/// The release [`WORLD_DATA_VERSION`] is, the name a save's `Version` gives it.
+pub const WORLD_VERSION_NAME: &str = horizon_core::version::VANILLA_VERSION;
 
 pub mod item_stack_refs;
 pub mod simple_container;
@@ -161,6 +177,7 @@ pub mod inventory_pickup;
 pub mod inventory_tick;
 
 pub mod player_equipment;
+pub mod potions;
 
 pub mod living_use_flags;
 pub mod status_effect;

@@ -1,15 +1,15 @@
 ## What and why
 
 <!-- What this changes, and why. Link the issue it fixes ("Fixes #123"). Over about 3000 lines of code
-     (docs, tests and moved lines don't count): link the issue with its approved spec too ("Spec: #123"), CONTRIBUTING.md
-     "Large pull requests". -->
+     (docs, tests, translations and moved lines don't count): link the issue with its approved spec too ("Spec: #123"),
+     CONTRIBUTING.md "Large pull requests". -->
 
 ## Kind
 
 <!-- Tick one: it sets the pull request's label (CONTRIBUTING.md "Pull requests"). Start the title with it too:
      `kind(area): what changes`, for example `parity(mobs): ...`. -->
 
-- [ ] parity: Horizon now does what vanilla 26.3 does
+- [ ] parity: Horizon now does what vanilla 26.4.1 does
 - [ ] bug: a crash or a breakage
 - [ ] perf: faster, or less memory
 - [ ] feature: something new for players (listed under New in the release notes)
@@ -26,6 +26,11 @@
      - Horizon features in the game are behind `horizon-extras`, and platform features that change the vanilla
        look are off by default;
      - no new built-in server address outside the Horizon layer. -->
+
+<!-- New mod APIs, platform capabilities, built-in features and non-vanilla gameplay need independent
+     design approval even for a small diff (docs/design/mod-first.md). Put Design: #123 on its own line
+     outside this comment. Name the smallest missing primitive, what stays in a mod or library and any
+     changes since approval. Keep the issue link for closing it too. -->
 
 ## Build time
 

@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
 import json
-import math
 import shutil
-import statistics
 import sys
-import time
 from argparse import Namespace
 from pathlib import Path
 
@@ -97,14 +94,6 @@ def write_options(game_dir, distance, version=None):
 
 bench.write_options = write_options
 
-original_game_env = lab.game_env
-
-def game_env(base=None, **extra):
-    extra['HORIZON_OCCLUSION_CULL_COUNTS'] = '1'
-    return original_game_env(base, **extra)
-
-bench.lab.game_env = game_env
-
 original_control_call = bench.Control.__call__
 CURRENT_MODE = 'off'
 RAW = []
@@ -127,13 +116,6 @@ def capture(self, line, timeout=600):
     return result
 
 bench.Control.__call__ = capture
-
-
-def percentile(values, fraction):
-    values = sorted(float(v) for v in values if math.isfinite(float(v)))
-    if not values:
-        return None
-    return values[min(len(values) - 1, max(0, math.ceil(len(values) * fraction) - 1))]
 
 
 def args_for():

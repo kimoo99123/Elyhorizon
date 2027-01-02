@@ -1,5 +1,5 @@
 //! Choosing the Minecraft folder a preparation reads from: verified signed-in owners prepare from
-//! Horizon's own hash-checked pinned store before falling back to borrowed launcher folders.
+//! KNG Client's own hash-checked pinned store before falling back to borrowed launcher folders.
 
 use super::{incomplete_or_not_found, MinecraftFrom};
 use crate::sources;
@@ -33,7 +33,7 @@ pub(super) fn assets_folder(
     }
 }
 
-/// Result of trying to download or verify the pinned version in Horizon's own store for an owner.
+/// Result of trying to download or verify the pinned version in KNG Client's own store for an owner.
 pub(super) enum OwnerDownload {
     /// A verified signed-in owner's pinned store is ready.
     Ok,
@@ -52,7 +52,7 @@ impl OwnerDownload {
     }
 }
 
-/// Callback that checks ownership and populates/verifies Horizon's own pinned store.
+/// Callback that checks ownership and populates/verifies KNG Client's own pinned store.
 pub(super) type OwnerDownloader<'a> =
     &'a dyn Fn(&sources::Pins, &Path, sources::Fetch, &dyn Fn(String)) -> OwnerDownload;
 
@@ -69,7 +69,7 @@ pub(super) struct PrepareMinecraft<'a> {
 }
 
 /// Picks the Minecraft folder a preparation reads from: for a verified signed-in owner, prefers
-/// Horizon's own pinned store (`own`, keeping files already present and whole); falls back to
+/// KNG Client's own pinned store (`own`, keeping files already present and whole); falls back to
 /// searching borrowed launcher folders (`sources::resolve`) only when `from` is
 /// [`MinecraftFrom::Install`] and no verified signed-in owner is available.
 pub(super) fn prepare_minecraft_dir(
@@ -85,7 +85,7 @@ pub(super) fn prepare_minecraft_dir(
             .map_err(|e| e.trim_start_matches("\n  • ").to_string())?;
         return Ok(request.own.to_path_buf());
     }
-    // Prefer Horizon's own hash-checked pinned store for a verified signed-in owner so a borrowed
+    // Prefer KNG Client's own hash-checked pinned store for a verified signed-in owner so a borrowed
     // launcher folder with a reissued version file or changed library build cannot break
     // preparation. Fall back to borrowed folders only when no verified owner is available.
     match owner_download(request.pins, request.own, fetch, log) {
@@ -132,7 +132,7 @@ mod tests {
     use crate::mojang;
     use std::fs;
 
-    /// A verified signed-in owner prepares from Horizon's own hash-checked pinned store instead of
+    /// A verified signed-in owner prepares from KNG Client's own hash-checked pinned store instead of
     /// borrowing another launcher's folder (whose reissued version file may list a changed library
     /// build); without a verified owner, preparation falls back to the borrowed folder.
     #[test]
@@ -228,11 +228,11 @@ mod tests {
         let imported = dir.path().join("imported");
         fs::create_dir_all(&imported).unwrap();
         let known = vec![
-            ("Horizon's own download", own.clone()),
+            ("KNG Client's own download", own.clone()),
             ("Modrinth App", modrinth.clone()),
         ];
 
-        // (a) Verified signed-in owner: populates and returns Horizon's own pinned store instead
+        // (a) Verified signed-in owner: populates and returns KNG Client's own pinned store instead
         // of linking/borrowing the Modrinth App folder.
         let cancel = std::sync::atomic::AtomicBool::new(false);
         let verified_owner =
@@ -295,7 +295,7 @@ mod tests {
         // back to the borrowed folder.
         let failing_owner = |_: &sources::Pins, _: &Path, _: sources::Fetch, _: &dyn Fn(String)| {
             OwnerDownload::Failed(
-                "\n  • Horizon tried to download 26.3 from Mojang for Notch, but: network down"
+                "\n  • KNG Client tried to download 26.3 from Mojang for Notch, but: network down"
                     .into(),
             )
         };
@@ -321,7 +321,7 @@ mod tests {
         // (d) No verified owner (not signed in / offline): falls back to the borrowed folder.
         let own_empty = dir.path().join("own-empty");
         let known_no_own = vec![
-            ("Horizon's own download", own_empty.clone()),
+            ("KNG Client's own download", own_empty.clone()),
             ("Modrinth App", modrinth.clone()),
         ];
         let no_owner = |_: &sources::Pins, _: &Path, _: sources::Fetch, _: &dyn Fn(String)| {

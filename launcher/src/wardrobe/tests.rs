@@ -18,6 +18,8 @@ struct Mock {
     log: Vec<(String, String, String, String)>,
     /// The service fails on its side (503) for the account's changes.
     down: bool,
+    /// Only "Show my cosmetics" fails so.
+    switch_down: bool,
     /// The service refuses every sign-in (401), as when it is misconfigured.
     sign_in_fails: bool,
     /// "Show my cosmetics", as the service keeps it.
@@ -94,6 +96,7 @@ fn route(m: &mut Mock, method: &str, path: &str, auth: &str, body: &str) -> (u16
             (401, json!({"error": "no_session"}))
         }
         ("PUT", "/v1/equipped" | "/v1/visible") if m.down => (503, json!({"error": "down"})),
+        ("PUT", "/v1/visible") if m.switch_down => (503, json!({"error": "down"})),
         ("PUT", "/v1/visible") => {
             let v: Value = serde_json::from_str(body).unwrap();
             m.visible = v["visible"].as_bool().unwrap();
@@ -276,6 +279,65 @@ fn a_launcher_theme_carries_its_sky() {
     assert!(catalogue.items[0].theme.is_none());
 }
 
+/// Two saves for one account at once (a click saved by the window, a trip
+/// saving its clone) must leave one whole outfit, never a torn one.
+#[test]
+fn concurrent_saves_leave_one_whole_outfit() {
+    let dir = scratch("concurrent-save");
+    let first = Saved {
+        pending: vec![Change::Visible(false)],
+        ..Saved::default()
+    };
+    let second = Saved {
+        pending: vec![Change::Visible(true), Change::Visible(false)],
+        ..Saved::default()
+    };
+    let mut handles = vec![];
+    for (n, saved) in [first, second].into_iter().enumerate() {
+        let dir = dir.clone();
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..20 {
+                saved.save(&dir, UUID).unwrap();
+            }
+            let _ = n;
+        }));
+    }
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    let text = std::fs::read_to_string(Saved::path(&dir, UUID)).unwrap();
+    let parsed: Saved = serde_json::from_str(&text).expect("one whole outfit, not torn writes");
+    let pendings = [
+        vec![Change::Visible(false)],
+        vec![Change::Visible(true), Change::Visible(false)],
+    ];
+    assert!(
+        pendings.contains(&parsed.pending),
+        "one of the saved outfits: {:?}",
+        parsed.pending
+    );
+    // The folder holds the outfit file and nothing else: a leftover temporary
+    // (`.tmpXXXXXX` from `NamedTempFile`, or the old fixed `.json.tmp`) fails.
+    let names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        [format!("{UUID}.json")],
+        "no temp file left: {names:?}"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn hat(item: Option<&str>) -> Change {
+    Change::Equip {
+        slot: "head".into(),
+        item: item.map(Into::into),
+    }
+}
+
 #[test]
 fn changes_made_offline_wait_on_disk_and_go_out_in_order() {
     let dir = scratch("queue");
@@ -286,10 +348,6 @@ fn changes_made_offline_wait_on_disk_and_go_out_in_order() {
         ..Default::default()
     };
     // Two changes of the head and one of visibility: the newer head replaces the older.
-    let hat = |item: Option<&str>| Change::Equip {
-        slot: "head".into(),
-        item: item.map(Into::into),
-    };
     saved.change(hat(Some("crown")));
     saved.change(Change::Visible(false));
     saved.change(hat(Some("hat")));
@@ -323,6 +381,13 @@ fn changes_made_offline_wait_on_disk_and_go_out_in_order() {
     saved.change(hat(Some("crown")));
     service.sync(&session, &mut saved).unwrap();
     assert!(saved.pending.is_empty());
+    // The service takes the first of two and fails at the second: the outfit still shows both.
+    m.lock().unwrap().switch_down = true;
+    saved.change(hat(Some("hat")));
+    saved.change(Change::Visible(false));
+    assert_eq!(service.sync(&session, &mut saved), Err(Error::Service(503)));
+    assert_eq!(saved.pending, [Change::Visible(false)]);
+    assert!(!saved.me.as_ref().unwrap().visible);
 }
 
 #[test]
@@ -507,6 +572,56 @@ fn finishes(m: &Arc<Mutex<Mock>>) -> usize {
         .iter()
         .filter(|(_, path, ..)| path == "/v1/auth/finish")
         .count()
+}
+
+/// A change made while the service was answering (the trip's clone predates
+/// it) survives the reply instead of being reverted.
+#[test]
+fn a_change_made_while_the_service_answered_is_kept() {
+    let mut trip = Saved {
+        me: Some(serde_json::from_value(me("claimed", json!(["hat"]), json!({}))).unwrap()),
+        ..Saved::default()
+    };
+    // The service's newer answer, which does not know the click yet.
+    let head = |s: &Saved| s.me.as_ref().unwrap().equipped.get("head").cloned();
+    trip.me
+        .as_mut()
+        .unwrap()
+        .equipped
+        .insert("head".into(), "buyer_hat".into());
+    trip.absorb(&[]);
+    assert!(trip.pending.is_empty(), "nothing new to keep");
+    assert_eq!(
+        head(&trip).as_deref(),
+        Some("buyer_hat"),
+        "without a click the answer stands"
+    );
+    // What its sync could not send yet stays; the click replaces the one of its own slot.
+    trip.pending = vec![Change::Visible(false), hat(None)];
+    trip.absorb(&[hat(Some("founder_visor"))]);
+    assert_eq!(
+        trip.pending,
+        [Change::Visible(false), hat(Some("founder_visor"))]
+    );
+    assert_eq!(head(&trip).as_deref(), Some("founder_visor"));
+}
+
+/// The change a trip sent, made again after another while it was away, equals the one sent: it
+/// waits all the same, as the service refused the first for good.
+#[test]
+fn a_refused_change_made_again_meanwhile_waits() {
+    let (m, service) = serve(|_| {});
+    let session = sign_in(&m, &service);
+    let mut trip = Saved::default();
+    trip.change(hat(Some("founder_visor")));
+    let mut meanwhile = Vec::new();
+    for change in [hat(Some("hat")), hat(Some("founder_visor"))] {
+        change.wait_in(&mut meanwhile);
+    }
+    service.sync(&session, &mut trip).unwrap();
+    assert!(trip.pending.is_empty(), "not owned: refused for good");
+    trip.absorb(&meanwhile);
+    assert_eq!(trip.pending, [hat(Some("founder_visor"))]);
 }
 
 /// A live session is reused: the account is proved with Mojang once per service session, not

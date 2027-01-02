@@ -11,7 +11,7 @@
 
 use super::external::Near;
 use super::rt::scene::{RtJob, unpack_page, unpack_pipeline};
-use crate::mesher::TerrainVertex;
+use crate::mesher::{TerrainVertex, narrow, packed};
 
 /// The solid quads the grid can draw a frame, and the sections they come from.
 const MAX_QUADS: u64 = 1 << 16;
@@ -65,7 +65,8 @@ struct HorizonDisplaceSection {
     first: u32,
     quads: u32,
     // Quad q's look is the grid's copy's `looks + q * stride` (`horizon_look`, group 2 bound to
-    // `Displacement::looks`): 4 a quad from a section of vertices, 1 from compact records.
+    // `Displacement::looks`): a slot per vertex or compact record, or the original
+    // vertex address relative to the copy for narrow records.
     looks: u32,
     stride: u32,
 }
@@ -139,6 +140,7 @@ struct HorizonDisplaceQuad {
     c2: HorizonDisplaceCorner,
     c3: HorizonDisplaceCorner,
     origin: vec3<f32>,
+    section_w: f32,
     normal: vec3<f32>,
     look: vec2<u32>,
 }
@@ -240,7 +242,9 @@ fn horizon_displace_step(v: u32, q: HorizonDisplaceQuad) -> HorizonDisplacePoint
     p.look = q.look;
     p.ao = horizon_displace_ao(q.look, s, t);
     p.base = horizon_material_displace(position, p.uv, q.c0.layer, p.color,
-        vec2<u32>(p.light + 0.5), p.look, p.ao);
+        vec2<u32>(p.light + 0.5), p.look, p.ao, q.section_w,
+        vec3<f32>(0.25 * (q.c0.uv + q.c1.uv + q.c2.uv + q.c3.uv), 1.0),
+        horizon_owner_at(q.c0.position + q.c1.position + q.c2.position + q.c3.position, position - q.origin, p.look));
     p.near = 1.0 - smoothstep(0.75 * horizon_displace_distance, horizon_displace_distance - 0.1,
         length(p.base));
     p.position = p.base - p.normal * depth;
@@ -250,13 +254,14 @@ fn horizon_displace_step(v: u32, q: HorizonDisplaceQuad) -> HorizonDisplacePoint
 fn horizon_displace_point(v: u32, instance: u32) -> HorizonDisplacePoint {
     let pick = horizon_displace_picked[instance];
     let section = horizon_displace_sections[pick.y];
-    let c0 = horizon_displace_corner(pick.x, 0u, section.origin.w);
-    let c1 = horizon_displace_corner(pick.x, 1u, section.origin.w);
-    let c2 = horizon_displace_corner(pick.x, 2u, section.origin.w);
-    let c3 = horizon_displace_corner(pick.x, 3u, section.origin.w);
+    let uv_step = horizon_terrain_instance_step(section.origin.w);
+    let c0 = horizon_displace_corner(pick.x, 0u, uv_step);
+    let c1 = horizon_displace_corner(pick.x, 1u, uv_step);
+    let c2 = horizon_displace_corner(pick.x, 2u, uv_step);
+    let c3 = horizon_displace_corner(pick.x, 3u, uv_step);
     let look = horizon_look(section.looks + (pick.x - section.first) * section.stride);
     if horizon_displace_steps {
-        return horizon_displace_step(v, HorizonDisplaceQuad(c0, c1, c2, c3, section.origin.xyz,
+        return horizon_displace_step(v, HorizonDisplaceQuad(c0, c1, c2, c3, section.origin.xyz, section.origin.w,
             normalize(cross(c1.position - c0.position, c2.position - c0.position)), look));
     }
     // The cell's two triangles wind as the quad's (0, 1, 2) and (0, 2, 3).
@@ -275,7 +280,9 @@ fn horizon_displace_point(v: u32, instance: u32) -> HorizonDisplacePoint {
     p.look = look;
     p.ao = horizon_displace_ao(look, s, t);
     p.base = horizon_material_displace(position + section.origin.xyz, p.uv, c0.layer, p.color,
-        vec2<u32>(p.light + 0.5), p.look, p.ao);
+        vec2<u32>(p.light + 0.5), p.look, p.ao, section.origin.w,
+        vec3<f32>(0.25 * (c0.uv + c1.uv + c2.uv + c3.uv), 1.0),
+        horizon_owner_at(c0.position + c1.position + c2.position + c3.position, position, p.look));
     let layer = c0.layer & 0x7fffu;
     // The heights at about a texel a cell.
     let lods = i32(textureNumLevels(horizon_pbr_normals)) - 1;
@@ -414,8 +421,9 @@ struct Section {
     stride: u32,
 }
 
-/// The looks a grid copies a frame: a section of vertices has one a vertex.
-const MAX_LOOKS: u64 = 4 * MAX_QUADS;
+/// Wide quads have four looks each. The last section may be cut short, but a narrow
+/// section needs its entire palette even for a single quad.
+const MAX_LOOKS: u64 = 4 * MAX_QUADS + narrow::MAX_RECORD_SLOTS as u64;
 
 /// One list of picked quads and its indirect draw.
 pub struct Picks {
@@ -697,16 +705,21 @@ impl Displacement {
                     quads * QUAD_BYTES,
                 );
             }
-            // Its quads' looks: a compact record's slot is its quad's, a vertex's its own.
-            let packed = n.base >= crate::mesher::packed::PACKED_BASE;
-            let (slot, stride) = match packed {
-                true => ((n.base - crate::mesher::packed::PACKED_BASE) >> 2, 1),
-                false => (n.base, 4),
-            };
             let (looks, stride) = match (&self.looks, n.looks) {
                 (Some((to, _)), Some(from)) => {
                     let bytes = super::arena::LOOK_BYTES;
-                    let count = quads * stride;
+                    // Narrow records index pairs of slots relative to the start of the
+                    // page. Copy their palette on an even boundary and rebase the draw.
+                    let (slot, count, base, stride) = if n.base >= narrow::NARROW_BASE {
+                        looked = looked.next_multiple_of(2);
+                        let slot = (n.base - narrow::NARROW_BASE) >> 3;
+                        let count = 2 * u64::from(n.quads).div_ceil(4);
+                        (slot, count, narrow::NARROW_BASE + 8 * looked as u32, 4)
+                    } else if n.base >= packed::PACKED_BASE {
+                        ((n.base - packed::PACKED_BASE) >> 2, quads, looked as u32, 1)
+                    } else {
+                        (n.base, 4 * quads, looked as u32, 4)
+                    };
                     encoder.copy_buffer_to_buffer(
                         from,
                         u64::from(slot) * bytes,
@@ -715,18 +728,13 @@ impl Displacement {
                         count * bytes,
                     );
                     looked += count;
-                    ((looked - count) as u32, stride as u32)
+                    (base, stride)
                 }
                 // Past the copy: no look.
                 _ => (MAX_LOOKS as u32, 0),
             };
             self.table.push(Section {
-                origin: [
-                    n.origin[0],
-                    n.origin[1],
-                    n.origin[2],
-                    1.0 / crate::mesher::UV_STEPS,
-                ],
+                origin: [n.origin[0], n.origin[1], n.origin[2], n.section_w],
                 first: first as u32,
                 quads: quads as u32,
                 looks,
@@ -858,9 +866,11 @@ mod tests {
                     base: 0,
                     quads: 1,
                     origin: [0.0; 3],
+                    section_w: super::super::section_instance([0.0; 3], 0, 0.5)[3],
                 }];
                 let mut encoder = device.create_command_encoder(&Default::default());
                 displacement.prepare(&device, &queue, &mut encoder, &near, glam::Mat4::IDENTITY);
+                assert_eq!(displacement.table[0].origin[3], near[0].section_w);
                 queue.submit([encoder.finish()]);
                 let shadow = &displacement.shadow.as_ref().unwrap().draw;
                 assert_eq!(
@@ -877,17 +887,18 @@ mod tests {
             tested = true;
         }
         if !tested {
-            eprintln!("no GPU: skipped");
+            crate::gfx::test_gpu::skip_or_fail("no Vulkan or DirectX 12 device");
         }
     }
 
     /// The grid's quads, on each device here: those of sections in the compact layout (records
-    /// and a quad spilled to its own vertices, on two pages) are written out as the very words
+    /// for whole and partial faces and a quad spilled to its own vertices, on two pages) are
+    /// written out as the very words
     /// of their vertices, as a wide section's are copied (#16127). Where the vertex stage reads
     /// storage, each quad's look is where the section table says (`looks + q * stride`).
     #[test]
     fn compact_sections_give_the_grid_the_words_of_their_vertices_on_every_backend() {
-        use crate::mesher::{TerrainVertex, packed};
+        use crate::mesher::{TerrainVertex, narrow, packed};
         // Whole faces of blocks on the grid, each its own layer, grey level and light: records.
         let face = |i: u32| {
             let (x, z) = ((i % 8) as f32, (i / 8) as f32);
@@ -900,22 +911,26 @@ mod tests {
                 color: gray | gray << 8 | gray << 16 | 0xFF00_0000,
             })
         };
-        let section = |quads: std::ops::Range<u32>, slab: bool| {
+        let section = |quads: std::ops::Range<u32>, mixed: bool| {
             let mut v: Vec<TerrainVertex> = quads.flat_map(face).collect();
-            if slab {
-                // Half a block up: no record, its four vertices after the records.
+            if mixed {
+                // A slab packs, and an off-grid face spills after the records.
                 let mut half = face(13);
                 for c in &mut half {
                     c.pos[1] = 8.5;
                 }
-                v.extend(half);
+                let mut off_grid = face(14);
+                for c in &mut off_grid {
+                    c.pos[1] = 8.51;
+                }
+                v.extend(half.into_iter().chain(off_grid));
             }
             v
         };
         let (a, b, c) = (
             section(0..6, true),
             section(6..9, false),
-            section(9..13, true),
+            section(9..12, true),
         );
         let compact = |v: &[TerrainVertex]| {
             let quads = v.len() / 4;
@@ -934,12 +949,13 @@ mod tests {
                 .map(|v| bytemuck::cast::<TerrainVertex, [u32; 6]>(*v)),
         );
         let base = |slot: u32| packed::PACKED_BASE + 4 * slot;
-        let expected: Vec<TerrainVertex> = [&a, &b, &c].into_iter().flatten().copied().collect();
+        let mut expected: Vec<TerrainVertex> =
+            [&a, &b, &c].into_iter().flatten().copied().collect();
         // A look a quad, in the order the grid takes them, laid out on the pages as the arena
         // holds them.
         use crate::mesher::QuadLook;
         let look = |q: u32| QuadLook([0x0300_0000 | (q * 0x10101), 0x0102_0304 * (q + 1)]);
-        let all: Vec<QuadLook> = (0..expected.len() as u32 / 4).map(look).collect();
+        let mut all: Vec<QuadLook> = (0..expected.len() as u32 / 4).map(look).collect();
         let (na, nb) = (a.len() / 4, b.len() / 4);
         let mut looks_one = vec![QuadLook::default(); 8];
         looks_one.extend(super::super::looks::per_slot(
@@ -958,6 +974,22 @@ mod tests {
             false,
             b.len() as u64,
         ));
+        // A narrow section with a partial last pair. In the copy it follows an odd
+        // number of slots, and the original page has a different offset.
+        let d: Vec<_> = (0..97).flat_map(|i| face(i % 5)).collect();
+        let quads = d.len() / 4;
+        let mut records = packed::layout(&d, &vec![packed::WHITE; quads]);
+        let raw: Vec<_> = (0..quads).map(|q| look(q as u32 % 5)).collect();
+        let mut encoded = Vec::new();
+        assert!(narrow::with_looks(&mut records, quads, &raw, &mut encoded));
+        let d_at = one.len().next_multiple_of(4);
+        one.resize(d_at, [0; 6]);
+        looks_one.resize(d_at, QuadLook::default());
+        one.extend(records);
+        looks_one.extend(encoded);
+        expected.extend_from_slice(&d);
+        all.extend(raw);
+
         let mut tested = false;
         for (adapter, name) in crate::gfx::test_gpu::each_adapter() {
             let (device, queue) =
@@ -1006,11 +1038,13 @@ mod tests {
                 base,
                 quads: v.len() as u32 / 4,
                 origin: [0.0; 3],
+                section_w: 1.0 / crate::mesher::UV_STEPS,
             };
             let near = [
                 near(&one, &looks_one, base(8), &a),
                 near(&two, &looks_two, 4, &b),
                 near(&one, &looks_one, base(c_at), &c),
+                near(&one, &looks_one, narrow::NARROW_BASE + 8 * d_at as u32, &d),
             ];
             let mut encoder = device.create_command_encoder(&Default::default());
             displacement.prepare(&device, &queue, &mut encoder, &near, glam::Mat4::IDENTITY);
@@ -1033,13 +1067,14 @@ mod tests {
                     (0..s.quads).map(move |q| (s.first + q, (s.looks + q * s.stride) as usize))
                 });
                 for (quad, at) in quads {
-                    assert_eq!(got[at], all[quad as usize], "quad {quad}'s look on {name}");
+                    let actual = super::super::looks::read_look(&got, at);
+                    assert_eq!(actual, all[quad as usize], "quad {quad}'s look on {name}");
                 }
             }
             tested = true;
         }
         if !tested {
-            eprintln!("no GPU: skipped");
+            crate::gfx::test_gpu::skip_or_fail("no Vulkan or DirectX 12 device");
         }
     }
 
@@ -1061,6 +1096,7 @@ mod tests {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             Default::default(),
             &[128, 128, 255, 128].repeat(4),
@@ -1101,6 +1137,7 @@ mod tests {
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             },
             Default::default(),
             &layer.repeat(2),
@@ -1116,6 +1153,7 @@ mod tests {
                 base: 0,
                 quads: 1,
                 origin: [0.0; 3],
+                section_w: 1.0 / crate::mesher::UV_STEPS,
             }];
             let mut encoder = device.create_command_encoder(&Default::default());
             displacement.prepare(&device, &queue, &mut encoder, &near, glam::Mat4::IDENTITY);

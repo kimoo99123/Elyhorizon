@@ -49,7 +49,7 @@ fn selected(fixture: &Fixture, id: &str, code: bool, side: &str) -> SelectedPack
     )
     .unwrap();
     SelectedPackage {
-        package: horizon_mod_package::Package::read(&path).unwrap(),
+        package: horizon_mod_package::Package::read(&path).unwrap().into(),
         path,
     }
 }
@@ -208,11 +208,11 @@ fn code_only_reload_publishes_one_new_inventory_after_prepare_and_preserves_old_
                     ("loot_table", serde_json::json!({"pools":[]})),
                     (
                         "predicate",
-                        serde_json::json!({"condition":"minecraft:random_chance","chance":1}),
+                        serde_json::json!({"type":"minecraft:random_chance","chance":1}),
                     ),
                     (
                         "item_modifier",
-                        serde_json::json!({"function":"minecraft:set_count","count":1}),
+                        serde_json::json!({"type":"minecraft:set_count","count":1}),
                     ),
                     (
                         "jukebox_song",
@@ -302,9 +302,11 @@ fn code_only_reload_publishes_one_new_inventory_after_prepare_and_preserves_old_
                 game.reload_datapacks(true, &[]).unwrap();
                 assert_eq!(game.options.resources, original);
                 assert!(!has_recipe(&read(game)));
+                // RegistryDataLoader.WORLD_REGISTRIES binds enchantments when the
+                // world opens. A reload only rebinds their tags.
                 assert_eq!(
                     loaded(game, "inventorytest:requires_code"),
-                    (false, false, false, false, false, false)
+                    (false, false, false, true, false, false)
                 );
                 assert!(old_songs.contains_key("inventorytest:requires_code"));
                 // Tag files ignore load conditions, including mod_loaded.
@@ -324,6 +326,31 @@ fn code_only_reload_publishes_one_new_inventory_after_prepare_and_preserves_old_
                     read_tags(game)["inventorytest:requires_code"].contains("minecraft:diamond")
                 );
                 assert_eq!(game.options.resources, old_root);
+
+                // Opening a world publishes the server's item snapshot with its loot.
+                let reopen = |game: &mut Game<'_>| {
+                    game.open_world_datapacks(&[]).unwrap();
+                    game.load_server_loot();
+                };
+                // A world opened without the mod gains its enchantment on the next
+                // open with the mod enabled, even if the mod was reloaded earlier.
+                assert!(mod_api::__private::set_mod_enabled("machine_sample", false));
+                reopen(game);
+                assert_eq!(
+                    loaded(game, "inventorytest:requires_code"),
+                    (false, false, false, false, false, false)
+                );
+                assert!(mod_api::__private::set_mod_enabled("machine_sample", true));
+                game.reload_datapacks(true, &[]).unwrap();
+                assert_eq!(
+                    loaded(game, "inventorytest:requires_code"),
+                    (true, true, true, false, true, true)
+                );
+                reopen(game);
+                assert_eq!(
+                    loaded(game, "inventorytest:requires_code"),
+                    (true, true, true, true, true, true)
+                );
             });
         },
     );

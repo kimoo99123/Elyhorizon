@@ -3,7 +3,9 @@
 //! light, in every display context and after a reload. Original assets: one cube A, two cubes B.
 use super::*;
 use horizon_assets::{
-    item_model::{PreparedParts, SpecialModelSlot, SpecialPart, register_special_model_types},
+    item_model::{
+        PreparedParts, SpecialModelSlot, SpecialPart, SpecialPartKind, register_special_model_types,
+    },
     resource_source::ResourceRoot,
 };
 use std::fs;
@@ -23,10 +25,28 @@ impl ItemEnv for Pan<'_> {
         assert_eq!((slot, base), (SpecialModelSlot(0), "spt:item/base"));
         assert_eq!(config.get("handle"), Some(&horizon_core::nbt::Tag::Byte(2)));
         let part = |model: &str| SpecialPart {
-            model: model.to_owned(),
+            kind: SpecialPartKind::Model(model.to_owned()),
             pose: horizon_assets::math::Mat4::translation([0.25, 0.0, 0.0]),
             tints: vec![0xFFCC_2211_u32 as i32],
             item_transform: None,
+        };
+        let stack_part = |inner: StackView, pose| SpecialPart {
+            kind: SpecialPartKind::Stack {
+                stack: inner,
+                display: DisplayContext::None,
+            },
+            pose,
+            tints: Vec::new(),
+            item_transform: None,
+        };
+        const IDENTITY: horizon_assets::math::Mat4 = horizon_assets::math::Mat4::IDENTITY;
+        let own = |quads| SpecialPart {
+            kind: SpecialPartKind::Quads(quads),
+            ..part("spt:item/a")
+        };
+        let full = || {
+            let quad = self.0.bake("spt:item/a").quads[0].clone();
+            own(vec![quad; mod_api::MAX_SPECIAL_MODEL_QUADS])
         };
         let parts = match stack.count {
             1 => vec![part("spt:item/a")],
@@ -40,6 +60,78 @@ impl ItemEnv for Pan<'_> {
                 tints: vec![[WHITE, GREY][stack.count as usize - 6]],
                 ..part("spt:item/a")
             }],
+            // A tinted model part beside a nested stack part (white_cube draws with its own white
+            // tint, ignoring the outer part's tint).
+            8 => vec![
+                part("spt:item/a"),
+                stack_part(
+                    self::stack("spt:white_cube", 1),
+                    horizon_assets::math::Mat4::translation([0.5, 0.5, 0.5]),
+                ),
+            ],
+            // Direct self-referencing cycle: stack(pan, 9) -> stack(pan, 9).
+            9 => vec![
+                part("spt:item/a"),
+                stack_part(stack.clone(), horizon_assets::math::Mat4::IDENTITY),
+            ],
+            // Mutual cycle: stack(pan, 10) -> stack(pan, 11) -> stack(pan, 10).
+            10 => vec![stack_part(
+                self::stack("spt:pan", 11),
+                horizon_assets::math::Mat4::IDENTITY,
+            )],
+            11 => vec![stack_part(
+                self::stack("spt:pan", 10),
+                horizon_assets::math::Mat4::IDENTITY,
+            )],
+            // Two identical non-cyclic nested stacks on the same plate.
+            12 => vec![
+                stack_part(
+                    self::stack("spt:white_cube", 1),
+                    horizon_assets::math::Mat4::translation([0.25, 0.5, 0.5]),
+                ),
+                stack_part(
+                    self::stack("spt:white_cube", 1),
+                    horizon_assets::math::Mat4::translation([0.75, 0.5, 0.5]),
+                ),
+            ],
+            // Exceeds MAX_NESTED_STACK_PARTS (65 stack parts in one draw).
+            13 => (0..=mod_api::MAX_NESTED_STACK_PARTS)
+                .map(|_| {
+                    stack_part(
+                        self::stack("spt:white_cube", 1),
+                        horizon_assets::math::Mat4::IDENTITY,
+                    )
+                })
+                .collect(),
+            14 => vec![
+                part("spt:item/a"),
+                stack_part(
+                    self::stack("spt:pan", 4),
+                    horizon_assets::math::Mat4::IDENTITY,
+                ),
+            ],
+            15 => vec![stack_part(
+                stack.clone(),
+                horizon_assets::math::Mat4::IDENTITY,
+            )],
+            // A's own quads, handed over as the renderer's.
+            16 => vec![own(self.0.bake("spt:item/a").quads.clone())],
+            // As many quads as one draw may have, then a nested stack that brings one more A.
+            17 => vec![full(), stack_part(self::stack("spt:pan", 16), IDENTITY)],
+            18 => vec![full()],
+            // The same nested, within the limit, beside a model file's quads.
+            19 => vec![
+                part("spt:item/a"),
+                stack_part(self::stack("spt:pan", 18), IDENTITY),
+            ],
+            // A sprite no atlas has, of a new name for each count.
+            n @ 100.. => {
+                let mut quads = self.0.bake("spt:item/a").quads.clone();
+                for quad in &mut quads {
+                    quad.material.sprite = format!("spt:item/gone_{n}");
+                }
+                vec![own(quads)]
+            }
             _ => vec![part("spt:item/b")],
         };
         Some(self.0.prepare_parts(base, &parts))
@@ -98,6 +190,11 @@ fn renderer(root: &std::path::Path, b_cubes: usize) -> ItemRenderer {
         root,
         "assets/spt/items/pan.json",
         r#"{"model":{"type":"minecraft:special","base":"spt:item/base","model":{"type":"spt:pan","handle":2}}}"#,
+    );
+    write(
+        root,
+        "assets/spt/items/context.json",
+        r#"{"model":{"type":"minecraft:select","property":"minecraft:display_context","cases":[{"when":"gui","model":{"type":"minecraft:special","base":"spt:item/base","model":{"type":"spt:pan","handle":2}}}],"fallback":{"type":"minecraft:model","model":"spt:item/a"}}}"#,
     );
     write(
         root,
@@ -168,6 +265,109 @@ fn quads(renderer: &ItemRenderer, state: &ItemRenderState) -> Vec<ItemQuad> {
     let mut quads = Vec::new();
     state.submit(renderer, &sprites(), &NoHost, Mat4::IDENTITY, &mut quads);
     quads
+}
+
+/// Quads a renderer makes itself draw as the same quads of a model file do, in every way a layer
+/// can: posed, tinted and under the base's display transform.
+#[test]
+fn a_renderers_own_quads_draw_as_a_models_do() {
+    let root = std::env::temp_dir().join(format!("horizon-special-quads-{}", std::process::id()));
+    register_special_model_types(vec!["spt:pan".into()]);
+    let renderer = renderer(&root, 2);
+    for display in [DisplayContext::Gui, DisplayContext::FirstPersonRightHand] {
+        let drawn = |count| {
+            let state = renderer.resolve(
+                &stack("spt:pan", count),
+                display,
+                None,
+                None,
+                0,
+                &Pan(&renderer),
+            );
+            quads(&renderer, &state)
+                .iter()
+                .map(|q| format!("{q:?}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(drawn(1).len(), 6, "{display:?}");
+        assert_eq!(drawn(16), drawn(1), "{display:?}");
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+/// The renderers' quads of one draw count together over its nested stacks, model files' not; the
+/// next draw starts at none.
+#[test]
+fn one_draw_has_one_limit_of_renderers_quads() {
+    let root = std::env::temp_dir().join(format!("horizon-quad-limit-{}", std::process::id()));
+    register_special_model_types(vec!["spt:pan".into()]);
+    let renderer = renderer(&root, 2);
+    let layers = |count| {
+        let env = Pan(&renderer);
+        let stack = stack("spt:pan", count);
+        let state = renderer.resolve(&stack, DisplayContext::Gui, None, None, 0, &env);
+        state
+            .layers
+            .iter()
+            .map(|layer| match &layer.geometry {
+                LayerGeometry::Quads(baked) => baked.quads.len(),
+                LayerGeometry::Special { .. } => panic!("not quads"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let missing = renderer.bake(MISSING_MODEL).quads.len();
+    for _ in 0..2 {
+        assert_eq!(layers(18), [mod_api::MAX_SPECIAL_MODEL_QUADS]);
+        assert_eq!(layers(19), [6, mod_api::MAX_SPECIAL_MODEL_QUADS]);
+        assert_eq!(layers(17), [missing], "past the limit: the missing model");
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+/// A renderer that names a new sprite for every draw, none of them in the atlas, draws the missing
+/// sprite, and no table grows with the names. What it draws is never kept as a static GUI item.
+#[test]
+fn sprites_no_atlas_has_are_not_kept_by_name() {
+    let root = std::env::temp_dir().join(format!("horizon-gone-sprites-{}", std::process::id()));
+    register_special_model_types(vec!["spt:pan".into()]);
+    let renderer = renderer(&root, 2);
+    let mut atlas = sprites();
+    let missing = Rect {
+        u0: 0.5,
+        ..atlas["spt:item/grey"]
+    };
+    atlas.insert(crate::hud::MISSING_SPRITE.to_owned(), missing);
+    let kept = || {
+        (
+            renderer.sprites.cache.lock().unwrap().len(),
+            renderer.sprites.translucent.read().unwrap().len(),
+        )
+    };
+    let draw = |count| {
+        let state = renderer.resolve(
+            &stack("spt:pan", count),
+            DisplayContext::Gui,
+            None,
+            None,
+            0,
+            &Pan(&renderer),
+        );
+        assert!(!gui::is_static(&state, &renderer, &atlas));
+        let mut quads = Vec::new();
+        state.submit(&renderer, &atlas, &NoHost, Mat4::IDENTITY, &mut quads);
+        assert_eq!(quads.len(), 6);
+        assert!(quads.iter().flat_map(|q| q.uv).all(|[u, _]| u >= 0.5));
+        assert!(quads.iter().all(|q| !q.translucent));
+        let mut models = crate::mobs::skin::SkinModels::default();
+        let mut frame = crate::gfx::entity_skin::SkinFrame::default();
+        let mut skin = crate::mobs::skin::Skin::new(&mut models, &mut frame);
+        assert!(state.skin_plan(&renderer, &atlas, &mut skin).is_some());
+    };
+    draw(100);
+    let after_one = kept();
+    (101..120).for_each(draw);
+    assert_eq!(kept(), after_one);
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
@@ -246,6 +446,32 @@ fn a_registered_special_model_draws_its_renderers_resource_models() {
 
     // A special type no mod registered isn't loaded: its item draws the missing model.
     assert!(is_missing(&resolve("spt:stranger", 1, DisplayContext::Gui)));
+
+    // Nested stack part: draws the inner white_cube with its own white tint beside the tinted
+    // model part, is animated, and self/mutual cycles or exceeding MAX_NESTED_STACK_PARTS draw
+    // the missing model.
+    let nested = resolve("spt:pan", 8, DisplayContext::Gui);
+    assert!(nested.animated);
+    assert_eq!(nested.layers[1].particle, "spt:item/flour");
+    let stack_first = resolve("spt:pan", 12, DisplayContext::Gui);
+    assert!(!stack_first.uses_block_light());
+    let centered = resolve("spt:pan", 8, DisplayContext::None);
+    let inner = resolve("spt:white_cube", 1, DisplayContext::None);
+    assert_eq!(centered.layers[1].matrix, inner.layers[0].matrix);
+    assert!(is_missing(&resolve("spt:pan", 14, DisplayContext::Gui)));
+    let switched = resolve("spt:context", 15, DisplayContext::Gui);
+    assert!(!is_missing(&switched));
+    assert_eq!(quads(&renderer, &switched).len(), 6);
+    let nested_quads = quads(&renderer, &nested);
+    assert_eq!(nested_quads.len(), 12);
+    assert!(nested_quads[..6].iter().all(|q| !q.nested));
+    assert!(nested_quads[6..].iter().all(|q| q.nested));
+    assert!(nested_quads[..6].iter().all(|q| q.color == 0xFFCC_2211));
+    assert!(nested_quads[6..].iter().all(|q| q.color == WHITE as u32));
+    assert!(is_missing(&resolve("spt:pan", 9, DisplayContext::Gui)));
+    assert!(is_missing(&resolve("spt:pan", 10, DisplayContext::Gui)));
+    assert_eq!(quads(&renderer, &stack_first).len(), 12);
+    assert!(is_missing(&resolve("spt:pan", 13, DisplayContext::Gui)));
 
     // A reload that makes B three cubes draws 18 quads for the same stack.
     let reloaded = super::special_parts_tests::renderer(&root, 3);

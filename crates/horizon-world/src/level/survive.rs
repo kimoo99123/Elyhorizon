@@ -10,11 +10,12 @@ use super::{
 use crate::registry::BlockStateId;
 use horizon_core::{geometry::Direction, position::BlockPos};
 
-impl<L: LevelAccess + ?Sized> Sim<'_, L> {
+impl<L: LevelAccess + ?Sized> Signals<'_, L> {
     /// `BlockState.canSurvive(level, pos)`.
     pub fn can_survive(&self, state: BlockStateId, pos: BlockPos) -> bool {
         let mut survives = None;
-        self.level.before_can_survive(pos, state, &mut survives);
+        self.level
+            .before_can_survive(self.ticks, pos, state, &mut survives);
         survives.unwrap_or_else(|| self.can_survive_at(0, state, pos))
     }
     fn can_survive_at(&self, depth: usize, state: BlockStateId, pos: BlockPos) -> bool {
@@ -39,12 +40,15 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         let n = &b.named;
         let block = b.block(state);
         Some(match class {
-            Class::AmethystCluster | Class::ShelfMushroom | Class::BaseCoralWallFan => {
+            Class::AbstractCrystalCluster
+            | Class::AmethystCluster
+            | Class::ShelfMushroom
+            | Class::BaseCoralWallFan => {
                 let facing = b.facing(state);
                 self.sturdy(rel(pos, facing.opposite()), facing)
             }
             Class::BambooSapling | Class::BambooStalk => {
-                b.in_set(self.below_state(pos), &t.supports_bamboo)
+                self.supports_bamboo(state, self.below_state(pos), below(pos))
             }
             Class::Banner | Class::Cake | Class::CandleCake | Class::StandingSign => {
                 b.is_solid(self.below_state(pos))
@@ -89,8 +93,11 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                         return Some(false);
                     }
                 }
-                let below = self.below_state(pos);
-                (b.is_block(below, block) || b.in_set(below, &t.supports_cactus))
+                let ground = self.below_state(pos);
+                (b.is_block(ground, block)
+                    || self
+                        .soil_answer(state, ground, below(pos))
+                        .unwrap_or_else(|| b.in_set(ground, &t.supports_cactus)))
                     && !b.liquid(self.above_state(pos))
             }
             Class::Carpet => !self.is_empty_block(below(pos)),
@@ -260,15 +267,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 }
                 any
             }
+            // `MushroomBlock.canSurvive`: light only matters for spreading.
             Class::Mushroom => {
-                let below_pos = below(pos);
-                let below_state = self.state(below_pos);
-                if b.in_set(below_state, &t.overrides_mushroom_light_requirement) {
-                    true
-                } else {
-                    self.raw_brightness(pos, 0) < 13
-                        && self.may_place_on(state, below_state, below_pos)
-                }
+                let below = below(pos);
+                let ground = self.state(below);
+                self.soil_answer(state, ground, below)
+                    .unwrap_or_else(|| self.can_support_center_on(below, ground, Direction::Up))
             }
             Class::Path => {
                 let above = self.above_state(pos);
@@ -319,8 +323,12 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 if b.is_block(below_state, block) {
                     return Some(true);
                 }
+                let below = below(pos);
+                // A planter can supply its own water. Only vanilla soil needs a wet neighbour.
+                if let Some(answer) = self.soil_answer(state, below_state, below) {
+                    return Some(answer);
+                }
                 if b.in_set(below_state, &t.supports_sugar_cane) {
-                    let below = below(pos);
                     for direction in HORIZONTAL {
                         let at = rel(below, direction);
                         // Read block state before fluid state, matching vanilla's call order.
@@ -354,6 +362,58 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         })
     }
 
+    /// The soil can replace a ground rule even where vanilla never calls `mayPlaceOn`.
+    pub(super) fn soil_answer(
+        &self,
+        state: BlockStateId,
+        ground: BlockStateId,
+        ground_pos: BlockPos,
+    ) -> Option<bool> {
+        let mut sustains = None;
+        self.level
+            .before_can_sustain_plant(state, ground, ground_pos, &mut sustains);
+        sustains
+    }
+
+    /// `BambooStalkBlock.canSurvive` and `BambooSaplingBlock.canSurvive`: check the
+    /// ground's support tag unless non-bamboo soil supplies an answer. Placement
+    /// also checks this support after choosing the candidate stalk or sapling.
+    pub(super) fn supports_bamboo(
+        &self,
+        state: BlockStateId,
+        ground: BlockStateId,
+        ground_pos: BlockPos,
+    ) -> bool {
+        self.bamboo_soil_answer(state, ground, ground_pos)
+            .unwrap_or_else(|| self.b.in_set(ground, &self.b.tags.supports_bamboo))
+    }
+
+    fn bamboo_soil_answer(
+        &self,
+        state: BlockStateId,
+        ground: BlockStateId,
+        ground_pos: BlockPos,
+    ) -> Option<bool> {
+        let b = self.b;
+        if b.is_block(ground, b.named.bamboo) || b.is_block(ground, b.named.bamboo_sapling) {
+            return None;
+        }
+        self.soil_answer(state, ground, ground_pos)
+    }
+
+    /// Placing bamboo above a sapling turns its base into a default stalk. Check
+    /// that replacement before writing the upper block or consuming bone meal.
+    pub(super) fn can_grow_bamboo_sapling(&self, pos: BlockPos) -> bool {
+        let b = self.b;
+        let ground = self.below_state(pos);
+        let answer = |plant| self.bamboo_soil_answer(b.default_of(plant), ground, below(pos));
+        answer(b.named.bamboo).unwrap_or_else(|| {
+            // A sapling-only grant on nonstandard soil cannot support the stalk.
+            // With no answers vanilla leaves survival to the shape update.
+            b.in_set(ground, &b.tags.supports_bamboo) || answer(b.named.bamboo_sapling).is_none()
+        })
+    }
+
     /// `VegetationBlock.mayPlaceOn` (virtual) for `state`'s block.
     pub fn may_place_on(
         &self,
@@ -362,10 +422,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
         ground_pos: BlockPos,
     ) -> bool {
         // NeoForge's `BushBlock.canSurvive`: the soil's answer first, the plant's second.
-        let mut sustains = None;
-        self.level
-            .before_can_sustain_plant(state, ground, ground_pos, &mut sustains);
-        if let Some(sustains) = sustains {
+        if let Some(sustains) = self.soil_answer(state, ground, ground_pos) {
             return sustains;
         }
         let mut may = None;
@@ -398,9 +455,13 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
                 Class::LilyPad => {
                     let fluid = self.fluid_at(ground_pos);
                     let above = self.fluid_at(above(ground_pos));
-                    (b.fluid_in(fluid.kind(), b.fluid_tags.supports_lily_pad)
-                        || b.in_set(ground, &t.supports_lily_pad))
-                        && above.kind() == crate::fluid::FluidKind::Empty
+                    self.floating_plant_support(
+                        "minecraft:supports_lily_pad",
+                        fluid,
+                        || ground,
+                        b.fluid_tags.supports_lily_pad,
+                        &t.supports_lily_pad,
+                    ) && above.kind() == crate::fluid::FluidKind::Empty
                 }
                 Class::MangrovePropagule => b.in_set(ground, &t.supports_mangrove_propagule),
                 Class::Mushroom => b.solid_render(ground),
@@ -432,11 +493,42 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
 
     fn frogspawn_may_place_on(&self, pos: BlockPos) -> bool {
         let b = self.b;
-        let fluid = self.fluid_at(pos);
+        // `FrogspawnBlock.mayPlaceOn`: the plant's fluid is read first, then
+        // `supportsFrogSpawn` asks the ground below it.
         let above = self.fluid_at(above(pos));
-        (b.fluid_in(fluid.kind(), b.fluid_tags.supports_frogspawn)
-            || b.in_set(self.state(pos), &b.tags.supports_frogspawn))
-            && above.kind() == crate::fluid::FluidKind::Empty
+        let fluid = self.fluid_at(pos);
+        self.floating_plant_support(
+            "minecraft:supports_frogspawn",
+            fluid,
+            || self.state(pos),
+            b.fluid_tags.supports_frogspawn,
+            &b.tags.supports_frogspawn,
+        ) && above.kind() == crate::fluid::FluidKind::Empty
+    }
+
+    /// The block and fluid registries each have their own tag of this name.
+    /// Only the fluid check requires a source. Frogspawn reads the supporting
+    /// block only when the fluid did not already qualify.
+    fn floating_plant_support(
+        &self,
+        tag: &str,
+        fluid: crate::fluid::FluidState,
+        ground: impl FnOnce() -> BlockStateId,
+        fluids: u8,
+        blocks: &super::data::BlockSet,
+    ) -> bool {
+        if fluid.is_source()
+            && self
+                .level
+                .fluid_tag_contains(tag, fluid.kind().name())
+                .unwrap_or_else(|| self.b.fluid_in(fluid.kind(), fluids))
+        {
+            return true;
+        }
+        let ground = ground();
+        self.level
+            .block_tag_contains(tag, self.b.table.name(ground))
+            .unwrap_or_else(|| self.b.in_set(ground, blocks))
     }
 
     pub(crate) fn bell_connected_direction(&self, state: BlockStateId) -> Direction {
@@ -519,23 +611,7 @@ impl<L: LevelAccess + ?Sized> Sim<'_, L> {
     /// from its side `face`: the level's answer, else the world's
     /// `neoforge:flammable` value, else `FireBlock.bootStrap`'s table.
     fn fire_odds(&self, state: BlockStateId, pos: BlockPos, face: Direction) -> (i32, i32) {
-        if self.b.is_waterlogged(state) {
-            return (0, 0);
-        }
-        let mut odds = None;
-        self.level.before_fire_odds(state, pos, face, &mut odds);
-        let b = self.b;
-        let odds = odds.or_else(|| {
-            b.read_block_maps(|maps| maps.flammable(&b.table.info(b.block(state)).name))
-        });
-        match odds {
-            // Burn rolls are at most 300; spread speed has no upper cap.
-            Some((ignite, burn)) => (ignite.max(0), burn.clamp(0, 300)),
-            None => {
-                let data = self.b.data(state);
-                (data.ignite_odds, data.burn_odds)
-            }
-        }
+        self.b.fire_odds_read_only(self.level, state, pos, face)
     }
     /// `CampfireBlock.isSmokeSource`: a hay bale, unless the level answers.
     pub(crate) fn is_smoke_source(&self, state: BlockStateId) -> bool {
@@ -659,7 +735,104 @@ impl<L: super::signal_access::SignalAccess + ?Sized> Signals<'_, L> {
 
 /// `Sim` reads these through its [`Signals`], so there is one implementation of each.
 impl<L: LevelAccess + ?Sized> Sim<'_, L> {
+    /// `BlockState.canSurvive(level, pos)`.
+    pub fn can_survive(&self, state: BlockStateId, pos: BlockPos) -> bool {
+        self.signals().can_survive(state, pos)
+    }
+    pub(crate) fn bell_connected_direction(&self, state: BlockStateId) -> Direction {
+        self.signals().bell_connected_direction(state)
+    }
+    pub(crate) fn face_attached_connected(&self, state: BlockStateId) -> Direction {
+        self.signals().face_attached_connected(state)
+    }
+    pub(crate) fn multiface_has_face(&self, state: BlockStateId, direction: Direction) -> bool {
+        self.signals().multiface_has_face(state, direction)
+    }
+    pub(crate) fn growing_plant_pair(
+        &self,
+        block: super::states::BlockId,
+    ) -> (super::states::BlockId, super::states::BlockId) {
+        self.signals().growing_plant_pair(block)
+    }
+    pub(crate) fn is_valid_fire_location(&self, pos: BlockPos) -> bool {
+        self.signals().is_valid_fire_location(pos)
+    }
+    pub(crate) fn neighbour_can_burn(&self, pos: BlockPos, direction: Direction) -> bool {
+        self.signals().neighbour_can_burn(pos, direction)
+    }
+    pub(crate) fn can_burn(&self, state: BlockStateId, pos: BlockPos, face: Direction) -> bool {
+        self.signals().can_burn(state, pos, face)
+    }
+    pub(crate) fn ignite_odds(&self, state: BlockStateId, pos: BlockPos, face: Direction) -> i32 {
+        self.signals().ignite_odds(state, pos, face)
+    }
+    pub(crate) fn burn_odds(&self, state: BlockStateId, pos: BlockPos, face: Direction) -> i32 {
+        self.signals().burn_odds(state, pos, face)
+    }
+    pub(crate) fn is_smoke_source(&self, state: BlockStateId) -> bool {
+        self.signals().is_smoke_source(state)
+    }
+    pub(crate) fn scaffolding_distance(&self, pos: BlockPos) -> i32 {
+        self.signals().scaffolding_distance(pos)
+    }
+    pub(crate) fn is_valid_speleothem_placement(
+        &self,
+        block: super::states::BlockId,
+        pos: BlockPos,
+        tip: Direction,
+    ) -> bool {
+        self.signals()
+            .is_valid_speleothem_placement(block, pos, tip)
+    }
+    pub(crate) fn vine_updated_state(&self, state: BlockStateId, pos: BlockPos) -> BlockStateId {
+        self.signals().vine_updated_state(state, pos)
+    }
+    pub(crate) fn vine_count_faces(&self, state: BlockStateId) -> usize {
+        self.signals().vine_count_faces(state)
+    }
     pub(crate) fn direction_prop(&self, direction: Direction) -> super::states::PropKey {
         self.signals().direction_prop(direction)
+    }
+}
+
+impl super::Behaviours {
+    /// `FireBlock.getIgniteOdds` and `getBurnOdds` of `state` at `pos`, asked
+    /// from its side `face`, without mutable level access or ticks: the level's
+    /// `before_fire_odds` answer, else the world's `neoforge:flammable` value,
+    /// else `FireBlock.bootStrap`'s table. Waterlogged states return `(0, 0)`.
+    pub fn fire_odds_read_only<L: LevelAccess + ?Sized>(
+        &self,
+        level: &L,
+        state: BlockStateId,
+        pos: BlockPos,
+        face: Direction,
+    ) -> (i32, i32) {
+        if self.is_waterlogged(state) {
+            return (0, 0);
+        }
+        let mut odds = None;
+        level.before_fire_odds(state, pos, face, &mut odds);
+        let odds = odds.or_else(|| {
+            self.read_block_maps(|maps| maps.flammable(&self.table.info(self.block(state)).name))
+        });
+        match odds {
+            // Burn rolls are at most 300; spread speed has no upper cap.
+            Some((ignite, burn)) => (ignite.max(0), burn.clamp(0, 300)),
+            None => {
+                let data = self.data(state);
+                (data.ignite_odds, data.burn_odds)
+            }
+        }
+    }
+
+    /// Read-only `BlockState.canSurvive(level, pos)` for a caller holding the level shared.
+    pub fn can_survive_read<L: LevelAccess + ?Sized>(
+        &self,
+        level: &L,
+        ticks: &super::Ticks,
+        pos: BlockPos,
+        state: BlockStateId,
+    ) -> bool {
+        self.signals(level, ticks).can_survive(state, pos)
     }
 }

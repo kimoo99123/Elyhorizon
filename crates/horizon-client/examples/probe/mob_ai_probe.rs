@@ -57,8 +57,12 @@ struct Scenario {
     thunder: bool,
     origin: [i32; 2],
     blocks: Vec<Vec<String>>,
+    block_changes: Vec<(i32, [i32; 3], String)>,
     player: Option<[f64; 3]>,
     creative: bool,
+    /// `Entity.isInvulnerableToPiercingWeapon` of the player (its permanent
+    /// flag or its window), apart from the abilities `creative` names.
+    piercing_invulnerable: bool,
     /// The tick from which the player faces another yaw.
     turn: Option<(i32, f32)>,
     /// The player rides a boat that moves this far each tick (x, z).
@@ -69,6 +73,7 @@ struct Scenario {
     spawning: bool,
     /// The day time moves on with every tick.
     daycycle: bool,
+    sweep: bool,
     /// The player hits a mob for 1 at the start of a tick: (tick, mob index).
     hurts: Vec<(i32, usize)>,
     /// The player feeds an animal at the start of a tick (Animal.mobInteract):
@@ -87,7 +92,7 @@ fn parse(text: &str) -> Vec<Scenario> {
         if f.is_empty() || f[0].starts_with('#') {
             continue;
         }
-        let s = cur.get_or_insert_with(Scenario::default);
+        let s = cur.get_or_insert_default();
         match f[0] {
             "scenario" => {
                 s.name = f[1].to_owned();
@@ -104,6 +109,7 @@ fn parse(text: &str) -> Vec<Scenario> {
                         "levelseed" => {}
                         "spawning" => s.spawning = true,
                         "daycycle" => s.daycycle = true,
+                        "sweep" => s.sweep = true,
                         _ => panic!("unknown scenario option {kv}"),
                     }
                 }
@@ -112,6 +118,11 @@ fn parse(text: &str) -> Vec<Scenario> {
             "fill" | "block" | "chest" => {
                 s.blocks.push(f.iter().map(|x| (*x).to_owned()).collect())
             }
+            "at" if f[2] == "block" => s.block_changes.push((
+                f[1].parse().unwrap(),
+                [f[3], f[4], f[5]].map(|v| v.parse().unwrap()),
+                f[6].to_owned(),
+            )),
             "heart" => s.hearts.push(f.iter().map(|x| (*x).to_owned()).collect()),
             "hurt" => s.hurts.push((f[1].parse().unwrap(), f[2].parse().unwrap())),
             "feed" => s
@@ -131,6 +142,8 @@ fn parse(text: &str) -> Vec<Scenario> {
                 for opt in &f[4..] {
                     if *opt == "creative" {
                         s.creative = true;
+                    } else if *opt == "invulnerable" || *opt == "invulnerabletime" {
+                        s.piercing_invulnerable = true;
                     } else if let Some(t) = opt.strip_prefix("turn=") {
                         let (tick, yaw) = t.split_once(',').unwrap();
                         s.turn = Some((tick.parse().unwrap(), yaw.parse().unwrap()));
@@ -233,6 +246,7 @@ fn goal_name(m: &Mob, name: &str) -> String {
         "FollowParent" => "FollowParentGoal",
         "MeleeAttack" => match m.species() {
             Species::Zombie | Species::Husk | Species::ZombieVillager => "ZombieAttackGoal",
+            Species::PolarBear => "PolarBearMeleeAttackGoal",
             _ => "MeleeAttackGoal",
         },
         "MoveThroughVillage" => "MoveThroughVillageGoal",
@@ -242,6 +256,7 @@ fn goal_name(m: &Mob, name: &str) -> String {
         "AvoidEntity" | "CatAvoid" if m.species() == Species::Cat => "CatAvoidEntityGoal",
         "AvoidEntity" => "AvoidEntityGoal",
         "BowAttack" => "RangedBowAttackGoal",
+        "CrossbowAttack" => "RangedCrossbowAttackGoal",
         "Swell" => "SwellGoal",
         "LeapAtTarget" => "LeapAtTargetGoal",
         "EatBlock" => "EatBlockGoal",
@@ -292,7 +307,7 @@ fn villager_flag(m: &mut Mob, flag: &str) {
         }
         "level" => m.extra.villager_level = v.parse().unwrap(),
         "xp" => {
-            m.extra.trade.get_or_insert_with(Default::default).xp = v.parse().unwrap();
+            m.extra.trade.get_or_insert_default().xp = v.parse().unwrap();
         }
         "food" => villager::ext_mut(m).food_level = v.parse().unwrap(),
         "inv" => {
@@ -355,11 +370,32 @@ fn summon_golem(
     let index = mobs.len() + born.len();
     let p = mobs[a].position;
     let start = [p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32];
-    let golem = villager::summon_golem(w, start, level_random, |random, at, yaw| {
-        let mut m = Mob::new(100_000 + index as u32, kind.clone(), at, yaw);
-        villager::finalize_summoned_golem(&mut m, random);
-        m
-    });
+    // `isUnobstructed`'s population as the probe sees it: the snapshot's
+    // not-removed mobs and a non-spectator player.
+    let mut blockers: Vec<_> = w
+        .others
+        .iter()
+        .filter(|s| !s.removed)
+        .map(|s| s.bounds)
+        .collect();
+    if let Some(player) = &w.player
+        && !player.spectator
+    {
+        blockers.push(player.bounds);
+    }
+    let golem = villager::summon_golem(
+        w,
+        start,
+        &blockers,
+        kind.width as f32,
+        kind.height as f32,
+        level_random,
+        |random, at, yaw| {
+            let mut m = Mob::new(100_000 + index as u32, kind.clone(), at, yaw);
+            villager::finalize_summoned_golem(&mut m, random);
+            m
+        },
+    );
     let Some(mut golem) = golem else {
         return;
     };
@@ -390,7 +426,7 @@ fn villager_events(
     };
     let mut i = from;
     while i < events.len() {
-        match events[i] {
+        match events[i].clone() {
             MobEvent::VillagerMeet { mob, other } => {
                 events.remove(i);
                 if let (Some(a), Some(b)) = (index(mobs, mob), index(mobs, other)) {
@@ -420,7 +456,7 @@ fn villager_events(
                     continue;
                 };
                 villager::ext_mut(&mut mobs[b]).eat_and_digest(items);
-                let Some((bed, variant)) = child else {
+                let Some((bed, inherited_from)) = child else {
                     continue;
                 };
                 mobs[b].extra.age = 6000;
@@ -430,7 +466,12 @@ fn villager_events(
                 let mut child = Mob::new(100_000 + index as u32, Arc::new(kind.clone()), p, 0.0);
                 child.persistent = true;
                 // The flat world is all plains (type 0).
-                child.extra.variant = variant.unwrap_or(0);
+                if let Some(id) = inherited_from {
+                    horizon_client::mobs::villager_types::VillagerType::of(
+                        &mobs[if id == partner { b } else { a }],
+                    )
+                    .apply(&mut child);
+                }
                 child.extra.profession = Default::default();
                 child.extra.age = -24000;
                 child.extra.bed = Some(bed);
@@ -438,6 +479,23 @@ fn villager_events(
                 child.random.set_seed(seed);
                 horizon_client::mobs::villager_brain::init(&mut child, w.game_time, day_time, seed);
                 born.push(child);
+            }
+            MobEvent::VillagerYieldJobSite {
+                from,
+                pos,
+                speed,
+                ref candidates,
+            } => {
+                let candidates = candidates.clone();
+                events.remove(i);
+                horizon_client::mobs::villager_brain::apply_yield_job_site(
+                    mobs,
+                    w,
+                    from,
+                    pos,
+                    speed,
+                    &candidates,
+                );
             }
             _ => i += 1,
         }
@@ -459,8 +517,15 @@ struct Host<'a> {
     types: &'a MobTypes,
     created: &'a mut i64,
     spawning: bool,
+    /// The scenario's player, its one player in the level.
+    players: Vec<(Vec3, bool)>,
+    /// Its eyes, unless it spectates.
+    player_eyes: Vec<[f64; 3]>,
 }
 impl HeartHost for Host<'_> {
+    fn players(&self) -> &[(Vec3, bool)] {
+        &self.players
+    }
     fn mob(&self, id: u32) -> Option<&Mob> {
         self.mobs
             .iter()
@@ -500,6 +565,9 @@ impl HeartHost for Host<'_> {
     }
     fn spawning_monsters(&self) -> bool {
         self.spawning
+    }
+    fn player_eyes(&self) -> &[[f64; 3]] {
+        &self.player_eyes
     }
 }
 /// A scenario's beehives as `BeehiveBlockEntity.serverTick` sees the level:
@@ -603,7 +671,7 @@ fn print_heart(
 /// The damage of a mob's direct hit on the player (others count as none).
 fn player_damage(e: &MobEvent) -> f32 {
     match e {
-        MobEvent::AttackPlayer(amount, _)
+        MobEvent::AttackPlayer(amount, ..)
         | MobEvent::CubeHurtPlayer { amount, .. }
         | MobEvent::Sting {
             target: Who::Player,
@@ -630,34 +698,15 @@ fn player_hurt(player: Option<&PlayerView>, e: &MobEvent) -> bool {
     let Some(p) = player.filter(|p| !p.creative) else {
         return false;
     };
-    match e {
-        MobEvent::AttackPlayer(amount, _)
-        | MobEvent::CubeHurtPlayer { amount, .. }
-        | MobEvent::Sting {
-            target: Who::Player,
-            amount,
-            ..
-        }
-        | MobEvent::AttackPlayerWithEffect { amount, .. }
-        | MobEvent::DamagePlayer { amount, .. }
-        | MobEvent::IronGolemHit {
-            target: Who::Player,
-            amount,
-            ..
-        } => *amount > 0.0,
-        MobEvent::SonicBoom {
-            target: Who::Player,
-            ..
-        } => true,
-        // ServerExplosion.hurtEntities: within twice the radius every hit does damage.
-        MobEvent::Explode(at, radius, _, _) => {
-            let d = Vec3::new(at[0], at[1], at[2])
-                .distance_squared(p.position)
-                .sqrt();
-            let r = 2.0 * f64::from(*radius);
-            d / r <= 1.0 && d != 0.0
-        }
-        _ => false,
+    // ServerExplosion.hurtEntities: within twice the radius every hit does damage.
+    if let MobEvent::Explode(at, radius, _, _) = e {
+        let d = Vec3::new(at[0], at[1], at[2])
+            .distance_squared(p.position)
+            .sqrt();
+        let r = 2.0 * f64::from(*radius);
+        d / r <= 1.0 && d != 0.0
+    } else {
+        player_damage(e) > 0.0
     }
 }
 
@@ -768,6 +817,7 @@ fn print(out: &mut String, t: i32, i: usize, m: &Mob, player_down: bool, now: i6
     let brain = horizon_client::mobs::villager_brain::describe(m)
         .or_else(|| horizon_client::mobs::warden_brain::describe(m))
         .or_else(|| horizon_client::mobs::monster_brain::describe(m))
+        .or_else(|| horizon_client::mobs::armadillo::describe(m))
         .or_else(|| horizon_client::mobs::animal_brain::describe(m));
     if let Some((acts, mem)) = brain {
         let _ = write!(out, "\tact {acts}\tmem {mem}");
@@ -794,6 +844,23 @@ fn print(out: &mut String, t: i32, i: usize, m: &Mob, player_down: bool, now: i6
             -1
         };
         let _ = write!(out, "\twolf {anger}");
+    }
+    // Charged-projectile counts per hand when either holds a crossbow, matching
+    // the oracle: verifies which crossbow the goal charged.
+    let crossbow_in = |slot: usize| {
+        m.extra
+            .slot_stack(slot)
+            .filter(|s| &*s.item == "minecraft:crossbow")
+    };
+    let (main_xb, off_xb) = (
+        crossbow_in(horizon_items::equipment::MAINHAND),
+        crossbow_in(horizon_items::equipment::OFFHAND),
+    );
+    if main_xb.is_some() || off_xb.is_some() {
+        let n = |s: Option<&horizon_client::items::ItemStack>| {
+            s.and_then(|s| s.data()).map_or(0, |d| d.charged.len())
+        };
+        let _ = write!(out, "\tcrossbow {} {}", n(main_xb), n(off_xb));
     }
     if let Some(b) = horizon_client::mobs::bee::get(m) {
         let anger = if b.anger_end > 0 {
@@ -903,7 +970,7 @@ pub fn main() -> horizon_client::Result<()> {
     }
     let root = Path::new(&args[0]);
     let assets = Assets::load(root)?;
-    let registry = assets.registry;
+    let registry = &assets.registry;
     let facts = BlockFacts::load(root, registry)?;
     let motion = horizon_client::motion::MotionResources::load(root, &assets)?;
     let data = MobData::load(
@@ -939,7 +1006,12 @@ pub fn main() -> horizon_client::Result<()> {
         let _ = writeln!(out, "== {}", s.name);
         let mut world = World::new(air, 0);
         let (ocx, ocz) = (s.origin[0] >> 4, s.origin[1] >> 4);
-        const R: i32 = 4;
+        // The oracle forces the origin±4 square (FORCED tickets at level 31);
+        // ticket propagation keeps the next two rings FULL (32, 33), which is
+        // the set `hasChunkAt` accepts a random teleport into. Loading only
+        // ±4 rejected teleports the oracle accepts; loading around the mob
+        // accepted ones into chunks the oracle never loads.
+        const R: i32 = 6;
         for cz in ocz - R..=ocz + R {
             for cx in ocx - R..=ocx + R {
                 let mut chunk = Chunk::empty(cx, cz);
@@ -1006,9 +1078,9 @@ pub fn main() -> horizon_client::Result<()> {
             hearts.push((at, CreakingHeart::default()));
         }
         let mut created = 0_i64;
-        let keys: Vec<(i32, i32)> = world.chunks.keys().copied().collect();
-        let lit: Vec<((i32, i32), Chunk)> = keys
-            .iter()
+        let lit: Vec<((i32, i32), Chunk)> = world
+            .chunks
+            .keys()
             .map(|&(x, z)| {
                 let region: [[Option<&Chunk>; 3]; 3] = std::array::from_fn(|dz| {
                     std::array::from_fn(|dx| {
@@ -1057,6 +1129,8 @@ pub fn main() -> horizon_client::Result<()> {
                         m.rider = Some(horizon_client::mobs::equine::Rider::default());
                     }
                     "noai" => m.no_ai = true,
+                    "invulnerable" => m.invulnerable_flag = true,
+                    "invulnerabletime" => m.invulnerable_time = 100_000,
                     "agelocked" => m.extra.age_locked = true,
                     // Warden.finalizeSpawn's own part.
                     "digcooldown" | "emerge" => horizon_client::mobs::warden::finalize(
@@ -1078,6 +1152,13 @@ pub fn main() -> horizon_client::Result<()> {
                         let stack =
                             ItemStack::new(&format!("minecraft:{id}"), count.parse().unwrap());
                         horizon_client::mobs::transport_items::set_held(&mut m, Some(stack));
+                    }
+                    x if x.starts_with("offhand=") => {
+                        let (id, count) = x[8..].split_once('*').unwrap();
+                        let stack =
+                            ItemStack::new(&format!("minecraft:{id}"), count.parse().unwrap());
+                        m.extra
+                            .set_slot_stack(horizon_items::equipment::OFFHAND, Some(stack));
                     }
                     // Set once the brain exists (below).
                     x if x.starts_with("cooldown=") => {}
@@ -1115,6 +1196,11 @@ pub fn main() -> horizon_client::Result<()> {
             if m.species() == Species::Bee {
                 // The oracle draws the constructor's cooldowns again once seeded.
                 horizon_client::mobs::bee::draw_cooldowns(&mut m);
+            }
+            if m.species() == Species::Armadillo {
+                // The oracle delays the brain's sensors again with the seeded
+                // random, in BRAIN_PROVIDER order.
+                horizon_client::mobs::armadillo::delay_sensors(&mut m);
             }
             if horizon_client::mobs::monster_brain::has_brain(m.species()) {
                 // The oracle delays the sensors again with the seeded random
@@ -1161,7 +1247,8 @@ pub fn main() -> horizon_client::Result<()> {
                 eye: [p[0], p[1] + f64::from(1.62_f32), p[2]],
                 alive: true,
                 health: 20.0,
-                invulnerable: false,
+                invulnerable: s.piercing_invulnerable,
+                entity_invulnerable: s.piercing_invulnerable,
                 creative: s.creative,
                 sneaking: false,
                 swimming: false,
@@ -1173,17 +1260,21 @@ pub fn main() -> horizon_client::Result<()> {
                 legs: None,
                 feet: None,
                 armor_cover: 0.0,
+                mob_visibility: Vec::new(),
                 invisible: false,
                 spectator: false,
+                hidden: false,
                 on_climbable: false,
                 gold_armor: false,
                 hurt_by: None,
                 last_hurt: None,
+                team: None,
                 velocity: Vec3::ZERO,
                 yaw: 0.0,
                 sprinting: false,
                 riding: false,
                 hero: false,
+                knockback_resistance: 0.0,
                 effects: Vec::new(),
                 uuid: PLAYER_UUID,
                 allies: Default::default(),
@@ -1200,8 +1291,10 @@ pub fn main() -> horizon_client::Result<()> {
         // The level random for eating sounds: only goats and sniffers draw
         // from it, and the scenarios feed neither.
         let mut level_random = LegacyRandom::new(0);
-        for (i, m) in mobs.iter().enumerate() {
-            print(&mut out, 0, i, m, s.creative, world.game_time);
+        if !s.sweep {
+            for (i, m) in mobs.iter().enumerate() {
+                print(&mut out, 0, i, m, s.creative, world.game_time);
+            }
         }
         // No player has a chest open in the scenarios.
         let lid_openers = std::collections::HashMap::new();
@@ -1217,6 +1310,10 @@ pub fn main() -> horizon_client::Result<()> {
                     teams: Default::default(),
                     professions: horizon_client::mobs::villager::profession_table(),
                     loop_context: crate::test_resources::server_loop_context(),
+                    behaviours: None,
+                    block_registries: None,
+                    enabled_features: None,
+                    api_level: None,
                     world: &world,
                     registry,
                     facts: &facts,
@@ -1233,9 +1330,10 @@ pub fn main() -> horizon_client::Result<()> {
                     player_selection: None,
                     controlling_player_movement: None,
                     nearest_player: player.as_ref().filter(|p| !p.spectator).map(|p| p.position),
+                    fake_despawn_distance_sqr: None,
                     others: $snapshot,
                     live_mobs: None,
-                    dragon: None,
+                    dragons: Vec::new(),
                     armor_stands: &[],
                     leash_boats: &[],
                     who_lookup: None,
@@ -1247,6 +1345,8 @@ pub fn main() -> horizon_client::Result<()> {
                     village: None,
                     species_slots: None,
                     others_solid: None,
+                    solid_entities: &[],
+                    vehicles: None,
                     daylight: (world.day_time.rem_euclid(24000)) < 12000,
                     monsters_burn: !(12542..23460).contains(&world.day_time.rem_euclid(24000)),
                     entity_tags: None,
@@ -1260,6 +1360,7 @@ pub fn main() -> horizon_client::Result<()> {
                     biomes: &biomes,
                     mob_griefing: true,
                     universal_anger: false,
+                    pvp: false,
                     mob_drops: true,
                     max_entity_cramming: 24,
                     difficulty: LocalDifficulty::new(s.difficulty, world.day_time, 0, 0.0),
@@ -1276,13 +1377,36 @@ pub fn main() -> horizon_client::Result<()> {
                     asks_baby_spawn: false,
                     asks_is_ladder: false,
                     border: None,
+                    compact_tickets: None,
                     section_writer: None,
                 }
             };
         }
         let mut dropped_leads = 0;
         for t in 1..=s.ticks {
+            let mut snapshot: Vec<Seen> = mobs
+                .iter()
+                .filter(|m| !m.removed)
+                .map(|m| seen(m, &items))
+                .collect();
+            let mut writes = Vec::new();
+            for &(tick, [x, y, z], ref block) in &s.block_changes {
+                if tick == t {
+                    let old = world.block(x, y, z);
+                    let new = state(registry, block);
+                    world.set(x, y, z, new)?;
+                    writes.push(((x, y, z), old.0, new.0, world.game_time));
+                }
+            }
+            // The oracle places blocks before ServerLevel.tickTime.
             world.game_time += 1;
+            if !writes.is_empty() {
+                let w = mob_world!(&snapshot);
+                let changes = horizon_client::mobs::collision_changes(&w, &writes);
+                for mob in &mut mobs {
+                    horizon_client::mobs::blocks_changed(mob, &w, &changes);
+                }
+            }
             if s.daycycle {
                 world.day_time = s.time + i64::from(t);
             }
@@ -1330,15 +1454,38 @@ pub fn main() -> horizon_client::Result<()> {
                 p.look = [f64::from(sin), -0.0, f64::from(cos)];
                 p.yaw = yaw;
             }
-            let mut snapshot: Vec<Seen> = mobs
-                .iter()
-                .filter(|m| !m.removed)
-                .map(|m| seen(m, &items))
-                .collect();
             // The snapshot by position, kept as the game keeps it.
             let mut grid = SeenGrid::new(snapshot.iter().map(|e| e.bounds));
             let w = mob_world!(&snapshot);
             let mut events = Vec::new();
+            if s.sweep {
+                // Isolate the contact tick from targeting and starting a new attack.
+                let m = &mut mobs[0];
+                m.ai.target = Some(Who::Player);
+                m.extra.flag = true;
+                let mut goals = std::mem::take(&mut m.ai.goals);
+                let mut cx = horizon_client::mobs::goals::Cx {
+                    w: &w,
+                    level: &mut test_level.level(),
+                    events: &mut events,
+                };
+                goals.remove_all(|g| g.name() != "SweepAttack", m, &mut cx);
+                assert!(goals.has("SweepAttack"));
+                goals.tick(m, &mut cx);
+                m.ai.goals = goals;
+                let damage = events.iter().map(player_damage).fold(0.0, |a, b| a + b);
+                let bites = events
+                    .iter()
+                    .filter(|e| matches!(e, MobEvent::LevelEvent { id: 1039, .. }))
+                    .count();
+                let _ = writeln!(
+                    out,
+                    "{t} 0\tdamage {}\tbites {bites}\tcircling {}",
+                    f(damage),
+                    !m.extra.flag
+                );
+                continue;
+            }
             let mut heart_events = Vec::new();
             let mut added = Vec::new();
             for &(tick, i) in &s.hurts {
@@ -1350,7 +1497,9 @@ pub fn main() -> horizon_client::Result<()> {
                     .map_or([0.0; 3], |p| [p.position.x, p.position.y, p.position.z]);
                 mobs[i].damage(&mut test_level.level(), 1.0, Damage::player(at));
                 // Creaking.hurtServer: the heart's reaction, then the sway.
-                if let Some((home, by_player)) = creaking::take_hurt(&mut mobs[i], &w) {
+                if let Some((home, by_player)) =
+                    creaking::take_hurt(&mut mobs[i], w.world, &mut events)
+                {
                     if by_player && let Some((_, h)) = hearts.iter_mut().find(|(at, _)| *at == home)
                     {
                         let mut host = Host {
@@ -1359,6 +1508,12 @@ pub fn main() -> horizon_client::Result<()> {
                             types: &types,
                             created: &mut created,
                             spawning: s.spawning,
+                            players: player.iter().map(|p| (p.position, p.spectator)).collect(),
+                            player_eyes: player
+                                .iter()
+                                .filter(|p| !p.spectator)
+                                .map(|p| p.eye)
+                                .collect(),
                         };
                         creaking_heart::creaking_hurt(
                             h,
@@ -1469,6 +1624,7 @@ pub fn main() -> horizon_client::Result<()> {
                             target,
                             amount,
                             source,
+                            ..
                         } => (Some((target, amount, source)), false),
                         // IronGolem.doHurtTarget: thrown up only if the hit landed.
                         MobEvent::IronGolemHit {
@@ -1622,6 +1778,12 @@ pub fn main() -> horizon_client::Result<()> {
                     types: &types,
                     created: &mut created,
                     spawning: s.spawning,
+                    players: player.iter().map(|p| (p.position, p.spectator)).collect(),
+                    player_eyes: player
+                        .iter()
+                        .filter(|p| !p.spectator)
+                        .map(|p| p.eye)
+                        .collect(),
                 };
                 creaking_heart::server_tick(
                     h,
@@ -1630,6 +1792,7 @@ pub fn main() -> horizon_client::Result<()> {
                     test_level.random(),
                     &mut host,
                     &mut heart_events,
+                    creaking_heart::creaking_active(&w),
                 );
                 added.append(&mut host.added);
             }
@@ -1714,6 +1877,13 @@ pub fn main() -> horizon_client::Result<()> {
                     }
                 }
             }
+            // `ServerEntity.sendChanges` (`ChunkMap.tick`) after the entity
+            // ticks, as production runs it after the creature phase: the
+            // shared invisibility flag follows the effects only now, so a
+            // goal next tick reads the flag as of this sync.
+            for m in &mut mobs {
+                horizon_client::mobs::ai::update_data_before_sync(m);
+            }
             mobs.extend(born);
             mobs.extend(added);
             for e in &heart_events {
@@ -1745,6 +1915,9 @@ pub fn main() -> horizon_client::Result<()> {
                 let _ = writeln!(out, "{t} leads {dropped_leads}");
             }
             for e in &events {
+                if s.name == "heart_hurt" && matches!(e, MobEvent::EntityEvent { event: 66, .. }) {
+                    let _ = writeln!(out, "{t} entity 66");
+                }
                 // Each sound with the `SoundSource` its packet carries: the
                 // name table's for a plain sound, else the one it names.
                 let sound = match e {
@@ -1773,6 +1946,26 @@ pub fn main() -> horizon_client::Result<()> {
                     MobEvent::SourcedSoundId(name, source, _, volume, pitch) => {
                         Some((source.index(), name.clone(), *volume, *pitch))
                     }
+                    // The game's CrossbowLoad handling: the loading-end sound
+                    // when the weapon hand's crossbow took the loaded arrow.
+                    MobEvent::CrossbowLoad {
+                        mob, source, pitch, ..
+                    } => mobs
+                        .iter()
+                        .find(|m| m.id == *mob)
+                        .filter(|m| {
+                            m.extra
+                                .slot_stack(horizon_client::mobs::illager::crossbow_slot(m))
+                                .is_some_and(|s| &*s.item == "minecraft:crossbow")
+                        })
+                        .map(|_| {
+                            (
+                                source.index(),
+                                "minecraft:item.crossbow.loading_end".to_owned(),
+                                1.0,
+                                *pitch,
+                            )
+                        }),
                     _ => None,
                 };
                 if let Some((source, id, volume, pitch)) = sound {

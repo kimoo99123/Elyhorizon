@@ -5,13 +5,14 @@ tools/layers.json's `may_depend` says which: engine on engine; platform on engin
 platform and horizon only, so the Horizon layer builds against the platform's public API and can live in its own
 repository. `tool` crates (dev tools) may use anything and nothing shipped uses them. `crates` gives every crate its
 layer and `allowed` lists today's exceptions. `optional` lists exceptions that hold only while the dependency is
-optional (behind a feature), for the layer and the portable check alike. The check fails on:
+optional (behind a feature that isn't on by default), for the layer and the portable check alike. The check fails on:
 - a workspace crate with no layer;
 - a normal, build or optional dependency on a layer its crate's layer may not use that `allowed` doesn't list,
   and that isn't an optional dependency listed in `optional`;
-- an `optional` entry whose dependency is no longer optional;
+- an `optional` entry whose dependency is no longer optional, or is turned on by a default feature;
 - with --base, an `allowed` or `optional` entry the branch added from a crate that already had a layer on the base;
 - a shipped crate depending on a tool;
+- a dependency in either direction between crates listed together in `independent`;
 - a portable crate depending on a crate of the repository that isn't portable, or on a `forbidden` library;
 - a `portable.pending` crate doing the same beyond the crates its entry lists, listed as portable too, or (with
   --base) gaining an entry its base list lacks.
@@ -137,11 +138,40 @@ def edges(packages):
     return graph
 
 
+def default_dependencies(package):
+    """The optional dependencies the package's `default` feature turns on, by the name the package gives them."""
+    features = package.get("features", {})
+    optional = {dep.get("rename") or dep["name"] for dep in package["dependencies"] if dep.get("optional")}
+    enabled, seen, waiting = set(), set(), ["default"]
+    while waiting:
+        entry = waiting.pop()
+        if entry in seen:
+            continue
+        seen.add(entry)
+        # `name?/feature` only reaches a dependency that something else turns on.
+        if entry.startswith("dep:"):
+            enabled.add(entry.removeprefix("dep:"))
+        elif "/" in entry and "?/" not in entry:
+            name = entry.partition("/")[0]
+            enabled.add(name)
+            if name in optional:
+                # Cargo turns on the feature of that name with it.
+                waiting.append(name)
+        waiting += features.get(entry, ())
+    return enabled
+
+
+def off_by_default(dep, enabled):
+    """Whether the declaration is optional and not among `enabled`, its package's default_dependencies()."""
+    return bool(dep.get("optional")) and (dep.get("rename") or dep["name"]) not in enabled
+
+
 def optional_edges(packages):
-    """The local dependencies, as 'crate -> dependency', that are optional everywhere they are declared (normal and
-    build, every target): one mandatory declaration makes the edge mandatory."""
+    """The local dependencies, as 'crate -> dependency', that are optional, and off by default, everywhere they are
+    declared (normal and build, every target): one other declaration makes the edge mandatory."""
     declared, mandatory = set(), set()
     for package in packages:
+        enabled = default_dependencies(package)
         for dep in package["dependencies"]:
             if dep.get("kind") == "dev":
                 continue
@@ -149,13 +179,13 @@ def optional_edges(packages):
             if local:
                 edge = f"{package['name']} -> {name}"
                 declared.add(edge)
-                if not dep.get("optional"):
+                if not off_by_default(dep, enabled):
                     mandatory.add(edge)
     return declared - mandatory
 
 
 def optional_rows(config):
-    """The edges of `optional`: exceptions that hold only while the dependency stays optional."""
+    """The edges of `optional`: exceptions that hold only while the dependency stays optional and off by default."""
     return {row["edge"] for row in config.get("optional", [])}
 
 
@@ -169,6 +199,30 @@ def crossings(config, graph):
             if layers.get(crate) in may and layers.get(dep) in may and layers[dep] not in may[layers[crate]]:
                 out.append(f"{crate} -> {dep}")
     return out
+
+
+def independent_problems(config, graph):
+    """Problems from `independent` groups: crates listed together may not depend on each other."""
+    layers = config["crates"]
+    problems = []
+    seen = set()
+    for group in config.get("independent", []):
+        crates = group.get("crates", [])
+        reason = group.get("reason", "")
+        group_set = set(crates)
+        for crate in sorted(group_set):
+            if crate not in layers:
+                problems.append(f"{crate}: listed in 'independent' in {CONFIG_PATH}, but has no layer there")
+        for crate in sorted(group_set):
+            for dep in sorted(graph.get(crate, ())):
+                if dep in group_set and dep != crate:
+                    edge = f"{crate} -> {dep}"
+                    if edge in seen:
+                        continue
+                    seen.add(edge)
+                    detail = f" ({reason})" if reason else f" ({DOC}{SECTION.get(layers.get(crate), '')})"
+                    problems.append(f"{edge}: independent crates may not depend on each other{detail}")
+    return problems
 
 
 def check(config, graph, base=None, optional=frozenset(), upstream=None):
@@ -193,14 +247,15 @@ def check(config, graph, base=None, optional=frozenset(), upstream=None):
             if layers.get(dep) == TOOL:
                 problems.append(f"{crate} ({layer}) -> {dep} (tool): shipped code may not depend on a dev tool "
                                 f"({DOC}{SECTION[TOOL]})")
+    problems.extend(independent_problems(config, graph))
     found = set(crossings(config, graph))
     for edge in sorted(found - allowed):
         crate, dep = edge.split(" -> ")
         if edge in recorded_optional:
             if edge not in optional:
                 problems.append(f"{edge}: listed in 'optional' in {CONFIG_PATH}, but the dependency is no longer "
-                                f"optional. Keep it behind its feature, or move the code to the right layer "
-                                f"({DOC}{SECTION[layers[crate]]})")
+                                f"optional, or a default feature turns it on. Keep it behind its feature, or move "
+                                f"the code to the right layer ({DOC}{SECTION[layers[crate]]})")
             continue
         problems.append(f"{edge}: {layers[crate]} may not depend on {layers[dep]}. "
                         f"See {DOC}{SECTION[layers[crate]]}: move the code to the right layer, or offer an "
@@ -254,12 +309,13 @@ def portable(config, packages, base=None):
     for package in packages:
         if package["name"] not in crates and package["name"] not in pending:
             continue
+        enabled = default_dependencies(package)
         for dep in package["dependencies"]:
             if dep.get("kind") == "dev":
                 continue
             local, name = resolve_local(dep)
             edge = f"{package['name']} -> {name}"
-            if dep.get("optional") and edge in optional_baselines:
+            if off_by_default(dep, enabled) and edge in optional_baselines:
                 continue
             if local and name not in crates | pending.get(package["name"], set()):
                 problems.add(f"{edge}: a portable crate depends only on the other portable crates "

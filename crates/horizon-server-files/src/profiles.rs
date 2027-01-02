@@ -71,11 +71,36 @@ impl fmt::Display for NoAnswer {
 /// find_by_name, telling an account that doesn't exist (`Ok(None)`: the endpoint's 404, or 204)
 /// from services that didn't answer (`Err`).
 pub fn look_up_by_name(discovery: &str, name: &str) -> Result<Option<NameAndId>, NoAnswer> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(15))
-        .user_agent(&format!("Horizon/{}", horizon_core::release::VERSION))
-        .build();
-    let get = |url: &str| match agent.get(url).call() {
+    NameLookup::discover(discovery)?.find(name)
+}
+
+/// A single batch of names uses one discovered endpoint.
+pub(crate) struct NameLookup {
+    agent: ureq::Agent,
+    uri: String,
+}
+
+impl NameLookup {
+    pub(crate) fn discover(discovery: &str) -> Result<Self, NoAnswer> {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(15))
+            .user_agent(&format!("Horizon/{}", horizon_core::release::VERSION))
+            .build();
+        let doc = get(&agent, discovery)?
+            .and_then(|d| json::parse(&d, true).ok())
+            .ok_or(NoAnswer::Unreachable)?;
+        let uri = endpoint(&doc, "profiles", "getByName").ok_or(NoAnswer::Unreachable)?;
+        Ok(Self { agent, uri })
+    }
+
+    pub(crate) fn find(&self, name: &str) -> Result<Option<NameAndId>, NoAnswer> {
+        let url = self.uri.replace("{name}", &name.to_lowercase());
+        Ok(get(&self.agent, &url)?.and_then(|answer| found(&answer, name)))
+    }
+}
+
+fn get(agent: &ureq::Agent, url: &str) -> Result<Option<String>, NoAnswer> {
+    match agent.get(url).call() {
         Ok(answer) if answer.status() == 204 => Ok(None),
         Ok(answer) => answer
             .into_string()
@@ -84,14 +109,7 @@ pub fn look_up_by_name(discovery: &str, name: &str) -> Result<Option<NameAndId>,
         Err(ureq::Error::Status(404, _)) => Ok(None),
         Err(ureq::Error::Status(code, _)) => Err(NoAnswer::Status(code)),
         Err(ureq::Error::Transport(_)) => Err(NoAnswer::Unreachable),
-    };
-    let doc = get(discovery)?
-        .and_then(|d| json::parse(&d, true).ok())
-        .ok_or(NoAnswer::Unreachable)?;
-    let url = endpoint(&doc, "profiles", "getByName")
-        .ok_or(NoAnswer::Unreachable)?
-        .replace("{name}", &name.to_lowercase());
-    Ok(get(&url)?.and_then(|answer| found(&answer, name)))
+    }
 }
 
 /// MinecraftServicesProfileRepository.findProfilesByNames' patience: a lookup the services
@@ -140,12 +158,22 @@ pub fn find_by_id(discovery: &str, id: u128) -> Option<NameAndId> {
     found(&answer, &name).filter(|user| user.id == id)
 }
 
+/// The services' public keys, split by what they sign (`ServicesKeySet`):
+/// `profilePropertyKeys` (ServicesKeyType.PROFILE_PROPERTY) verify profile
+/// properties such as `textures`, and `playerCertificateKeys`
+/// (ServicesKeyType.PROFILE_KEY) sign the players' chat keys.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ServicesKeySets {
+    pub profile_property: Vec<RsaPublicKey>,
+    pub player_certificate: Vec<RsaPublicKey>,
+}
+
 /// The services' public keys, from the
 /// discovery document's `authentication` / `getPublicKeys` endpoint. The
 /// profile-key keys (`playerCertificateKeys`, ServicesKeyType.PROFILE_KEY)
 /// sign the players' chat keys; secure chat checks them. The error is the
 /// line vanilla logs, after which it has no keys.
-pub fn fetch_profile_key_keys(discovery: &str) -> Result<Vec<RsaPublicKey>, &'static str> {
+pub fn fetch_services_key_sets(discovery: &str) -> Result<ServicesKeySets, &'static str> {
     const FAILED: &str = "Failed to request Minecraft Services public key";
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(15))
@@ -156,13 +184,19 @@ pub fn fetch_profile_key_keys(discovery: &str) -> Result<Vec<RsaPublicKey>, &'st
         .and_then(|d| json::parse(&d, true).ok())
         .ok_or(FAILED)?;
     let url = endpoint(&doc, "authentication", "getPublicKeys").ok_or(FAILED)?;
-    profile_key_keys(&get(&url).ok_or(FAILED)?)
+    services_key_sets(&get(&url).ok_or(FAILED)?)
+}
+
+/// [`fetch_services_key_sets`]' player-certificate keys, which secure chat
+/// checks profile keys against (the integrated and dedicated servers).
+pub fn fetch_profile_key_keys(discovery: &str) -> Result<Vec<RsaPublicKey>, &'static str> {
+    fetch_services_key_sets(discovery).map(|sets| sets.player_certificate)
 }
 
 /// The key set answer: `{"profilePropertyKeys": [...], "playerCertificateKeys":
 /// [...]}`, each `{"publicKey": base64 X.509}`. One bad key makes the whole
 /// answer malformed (parseList throws).
-pub fn profile_key_keys(answer: &str) -> Result<Vec<RsaPublicKey>, &'static str> {
+pub fn services_key_sets(answer: &str) -> Result<ServicesKeySets, &'static str> {
     use base64::Engine;
     const MALFORMED: &str = "Received malformed Minecraft Services public key data";
     let doc = json::parse(answer, true).map_err(|_| MALFORMED)?;
@@ -187,8 +221,15 @@ pub fn profile_key_keys(answer: &str) -> Result<Vec<RsaPublicKey>, &'static str>
             })
             .collect()
     };
-    list("profilePropertyKeys")?;
-    list("playerCertificateKeys")
+    Ok(ServicesKeySets {
+        profile_property: list("profilePropertyKeys")?,
+        player_certificate: list("playerCertificateKeys")?,
+    })
+}
+
+/// [`services_key_sets`]' player-certificate keys.
+pub fn profile_key_keys(answer: &str) -> Result<Vec<RsaPublicKey>, &'static str> {
+    services_key_sets(answer).map(|sets| sets.player_certificate)
 }
 
 /// The discovery document's URL for a service and endpoint.
@@ -322,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    fn services_key_sets() {
+    fn services_key_sets_split_by_purpose() {
         // The 1024-bit test key of horizon-protocol's RSA tests, base64.
         let key = "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQCrAmB0+SRQqPcm84lbsRF2yo8GXzEAzUFDusT302dO3P+VtBoFJdI2WlScEG7GaFiBs5IXdCD9Mf9cFE/xG6JDEedRzSxrXRgXtq9mhqQ8ldYSQ2EwBeaUW2CTzZUiPOxeiFaCbanS7hsyM2KsHOvqs2WcvEUxmptUDdqBakeY/wIDAQAB";
         let answer = format!(
@@ -331,7 +372,14 @@ mod tests {
         let keys = profile_key_keys(&answer).unwrap();
         assert_eq!(keys.len(), 2);
         assert_eq!(keys[0].size(), 128);
+        // The two sets stay apart: only the property keys may vouch for a
+        // `textures` property, only the certificate keys for a chat key.
+        let sets = services_key_sets(&answer).unwrap();
+        assert_eq!(sets.profile_property.len(), 1);
+        assert_eq!(sets.player_certificate.len(), 2);
+        assert_eq!(sets.profile_property[0].size(), 128);
         assert_eq!(profile_key_keys("{}").unwrap().len(), 0);
+        assert_eq!(services_key_sets("{}").unwrap(), ServicesKeySets::default());
         let bad = r#"{"profilePropertyKeys":[{"publicKey":"AAAA"}],"playerCertificateKeys":[]}"#;
         assert!(profile_key_keys(bad).is_err());
         assert!(profile_key_keys("not json").is_err());

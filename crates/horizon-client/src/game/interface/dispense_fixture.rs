@@ -59,16 +59,45 @@ pub(super) fn record_events(events: &[horizon_world::level::LevelEvent]) {
 }
 
 /// The `S` line for a level event whose sound `LevelEventHandler` plays on the
-/// client (`playLocalSound`), so Horizon plays it unshared and never captures
-/// it: the lava fizz (1501, #7652) and `ComposterBlock.handleFill` (1500,
-/// `data > 0` = success, #9069).
-fn event_sound(line: &str) -> Option<String> {
+/// client, as `VanillaDispenserOracle.eventSound` synthesizes it. `1500`
+/// (`ComposterBlock.handleFill`, `data > 0` = success, #9069) and the lava fizz
+/// (1501, #7652) are played unshared, so they never reach the capture; the
+/// others (1505 bone meal, 1009 extinguish, 2001 block break) are played into
+/// the capture by the handler in `Game::process_level_events`, which then
+/// truncates the capture back so LAN guests hear them only as the level event
+/// (#21103). Without synthesizing them here, a fixture case would lose them.
+/// The dispenser and crafter events (1000 to 1002, 1004, 1018, 1049 to 1051)
+/// need no entry: `dispenser_event` plays those directly into the capture this
+/// fixture drains. `break_sound` is the lookup `play_break_sound` uses for
+/// 2001, answering `None` for air.
+fn event_sound(
+    line: &str,
+    break_sound: &dyn Fn([i32; 3], BlockStateId) -> Option<String>,
+) -> Option<String> {
     let mut parts = line.strip_prefix("L ")?.split(' ');
     let (id, pos, data) = (parts.next()?, parts.next()?, parts.next()?);
     let sound = match id {
-        "1501" => "minecraft:block.lava.extinguish",
-        "1500" if data.parse::<i32>().ok()? > 0 => "minecraft:block.composter.fill_success",
-        "1500" => "minecraft:block.composter.fill",
+        "1501" => "minecraft:block.lava.extinguish".to_owned(),
+        "1500" if data.parse::<i32>().ok()? > 0 => {
+            "minecraft:block.composter.fill_success".to_owned()
+        }
+        "1500" => "minecraft:block.composter.fill".to_owned(),
+        "1505" => "minecraft:item.bone_meal.use".to_owned(),
+        "1009" => match data.parse::<i32>().ok()? {
+            0 => "minecraft:block.fire.extinguish".to_owned(),
+            1 => "minecraft:block.generic.extinguish_fire".to_owned(),
+            _ => return None,
+        },
+        "2001" => {
+            let state = BlockStateId(data.parse::<i32>().ok()? as u32);
+            let mut coords = pos.split(',');
+            let at = [
+                coords.next()?.parse().ok()?,
+                coords.next()?.parse().ok()?,
+                coords.next()?.parse().ok()?,
+            ];
+            break_sound(at, state)?
+        }
         _ => return None,
     };
     Some(format!("S {pos} {sound}"))
@@ -181,6 +210,10 @@ impl Game<'_> {
         // The oracle level has world seed 0 and fresh random sequences.
         self.level.seed = 0;
         self.rand_sequences = Default::default();
+        // The oracle level is built fresh for every case: no earlier case's
+        // teams or entity UUIDs leak into this one's team lookups.
+        self.score.board = Default::default();
+        self.persist.uuids.retain(|_, _| false);
     }
 
     fn dispense_case(&mut self, case: &Value) -> Result<Vec<String>> {
@@ -299,6 +332,24 @@ impl Game<'_> {
                 m.extra.leash = Some(holder);
             }
         }
+        // A teamed target: registered under its UUID name on the case's team
+        // (`Entity.getScoreboardName`/`getTeam`), as the oracle registers it.
+        for (e, t) in case["entities"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .zip(&targets)
+        {
+            let (Some(team), Target::Mob(id)) = (e["team"].as_str(), t) else {
+                continue;
+            };
+            let uuid = [0, 0, 0, *id as i32];
+            self.persist.uuids.insert(*id, uuid);
+            self.score.board.add_team(team);
+            self.score
+                .board
+                .add_to_team(&horizon_client::save::uuid_text(uuid), team);
+        }
         // Creating the targets must not move the stream the dispenser draws from.
         self.world.random.set_seed(seed);
         self.world.block_log = Some(Vec::new());
@@ -322,6 +373,12 @@ impl Game<'_> {
             used = self.fixture_shield_hit(op)?;
         } else if let Some(op) = case.get("special_attack") {
             used = self.fixture_special_attack(op)?;
+        } else if let Some(op) = case.get("spear_stab") {
+            used = self.fixture_spear_stab(op)?;
+        } else if case.get("reach").is_some() {
+            // The guest reach probe runs on the lan side (guest.rs's
+            // fixture test); the game has nothing to do for these cases.
+            used = Vec::new();
         } else if let Some(op) = case.get("wind_burst") {
             let center = [
                 op["center"][0].as_f64().ok_or("wind center x")?,
@@ -489,7 +546,23 @@ impl Game<'_> {
             self.fixture_vehicle_items(i, t, &mut out);
         }
         let log = LOG.with(|log| log.borrow_mut().take()).unwrap_or_default();
-        let event_sounds: Vec<String> = log.iter().filter_map(|l| event_sound(l)).collect();
+        let event_sounds: Vec<String> = log
+            .iter()
+            .filter_map(|l| {
+                event_sound(l, &|at, state| {
+                    // `play_break_sound`'s air guard and sound-type lookup (2001).
+                    if self.res.facts().is_air(state) {
+                        None
+                    } else {
+                        Some(
+                            self.block_sound_type(at, state, None, mod_api::BlockSoundCause::Break)
+                                .break_sound
+                                .to_string(),
+                        )
+                    }
+                })
+            })
+            .collect();
         out.extend(log);
         out.extend(event_sounds);
         for sound in self.audio.capture.take().unwrap_or_default() {
@@ -630,25 +703,65 @@ impl Game<'_> {
         Ok(out)
     }
 
+    fn fixture_stack_and_mode(&mut self, op: &Value) -> Result<Option<ItemStack>> {
+        let stack = parse_stack(op["item"].as_str().unwrap_or("-"))?;
+        self.mode = if op["creative"].as_bool().unwrap_or(false) {
+            GameMode::Creative
+        } else if op["adventure"].as_bool().unwrap_or(false) {
+            GameMode::Adventure
+        } else {
+            GameMode::Survival
+        };
+        self.creative = self.mode == GameMode::Creative;
+        Ok(stack)
+    }
+
+    /// Trace the two server interactions separately. Only the block packet
+    /// provides a hit. The item must cast its own ray from the player's eyes.
+    fn fixture_fluid_packets(&mut self, out: &mut Vec<String>) -> Result<()> {
+        use super::GuestUse;
+        use horizon_client::first_person::Hand;
+        for (phase, packet) in [
+            ("block", GuestUse::OnBlock(Hand::Main)),
+            ("item", GuestUse::Item(Hand::Main)),
+        ] {
+            self.guest_use = Some(packet);
+            let used = self.use_item_as_player();
+            self.guest_use = None;
+            self.forced_hit = None;
+            let handled = used?.is_some();
+            let result = if self.use_failed {
+                "fail"
+            } else if handled {
+                "success"
+            } else {
+                "pass"
+            };
+            if phase == "block" {
+                out.push(format!("block {result} held {}", canon_stack(self.held())));
+            } else {
+                out.push(format!("item {result}"));
+            }
+            if handled {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// A player three blocks south of `pos`, turned to the case's `yaw`,
     /// right-clicks its top face (or the case's `face`) holding
     /// the case's item (`use_item_as_player` on that hit): the statistics,
     /// the held stack and the item it started using, as
     /// `VanillaDispenserOracle.useItem` prints them.
     fn fixture_use_item(&mut self, pos: BlockPos, op: &Value) -> Result<Vec<String>> {
-        let stack = parse_stack(op["item"].as_str().unwrap_or("-"))?;
-        self.mode = if op["creative"].as_bool().unwrap_or(false) {
-            GameMode::Creative
-        } else {
-            GameMode::Survival
-        };
-        self.creative = self.mode == GameMode::Creative;
+        let stack = self.fixture_stack_and_mode(op)?;
         let distance = op["distance"].as_f64().unwrap_or(3.0);
         let mut player = PlayerMotion::new(
             self.motion,
             horizon_core::geometry::Vec3::new(
                 f64::from(pos.x) + 0.5,
-                f64::from(pos.y) + 1.0,
+                f64::from(pos.y) + op["height"].as_f64().unwrap_or(1.0),
                 f64::from(pos.z) + 0.5 + distance,
             ),
         )?;
@@ -704,12 +817,24 @@ impl Game<'_> {
             inside: false,
         });
         self.chat_capture = Some(Vec::new());
-        let used = self.use_item_as_player();
+        let mut out = Vec::new();
+        let used = match op["fluid_dispatch"].as_str() {
+            Some("packets") => self.fixture_fluid_packets(&mut out),
+            Some("click") => self.use_item_as_player().map(|hand| {
+                use horizon_client::first_person::Hand;
+                let accepted = match hand {
+                    Some(Hand::Main) => "main",
+                    Some(Hand::Off) => "off",
+                    None => "none",
+                };
+                out.push(format!("click {accepted}"));
+            }),
+            _ => self.use_item_as_player().map(|_| ()),
+        };
         self.forced_hit = None;
         let messages = self.chat_capture.take().unwrap_or_default();
         used?;
         self.process_level_events()?;
-        let mut out = Vec::new();
         for m in messages {
             let key = m.component()["translate"]
                 .as_str()
@@ -755,13 +880,7 @@ impl Game<'_> {
     /// reaches `Player.interactOn`: whether the click was taken and the held
     /// stack, as `VanillaDispenserOracle.useEntity` prints them.
     fn fixture_use_entity(&mut self, op: &Value, targets: &[Target]) -> Result<Vec<String>> {
-        let stack = parse_stack(op["item"].as_str().unwrap_or("-"))?;
-        self.mode = if op["creative"].as_bool().unwrap_or(false) {
-            GameMode::Creative
-        } else {
-            GameMode::Survival
-        };
-        self.creative = self.mode == GameMode::Creative;
+        let stack = self.fixture_stack_and_mode(op)?;
         let p = &op["player"];
         let at = horizon_core::geometry::Vec3::new(
             p[0].as_f64().unwrap_or(0.0),
@@ -875,13 +994,7 @@ impl Game<'_> {
     /// (the mace's smash, post-attack enchantments, the wear), as
     /// `VanillaDispenserOracle.attack` prints them.
     fn fixture_attack(&mut self, op: &Value, targets: &[Target]) -> Result<Vec<String>> {
-        let stack = parse_stack(op["item"].as_str().unwrap_or("-"))?;
-        self.mode = if op["creative"].as_bool().unwrap_or(false) {
-            GameMode::Creative
-        } else {
-            GameMode::Survival
-        };
-        self.creative = self.mode == GameMode::Creative;
+        let stack = self.fixture_stack_and_mode(op)?;
         let v3 = |v: &Value| {
             horizon_core::geometry::Vec3::new(
                 v[0].as_f64().unwrap_or(0.0),
@@ -905,6 +1018,11 @@ impl Game<'_> {
         }
         let feet = [player.position.x, player.position.y, player.position.z];
         self.player = Some(player);
+        if let Some(team) = op["team"].as_str() {
+            let name = self.acting_player_name().to_owned();
+            self.score.board.add_team(team);
+            self.score.board.add_to_team(&name, team);
+        }
         self.inventory[self.selected] = stack.clone();
         let used_before = stack
             .as_ref()
@@ -920,7 +1038,12 @@ impl Game<'_> {
                     .position(|m| m.id == id)
                     .ok_or("the target is gone")?;
                 let kind = self.mobs[index].kind.id.clone();
-                let bonus = self.smash_damage_bonus(&kind);
+                let origin = Some([
+                    self.mobs[index].position.x,
+                    self.mobs[index].position.y,
+                    self.mobs[index].position.z,
+                ]);
+                let bonus = self.smash_damage_bonus(&kind, origin);
                 let hurt = self.hurt_by_player(index, base + bonus, source);
                 // The hurt sound the mob raised, where it stands.
                 for event in std::mem::take(&mut self.mobs[index].outbox) {
@@ -930,7 +1053,11 @@ impl Game<'_> {
                     }
                 }
                 if hurt {
-                    self.weapon_hit(index);
+                    self.weapon_hit(
+                        index,
+                        None,
+                        super::creatures::damage_type(source.kind, true),
+                    );
                 }
                 (bonus, hurt)
             }
@@ -940,7 +1067,12 @@ impl Game<'_> {
                     .iter()
                     .position(|s| s.id == id)
                     .ok_or("the target is gone")?;
-                let bonus = self.smash_damage_bonus("minecraft:armor_stand");
+                let origin = Some([
+                    self.armor_stands[index].position.x,
+                    self.armor_stands[index].position.y,
+                    self.armor_stands[index].position.z,
+                ]);
+                let bonus = self.smash_damage_bonus("minecraft:armor_stand", origin);
                 (bonus, self.hit_armor_stand(index, |_, _, _| {}))
             }
             _ => return Err("an attack case has a living target or armor stand".into()),
@@ -1082,6 +1214,7 @@ impl Game<'_> {
                         ticks: 0,
                         playing: false,
                         loaded_clock: false,
+                        playlist_slot: None,
                     }),
                 );
             }
@@ -1109,7 +1242,7 @@ impl Game<'_> {
             return;
         };
         let chunk = Arc::make_mut(chunk);
-        let saved = Arc::make_mut(chunk.saved.get_or_insert_with(Default::default));
+        let saved = Arc::make_mut(chunk.saved.get_or_insert_default());
         let at = |t: &Tag| {
             t.get("x") == Some(&Tag::Int(p.0))
                 && t.get("y") == Some(&Tag::Int(p.1))
@@ -1176,13 +1309,7 @@ impl Game<'_> {
     /// statistics and the held stack, as `VanillaDispenserOracle.mine` prints
     /// them.
     fn fixture_mine(&mut self, pos: BlockPos, op: &Value) -> Result<Vec<String>> {
-        let stack = parse_stack(op["item"].as_str().unwrap_or("-"))?;
-        self.mode = if op["creative"].as_bool().unwrap_or(false) {
-            GameMode::Creative
-        } else {
-            GameMode::Survival
-        };
-        self.creative = self.mode == GameMode::Creative;
+        let stack = self.fixture_stack_and_mode(op)?;
         self.player = Some(PlayerMotion::new(
             self.motion,
             horizon_core::geometry::Vec3::new(
@@ -1503,7 +1630,18 @@ impl Game<'_> {
         };
         for m in self.mobs.iter().filter(|m| !old_mobs.contains(&m.id)) {
             let (p, v) = (m.position, m.velocity);
-            out.push(line(&m.kind.id, [p.x, p.y, p.z], [v.x, v.y, v.z], ""));
+            // VillagerDataHolder: the villager type a spawn egg's
+            // `minecraft:villager/variant` sets.
+            let extra = if matches!(m.species(), Species::Villager | Species::ZombieVillager) {
+                let types = &horizon_client::mobs::render::VILLAGER_TYPES;
+                format!(
+                    "type=minecraft:{}",
+                    types[m.extra.variant as usize % types.len()]
+                )
+            } else {
+                String::new()
+            };
+            out.push(line(&m.kind.id, [p.x, p.y, p.z], [v.x, v.y, v.z], &extra));
         }
         if let Some(d) = self.dragon.as_ref() {
             let p = d.position;
@@ -1544,6 +1682,7 @@ impl Game<'_> {
                 } => "minecraft:spectral_arrow",
                 ProjectileKind::Arrow { .. } => "minecraft:arrow",
                 ProjectileKind::Snowball => "minecraft:snowball",
+                ProjectileKind::IceBall => "minecraft:ice_ball",
                 ProjectileKind::Egg => "minecraft:egg",
                 ProjectileKind::SmallFireball => "minecraft:small_fireball",
                 ProjectileKind::WindCharge => "minecraft:wind_charge",
@@ -1664,6 +1803,51 @@ mod tests {
         assert_eq!(
             changed_positions(vec![(1, 2, 3)], [(0, 64, 0), (1, 2, 3)]),
             vec![(0, 64, 0), (1, 2, 3)]
+        );
+    }
+
+    #[test]
+    fn event_sound_synthesizes_the_handler_sounds_the_capture_no_longer_holds() {
+        // State 1 stands in for a solid block, state 0 for air.
+        let break_sound: fn([i32; 3], BlockStateId) -> Option<String> =
+            |_at, state| (state.0 == 1).then(|| "minecraft:block.stone.break".to_owned());
+        let no_sound: fn([i32; 3], BlockStateId) -> Option<String> = |_, _| None;
+        assert_eq!(
+            event_sound("L 1505 1,64,1 15", &break_sound).as_deref(),
+            Some("S 1,64,1 minecraft:item.bone_meal.use")
+        );
+        assert_eq!(
+            event_sound("L 2001 1,64,1 1", &break_sound).as_deref(),
+            Some("S 1,64,1 minecraft:block.stone.break")
+        );
+        assert_eq!(
+            event_sound("L 2001 1,64,1 0", &break_sound),
+            None,
+            "air has no break sound"
+        );
+        assert_eq!(
+            event_sound("L 1009 1,64,1 0", &no_sound).as_deref(),
+            Some("S 1,64,1 minecraft:block.fire.extinguish")
+        );
+        assert_eq!(
+            event_sound("L 1009 1,64,1 1", &no_sound).as_deref(),
+            Some("S 1,64,1 minecraft:block.generic.extinguish_fire")
+        );
+        assert_eq!(event_sound("L 1009 1,64,1 2", &no_sound), None);
+        // The dispenser events are played into the capture, not synthesized.
+        assert_eq!(event_sound("L 1000 1,64,1 0", &no_sound), None);
+        // The unshared sounds stay synthesized as before.
+        assert_eq!(
+            event_sound("L 1501 1,64,1 0", &no_sound).as_deref(),
+            Some("S 1,64,1 minecraft:block.lava.extinguish")
+        );
+        assert_eq!(
+            event_sound("L 1500 1,64,1 1", &no_sound).as_deref(),
+            Some("S 1,64,1 minecraft:block.composter.fill_success")
+        );
+        assert_eq!(
+            event_sound("L 1500 1,64,1 0", &no_sound).as_deref(),
+            Some("S 1,64,1 minecraft:block.composter.fill")
         );
     }
 }

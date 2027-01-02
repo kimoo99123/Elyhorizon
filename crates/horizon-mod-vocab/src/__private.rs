@@ -2,8 +2,30 @@
 //! game fills for its hooks (`built`) and what it reads of handles and the API's own types
 //! (`game`). None of it is part of the API a mod is written against.
 use crate::*;
+use horizon_core::provenance::StackId;
 #[path = "__private/registry_installation.rs"]
 mod registry_installation;
+
+/// Read the engine's in-memory item provenance.
+pub fn item_stack_origin(stack: &ItemStack) -> StackId {
+    stack.origin()
+}
+
+/// Carry engine provenance into a native item value.
+pub fn set_item_stack_origin(stack: &mut ItemStack, origin: StackId) {
+    stack.set_origin(origin);
+}
+
+/// Read contained provenance in the engine's item walk order.
+pub fn item_stack_nested(stack: &ItemStack) -> &[StackId] {
+    stack.nested()
+}
+
+/// Carry contained identities and the host's current quarantine flag.
+pub fn set_item_stack_provenance(stack: &mut ItemStack, nested: Vec<StackId>, flagged: bool) {
+    stack.set_nested(nested);
+    stack.set_flagged(flagged);
+}
 
 /// Native libraries' launcher-to-game registration contract, not a mod-facing API.
 /// The launcher generates manifest rows independently of hook factories. The game checks
@@ -68,11 +90,27 @@ pub fn mod_index_on(index: usize) -> bool {
     crate::mod_index_on(index)
 }
 
+/// Whether the installed mod `id` is switched on.
+// hidden: a game-side helper, not part of the mod surface
+#[doc(hidden)]
+pub fn mod_enabled(id: &str) -> bool {
+    crate::runtime::mod_enabled(id)
+}
+
+/// How many times a mod has been switched on or off.
+pub fn mods_switched() -> u64 {
+    crate::runtime::mods_switched()
+}
+
 /// Marks the thread as inside mod `id`'s `call` until the guard drops, as a hook's dispatch does,
 /// so a panic in it names both.
 pub fn enter(id: &'static str, call: &'static str) -> crate::content::crash::ModGuard {
     crate::mark_mod(id, call)
 }
+
+/// Query whether any enabled provider (mod or built-in) offers block capability `key` at
+/// `(pos, side)` on read-only view `level`, without constructing a handler or loading chunks.
+pub use crate::parts::has_block_capability;
 
 /// Install the process-wide ordered list of mods.
 pub fn install(mods: Mods) {
@@ -80,8 +118,77 @@ pub fn install(mods: Mods) {
 }
 
 /// Whether an installed mod subscribes to `hook`.
+#[inline]
 pub fn listened(hook: HookId) -> bool {
     crate::listened(hook)
+}
+
+/// Resolve only subscribers to attachment changes. Manifest namespaces are fixed
+/// for an installation, while the player can still disable an individual mod.
+#[inline]
+pub fn attachment_listener(namespace: &str) -> Option<&'static str> {
+    let hook = HookId::AttachmentChanged;
+    if !listened(hook) {
+        return None;
+    }
+    let installed = crate::runtime::installed()?;
+    let owners = installed.attachment_owners.get_or_init(|| {
+        let packages = LoadedMods::new();
+        let mut owners = std::collections::HashMap::new();
+        for index in installed.subscribers.indices(hook as usize) {
+            let id = installed.mods[index].id;
+            owners.insert(id.to_owned(), index);
+            if let Some(package) = packages.get(id) {
+                for namespace in package.namespaces() {
+                    owners.insert(namespace.to_owned(), index);
+                }
+            }
+        }
+        owners
+    });
+    let index = *owners.get(namespace)?;
+    mod_index_on(index).then_some(installed.mods[index].id)
+}
+
+/// Whether the named mod registered this hook, for manifest checks at load.
+pub fn subscribes_to(id: &str, hook: HookId) -> bool {
+    crate::mods().iter().any(|entry| {
+        entry.id == id
+            && crate::parts::heard(entry.hooks.subscribed()).any(|h| h as usize == hook as usize)
+    })
+}
+
+/// Whether the client needs to encode this play packet for a body listener.
+pub fn client_packet_body_listened(id: &Identifier) -> bool {
+    crate::runtime::client_packet_body_listened(id)
+}
+
+#[doc(hidden)]
+pub fn client_packet_body_selections() -> Vec<(&'static str, &'static str)> {
+    crate::runtime::client_packet_body_selections()
+}
+
+/// Whether any installed `serverbound_packet_body` listener selects `packet`.
+pub fn serverbound_packet_body_listened(packet: &ClientPacket) -> bool {
+    crate::runtime::serverbound_packet_body_listened(packet)
+}
+
+/// Whether any `serverbound_packet_body` listener hears every packet, and otherwise the packet
+/// type ids the listeners select. Not part of the mod surface.
+pub fn serverbound_packet_body_filters() -> (bool, Vec<&'static str>) {
+    crate::runtime::serverbound_packet_body_filters()
+}
+
+#[doc(hidden)]
+pub fn serverbound_packet_body_selections() -> Vec<(&'static str, &'static str)> {
+    crate::runtime::serverbound_packet_body_selections()
+}
+
+/// Record the native functions the installed mixin copies patched, at startup, so the
+/// hooks they inject into are dispatched as listened ones are. Each call adds to the earlier ones.
+#[doc(hidden)]
+pub fn note_patched(targets: &[&str]) {
+    crate::runtime::note_patched(targets.iter().copied());
 }
 
 /// The ids of the installed mods that subscribe to `hook`, in dispatch order: what the game names
@@ -99,24 +206,46 @@ pub fn enabled_listened(hook: HookId) -> bool {
 /// entity type `kind`, so a family's walk can resolve its rows' slots once per
 /// pass instead of naming each row's type.
 pub fn entity_part_hooked(hook: HookId, name: &'static str, kind: &str) -> bool {
-    crate::parts::parts(hook, name)
-        .for_hook(hook)
-        .is_some_and(|table| !table.entity(|| Some(kind)).is_empty())
+    crate::runtime::patched(hook)
+        || crate::parts::parts(hook, name)
+            .for_hook(hook)
+            .is_some_and(|table| !table.entity(|| Some(kind)).is_empty())
 }
 
-/// Whether a block entity type has opted into the scene-only ticker.
+/// Whether any enabled part subscribed to the scoped block-entity hook `hook`
+/// is attached to block entity type `kind`.
+pub fn block_entity_part_hooked(hook: HookId, name: &'static str, kind: &str) -> bool {
+    if crate::runtime::patched(hook) {
+        return true;
+    }
+    if !crate::parts::has_part_hook(hook) {
+        return false;
+    }
+    crate::parts::parts(hook, name)
+        .for_hook(hook)
+        .is_some_and(|table| {
+            table
+                .block_entity_kind(|| Some(kind))
+                .iter()
+                .any(|part| crate::mod_index_on(part.mod_index))
+        })
+}
+
+/// Whether a block entity type has opted into the scene-only ticker, or a mixin patched it.
 pub fn scene_block_entity_ticker(kind: &str) -> Option<BlockEntityTypeKey> {
     let hook = HookId::BlockEntitySceneTick;
-    if !crate::parts::has_part_hook(hook) {
-        return None;
-    }
-    let parts = crate::parts::parts(hook, "block_entity_scene_tick");
-    if parts
-        .for_hook(hook)?
-        .block_entity_kind(|| Some(kind))
-        .is_empty()
-    {
-        return None;
+    if !crate::runtime::patched(hook) {
+        if !crate::parts::has_part_hook(hook) {
+            return None;
+        }
+        let parts = crate::parts::parts(hook, "block_entity_scene_tick");
+        if parts
+            .for_hook(hook)?
+            .block_entity_kind(|| Some(kind))
+            .is_empty()
+        {
+            return None;
+        }
     }
     crate::content::registry_keys::block_entity_type_key(kind)
 }
@@ -166,6 +295,25 @@ pub fn client_requirement(id: &str) -> Option<String> {
     Some(format!("sends the required payload {channel} to clients"))
 }
 
+/// The first required payload channel the installed code mod `id` declares in any direction,
+/// with what it does, as the end of a sentence about the mod. The engine refuses a
+/// `side = "both_optional"` mod that has one: without the other half its required traffic fails.
+pub fn required_payload(id: &str) -> Option<String> {
+    let installed = crate::parts::installed()?;
+    let (channel, direction) = installed.keys.payloads.as_ref()?.any_required(id)?;
+    Some(match direction {
+        crate::PayloadDirection::ToClient => {
+            format!("sends the required payload {channel} to clients")
+        }
+        crate::PayloadDirection::ToServer => {
+            format!("sends the required payload {channel} to servers")
+        }
+        crate::PayloadDirection::Bidirectional => {
+            format!("sends the required payload {channel} in both directions")
+        }
+    })
+}
+
 /// Which mod registered each entry of the last `register_commands` or `register_node_commands`
 /// dispatch, by index, and cleared. Not part of the mod surface.
 pub fn take_usage_owners() -> Vec<&'static str> {
@@ -189,20 +337,18 @@ pub fn command_argument_types() -> Vec<(String, std::sync::Arc<dyn crate::Comman
 
 /// The selector tokens mods registered at startup, by name, for the game's command
 /// registries. Not part of the mod surface.
-pub fn entity_selector_types() -> impl Iterator<Item = (&'static str, &'static crate::SelectorBase)>
-{
-    crate::parts::installed_entity_selectors()
-        .iter()
-        .map(|info| (info.name.as_ref(), &info.base))
+pub fn entity_selector_types() -> impl Iterator<Item = (String, crate::SelectorBase)> {
+    let selectors = crate::parts::installed_entity_selectors();
+    (0..selectors.len()).map(move |i| (selectors[i].name.to_string(), selectors[i].base.clone()))
 }
 
-/// Resolve an installed selector's handler by reference, without allocating or cloning a resource.
-pub fn entity_selector_type(name: &str) -> Option<&'static dyn crate::EntitySelectorType> {
+/// Resolve an installed selector's handler, retaining it during dispatch.
+pub fn entity_selector_type(name: &str) -> Option<std::sync::Arc<dyn crate::EntitySelectorType>> {
     let selectors = crate::parts::installed_entity_selectors();
     selectors
         .binary_search_by(|info| info.name.as_ref().cmp(name))
         .ok()
-        .map(|index| selectors[index].selector.as_ref())
+        .map(|index| selectors[index].selector.clone())
 }
 
 /// The startup package inventory at an owning engine load boundary.
@@ -389,6 +535,11 @@ pub mod built {
     pub fn instance_group_ref(generation: u64, slot: u32) -> crate::InstanceGroupRef {
         crate::InstanceGroupRef::from_parts(generation, slot).expect("published group generation")
     }
+    /// Wrap a slot in the retained prepared world text store.
+    pub fn prepared_world_text_ref(generation: u64, slot: u32) -> crate::PreparedWorldTextRef {
+        crate::PreparedWorldTextRef::from_parts(generation, slot)
+            .expect("published prepared world text generation")
+    }
     /// Wrap a slot in the model store's published generation.
     pub fn model_ref(generation: u64, slot: u32) -> crate::ModelRef {
         crate::ModelRef(generation, slot)
@@ -397,6 +548,10 @@ pub mod built {
     pub fn render_pipeline_ref(generation: u64, slot: u32) -> crate::RenderPipelineRef {
         crate::RenderPipelineRef::from_parts(generation, slot)
             .expect("published pipeline generation")
+    }
+    /// Wrap a memoized entity render type handle.
+    pub fn render_type_ref(id: u64) -> crate::RenderTypeRef {
+        crate::RenderTypeRef::from_id(id).expect("published render type handle")
     }
 }
 
@@ -427,6 +582,32 @@ pub mod game {
         }
     }
 
+    /// Apply a menu listener's replacement to storage, not through player slot rules.
+    pub fn replace_menu_storage(
+        host: &mut dyn ServerHost,
+        tx: &Transaction,
+        player: PlayerRef,
+        place: MenuSlotPlace,
+        stack: Option<&ItemStack>,
+    ) -> bool {
+        let Some((handler, slot)) = place.handler(host, player) else {
+            return false;
+        };
+        if slot >= handler.size(host) {
+            return false;
+        }
+        if let Some(current) = handler.resource(host, slot) {
+            let have = handler.amount(host, slot);
+            if handler.extract(host, tx, slot, &current, have) != have {
+                return false;
+            }
+        }
+        stack.is_none_or(|stack| {
+            let want = stack.count();
+            handler.insert(host, tx, slot, &ItemResource::of(stack), want) == want
+        })
+    }
+
     /// A block entity handle the game names.
     pub fn block_entity_ref(
         level: LevelRef,
@@ -446,6 +627,10 @@ pub mod game {
     /// A boss bar handle the game names.
     pub fn boss_bar_ref(epoch: WorldEpoch, uuid: u128) -> BossBarRef {
         BossBarRef { epoch, uuid }
+    }
+    /// An objective handle the game names.
+    pub fn objective_ref(epoch: WorldEpoch, instance: u64) -> ObjectiveRef {
+        ObjectiveRef { epoch, instance }
     }
     /// A team handle the game names.
     pub fn team_ref(epoch: WorldEpoch, name: String) -> TeamRef {
@@ -529,6 +714,17 @@ pub mod game {
         }
     }
 
+    #[non_exhaustive]
+    pub struct RenderTypeRefFields {
+        pub id: u64,
+    }
+    impl Fields for RenderTypeRef {
+        type Fields<'a> = RenderTypeRefFields;
+        fn fields(&self) -> RenderTypeRefFields {
+            RenderTypeRefFields { id: self.0 }
+        }
+    }
+
     pub struct BlockEntityRefFields {
         pub level: LevelRef,
         pub position: [i32; 3],
@@ -565,6 +761,21 @@ pub mod game {
             BossBarRefFields {
                 epoch: self.epoch,
                 uuid: self.uuid,
+            }
+        }
+    }
+
+    #[non_exhaustive]
+    pub struct ObjectiveRefFields {
+        pub epoch: WorldEpoch,
+        pub instance: u64,
+    }
+    impl Fields for ObjectiveRef {
+        type Fields<'a> = ObjectiveRefFields;
+        fn fields(&self) -> ObjectiveRefFields {
+            ObjectiveRefFields {
+                epoch: self.epoch,
+                instance: self.instance,
             }
         }
     }
@@ -711,7 +922,6 @@ pub mod game {
 
     pub trait ClientReloadListenersOrder {
         fn new() -> Self;
-        #[allow(clippy::type_complexity)]
         fn finish(
             self,
         ) -> Result<

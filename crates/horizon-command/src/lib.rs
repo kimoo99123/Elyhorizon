@@ -22,12 +22,13 @@ pub mod tree_extra;
 pub mod tree_misc;
 pub mod tree_scoreboard;
 pub mod tree_world;
+mod uri;
 pub mod vanilla;
 mod vanilla_order;
 
 pub use args::{
     Arg, ArgType, CustomArgument, CustomArgumentKind, CustomCompletionAction, CustomSuggestion,
-    Registries, modify_custom_completions,
+    Registries, RegistryIds, modify_custom_completions,
 };
 use horizon_client_core::text::Text;
 
@@ -128,35 +129,9 @@ impl CommandError {
 }
 pub type CmdResult<T> = Result<T, CommandError>;
 
-/// `cursor` moved back to the start of the character it falls in, and kept inside `input`.
-fn char_floor(input: &str, cursor: usize) -> usize {
-    let mut end = cursor.min(input.len());
-    while !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    end
-}
-
-/// A byte `cursor` into `input` as a Java `String` index: the UTF-16 units before it, which
-/// is how Brigadier counts the positions it reports.
-pub fn java_index(input: &str, cursor: usize) -> usize {
-    input[..char_floor(input, cursor)].encode_utf16().count()
-}
-
-/// The byte where the context of an error at `cursor` starts: ten Java chars (UTF-16 units)
-/// back, as Brigadier's `substring(Math.max(0, cursor - 10), cursor)`. Where that falls inside
-/// a surrogate pair, the half character is left out instead of shown broken.
-pub fn context_start(input: &str, cursor: usize) -> usize {
-    let target = java_index(input, cursor).saturating_sub(10);
-    let mut units = 0;
-    for (i, c) in input.char_indices() {
-        if units >= target {
-            return i;
-        }
-        units += c.len_utf16();
-    }
-    input.len()
-}
+mod cursor;
+use cursor::char_floor;
+pub use cursor::{context_start, java_index};
 
 /// Brigadier StringReader over a command line (byte cursor on char boundaries).
 #[derive(Clone, Debug)]
@@ -198,7 +173,7 @@ impl<'a> Reader<'a> {
                     self.cursor += c.len_utf8();
                 }
             }
-            None => self.cursor += 1,
+            None => {}
         }
     }
     #[inline]
@@ -214,7 +189,8 @@ impl<'a> Reader<'a> {
                 c
             }
             None => {
-                self.cursor += 1;
+                // Nothing to read: the cursor stays at the end, on a char
+                // boundary, so `remaining` and `read_token` still work.
                 '\0'
             }
         }
@@ -304,6 +280,9 @@ impl<'a> Reader<'a> {
     }
     pub fn read_int(&mut self) -> CmdResult<i32> {
         self.number("int")
+    }
+    pub fn read_long(&mut self) -> CmdResult<i64> {
+        self.number("long")
     }
     pub fn read_double(&mut self) -> CmdResult<f64> {
         self.number("double")
@@ -441,6 +420,12 @@ pub enum Suggests {
     /// SuggestionProviders.ASK_SERVER: the server completes the node
     /// (ClientSuggestionProvider.customSuggestion); nothing locally.
     AskServer,
+    /// Like `AskServer`, but for a node the client itself switched to
+    /// asking the server (`from_packet`'s registry arguments): the node's
+    /// local completions stay as the fallback the server's reply merges
+    /// into. A node the server itself marked `ask_server` keeps plain
+    /// `AskServer`, so names the server hides or filters stay hidden.
+    AskServerLocal,
     /// TagCommand: the tags of the parsed `targets` (`getTags`), which only
     /// the server can resolve; the answer comes as the server's reply.
     EntityTags,
@@ -892,7 +877,10 @@ impl Suggests {
             Suggests::Whitelisted => {
                 builder.suggest_matching(reg.whitelisted.iter().map(String::as_str))
             }
-            Suggests::Nothing | Suggests::AskServer | Suggests::EntityTags => {}
+            Suggests::Nothing
+            | Suggests::AskServer
+            | Suggests::AskServerLocal
+            | Suggests::EntityTags => {}
         }
     }
 }
@@ -1080,23 +1068,26 @@ impl Dispatcher {
         for action in ["start", "stop"] {
             let action_node = d.literal(command, action);
             d.executes(action_node, PROFILER_COMMAND);
-            for side in ["client", "server"] {
-                let side = d.literal(action_node, side);
-                d.executes(side, PROFILER_COMMAND);
-                if action == "start" {
+            let client = d.literal(action_node, "client");
+            let server = d.literal(action_node, "server");
+            d.executes(client, PROFILER_COMMAND);
+            d.executes(server, PROFILER_COMMAND);
+            if action == "start" {
+                for parent in [action_node, client, server] {
                     for gpu in PROFILER_GPU {
-                        let gpu = d.literal(side, gpu);
+                        let gpu = d.literal(parent, gpu);
                         d.executes(gpu, PROFILER_COMMAND);
                     }
-                }
-            }
-            if action == "start" {
-                for gpu in PROFILER_GPU {
-                    let gpu = d.literal(action_node, gpu);
-                    d.executes(gpu, PROFILER_COMMAND);
+                    let detail = d.literal(parent, "detailed");
+                    d.executes(detail, PROFILER_COMMAND);
+                    let seconds =
+                        d.argument(detail, "seconds", ArgType::Integer { min: 1, max: 60 });
+                    d.executes(seconds, PROFILER_COMMAND);
                 }
             }
         }
+        let compare = d.literal(command, "compare");
+        d.executes(compare, PROFILER_COMMAND);
         let status = d.literal(command, "status");
         d.executes(status, PROFILER_COMMAND);
         for action in ["open", "share"] {
@@ -1409,7 +1400,10 @@ impl Dispatcher {
             }
             // EntityTags is a server-side provider; only a received
             // AskServer node can send a request from the client tree.
-            ask |= matches!(self.nodes[child].suggests, Some(Suggests::AskServer));
+            ask |= matches!(
+                self.nodes[child].suggests,
+                Some(Suggests::AskServer | Suggests::AskServerLocal)
+            );
             let mut builder = SuggestionsBuilder::new(truncated, start);
             match &self.nodes[child].kind {
                 NodeKind::Literal(l) => {
@@ -1418,7 +1412,26 @@ impl Dispatcher {
                     }
                 }
                 NodeKind::Argument { ty, name } => match &self.nodes[child].suggests {
-                    Some(provider) => provider.suggest(&mut builder, reg, &parse.context),
+                    Some(provider) => {
+                        provider.suggest(&mut builder, reg, &parse.context);
+                        // An ask-server registry argument still completes
+                        // locally: its own candidates (vanilla entries, the
+                        // mirrored synced registry) stay as the fallback when
+                        // the server's reply is empty or never arrives.
+                        if matches!(provider, Suggests::AskServerLocal)
+                            && matches!(
+                                ty,
+                                ArgType::Res(_)
+                                    | ArgType::ResKey(_)
+                                    | ArgType::ResOrTag(_)
+                                    | ArgType::ResOrTagKey(_)
+                                    | ArgType::ResourceOrId(_)
+                                    | ArgType::ServerLootTable
+                            )
+                        {
+                            ty.suggest(&mut builder, reg, context, name);
+                        }
+                    }
                     None => ty.suggest(&mut builder, reg, context, name),
                 },
                 NodeKind::Root => {}
@@ -1432,12 +1445,12 @@ impl Dispatcher {
     /// node of a chain of single children and prefixes each level's text on the way back; this
     /// walks the chain in a loop and joins the parts once, and stops after
     /// [`MAX_USAGE_CHAIN`] nodes with "...".
-    fn smart_usage_of(&self, node: usize, optional: bool, deep: bool, level: u8) -> Option<String> {
+    fn smart_usage_of(&self, mut node: usize, mut optional: bool, level: u8) -> Option<String> {
         if self.nodes[node].permission > level {
             return None;
         }
         let mut parts: Vec<String> = Vec::new();
-        let (mut node, mut optional, mut deep) = (node, optional, deep);
+        let mut deep = false;
         loop {
             if parts.len() >= MAX_USAGE_CHAIN {
                 parts.push("...".to_owned());
@@ -1481,35 +1494,22 @@ impl Dispatcher {
                 continue;
             }
             if children.len() > 1 {
-                // Each child's usage here is deep: its own text only, no further recursion.
-                let mut child_usage: Vec<String> = Vec::new();
-                for &c in &children {
-                    if let Some(u) = self.smart_usage_of(c, child_optional, true, level)
-                        && !child_usage.contains(&u)
-                    {
-                        child_usage.push(u);
-                    }
-                }
-                if child_usage.len() == 1 {
-                    let usage = &child_usage[0];
-                    parts.push(format!(
-                        "{this} {}",
-                        if child_optional {
-                            format!("[{usage}]")
-                        } else {
-                            usage.clone()
-                        }
-                    ));
-                    break;
-                }
-                if child_usage.len() > 1 {
-                    let alternatives: Vec<String> = children
-                        .iter()
-                        .map(|&c| self.nodes[c].usage_text())
-                        .collect();
+                let alternatives: Vec<_> = children
+                    .iter()
+                    .map(|&c| self.nodes[c].usage_text())
+                    .collect();
+                let first = &alternatives[0];
+                if alternatives.iter().all(|text| text == first) {
+                    // Brigadier brackets both the optional child and its single choice.
+                    parts.push(if child_optional {
+                        format!("{this} [[{first}]]")
+                    } else {
+                        format!("{this} {first}")
+                    });
+                } else {
                     parts.push(format!("{this} {open}{}{close}", alternatives.join("|")));
-                    break;
                 }
+                break;
             }
             parts.push(this);
             break;
@@ -1522,10 +1522,7 @@ impl Dispatcher {
         self.nodes[node]
             .children
             .iter()
-            .filter_map(|&c| {
-                self.smart_usage_of(c, optional, false, level)
-                    .map(|u| (c, u))
-            })
+            .filter_map(|&c| self.smart_usage_of(c, optional, level).map(|u| (c, u)))
             .collect()
     }
 }

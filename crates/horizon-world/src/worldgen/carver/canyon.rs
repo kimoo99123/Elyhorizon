@@ -70,6 +70,24 @@ impl CanyonCarver {
         origin: ChunkPos,
         output: &mut O,
     ) -> Result<bool, CarverError<O::Error>> {
+        let mut route = Direct {
+            target,
+            output,
+            budget: CELL_BUDGET,
+        };
+        let bounds = [route.output.min_y(), route.output.max_y()];
+        self.walk(context, random, origin, bounds, &mut route)?;
+        Ok(true)
+    }
+    /// [`Self::carve`] for an output that takes `min_y..=max_y`.
+    pub(super) fn walk<W: Route>(
+        &self,
+        context: WorldGenerationContext,
+        random: &mut impl RandomSource,
+        origin: ChunkPos,
+        [min_y, max_y]: [i32; 2],
+        route: &mut W,
+    ) -> Result<(), CarverError<W::Error>> {
         let mut x = f64::from(
             origin
                 .x
@@ -90,8 +108,8 @@ impl CanyonCarver {
         let end = (112f32 * self.shape.distance_factor.sample(random)) as i32;
         let mut local = LegacyRandom::new(random.next_long());
         if !(1..=4064).contains(&context.height)
-            || output.min_y() < context.min_y
-            || i64::from(output.max_y()) > i64::from(context.min_y) + i64::from(context.height)
+            || min_y < context.min_y
+            || i64::from(max_y) > i64::from(context.min_y) + i64::from(context.height)
         {
             return Err(CarverError::InvalidBounds);
         }
@@ -116,7 +134,7 @@ impl CanyonCarver {
             *slot = factor * factor;
         }
         let (mut yaw_change, mut pitch_change) = (0f32, 0f32);
-        let mut budget = 1 << 24;
+        route.enter(thickness);
         for step in 0..end {
             let mut horizontal = 1.5
                 + f64::from(
@@ -129,11 +147,11 @@ impl CanyonCarver {
                 + self.shape.vertical_radius_center_factor * center;
             vertical = (f64::from(multiplier) * vertical)
                 * f64::from(local.next_float() * (1. - 0.75) + 0.75);
-            let cos_pitch = cos(f64::from(pitch));
-            let sin_pitch = sin(f64::from(pitch));
-            x += f64::from(cos(f64::from(yaw)) * cos_pitch);
+            let (sin_pitch, cos_pitch) = sin_cos(f64::from(pitch));
+            let (sin_yaw, cos_yaw) = sin_cos(f64::from(yaw));
+            x += f64::from(cos_yaw * cos_pitch);
             y += f64::from(sin_pitch);
-            z += f64::from(sin(f64::from(yaw)) * cos_pitch);
+            z += f64::from(sin_yaw * cos_pitch);
             pitch *= 0.7;
             pitch += pitch_change * 0.05;
             yaw += yaw_change * 0.05;
@@ -144,23 +162,21 @@ impl CanyonCarver {
             if local.next_int_bound(4)? == 0 {
                 continue;
             }
-            if !can_reach(target, x, z, step, end, thickness) {
-                return Ok(true);
+            if !route.reaches(x, z, end.wrapping_sub(step), thickness) {
+                break;
             }
-            carve_ellipsoid_with_budget(
-                target,
+            route.ellipsoid(
                 [x, y, z],
                 horizontal,
                 vertical,
-                output,
-                |[nx, ny, nz], by| {
-                    let factor = width[by.wrapping_sub(context.min_y).wrapping_sub(1) as usize];
-                    (nx * nx + nz * nz) * f64::from(factor) + ny * ny / 6. >= 1.
+                Shape::Canyon {
+                    width,
+                    min_y: context.min_y,
                 },
-                &mut budget,
             )?;
         }
-        Ok(true)
+        route.leave();
+        Ok(())
     }
 }
 fn scalar(object: &Object, name: &'static str) -> Result<f32, DecodeError> {

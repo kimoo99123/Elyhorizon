@@ -7,7 +7,7 @@ use horizon_client::{
     hud::{HudBatch, rgba},
     mesher::Vertex,
     particles::ParticleType,
-    pvp::{ChatOptions, Colour, CrosshairCache, Frame},
+    pvp::{ChatOptions, Colour, CrosshairCache, Frame, Pvp},
     pvp_hud::{self, Combo, Durability, Icon, Key, Line, Widget},
     text::Text,
 };
@@ -18,7 +18,7 @@ use winit::event::MouseButton;
 pub(in crate::game) struct PvpState {
     crosshair: CrosshairCache,
     /// Each armour slot's item, damage and maximum damage, and whether durability is in percent.
-    armour: Widget<([Option<(Arc<str>, u32, u32)>; 4], bool)>,
+    armour: Widget<([Option<(Arc<str>, u32, u32)>; 4], bool, u8)>,
     /// Each effect: id, amplifier, whole seconds left (-1 infinite).
     effects: Widget<Vec<(&'static str, i32, i32)>>,
     /// The counted item's slot and the total.
@@ -77,16 +77,27 @@ const ARROWS: [&str; 3] = [
     "minecraft:tipped_arrow",
 ];
 
+/// The options the game plays by: vanilla's where the page to change them isn't built
+/// (`horizon-extras`, docs/forking.md), so a settings file copied from another game does nothing.
+fn options_in_effect(extras: bool, own: &Pvp) -> &Pvp {
+    static VANILLA: std::sync::LazyLock<Pvp> = std::sync::LazyLock::new(Pvp::default);
+    if extras { own } else { &VANILLA }
+}
+
 impl Game<'_> {
+    /// PvP & HUD's options as the game reads them ([`options_in_effect`]).
+    pub(in crate::game) fn pvp_options(&self) -> &Pvp {
+        options_in_effect(cfg!(feature = "horizon-extras"), &self.settings.extras.pvp)
+    }
     /// Whether the custom crosshair replaces vanilla's sprite.
     pub(in crate::game) fn custom_crosshair(&self) -> bool {
-        self.settings.extras.pvp.crosshair.custom
+        self.pvp_options().crosshair.changed()
     }
     /// The custom crosshair, centred where vanilla's 15x15 sprite is (`Hud.extractCrosshair`):
     /// its outline in black, then the shape, inverting what is under it when its colour is
     /// `Inverted`. The runs are cached, so a frame only adds their quads.
     pub(in crate::game) fn draw_custom_crosshair(&mut self, batch: &mut HudBatch, w: i32, h: i32) {
-        let mut c = self.settings.extras.pvp.crosshair;
+        let mut c = self.pvp_options().crosshair;
         if let Some(hover) = c.hover
             && self.crosshair_living() == Some(true)
         {
@@ -123,14 +134,14 @@ impl Game<'_> {
         camera: glam::DVec3,
         out: &mut Vec<Vertex>,
     ) {
-        let Some(argb) = self.settings.extras.pvp.outline.fill() else {
+        let Some(argb) = self.pvp_options().outline.fill() else {
             return;
         };
         let Some(hit) = self.pick().filter(|_| !outline.is_empty()) else {
             return;
         };
         let [x, y, z] = hit.pos;
-        let state = self.world.block(x, y, z);
+        let state = self.crosshair_state(hit.pos);
         let facts = self.res.facts().get(state);
         let offset = match facts.outline_offset {
             true => self.pack.context.tables.offset(state, x, z),
@@ -138,7 +149,7 @@ impl Game<'_> {
         }
         .unwrap_or([0.0; 3]);
         let base = [f64::from(x), f64::from(y), f64::from(z)];
-        let context = self.context_outline(hit.pos, state, true, &self.be_anims);
+        let context = self.context_outline(&self.world, hit.pos, state, true, &self.be_anims);
         let boxes = context.as_slice().iter().chain(match context {
             Some(_) => &[][..],
             None => &facts.outline[..],
@@ -179,10 +190,12 @@ impl Game<'_> {
             }
         }
     }
-    /// Once per frame: the options that live outside the game's state.
+    /// Once per frame: the options that live outside the game's state, and the look the engine
+    /// draws with (`game/interface/look.rs`), the only way it reads them.
     pub(in crate::game) fn pvp_frame(&mut self) {
-        let tweaks = self.settings.extras.pvp.tweaks;
+        let tweaks = self.pvp_options().tweaks;
         horizon_client::enchant::set_numeric_levels(tweaks.numeric_enchants);
+        self.set_look(|look| self.pvp_options().apply(look));
     }
     /// Whether this window may draw PvP & HUD's own time and weather: only a client of a server
     /// (single player's included) draws them, never the server that ticks the world.
@@ -190,28 +203,30 @@ impl Game<'_> {
         self.remote.is_some() && self.dim == Dim::Overworld
     }
     /// The day time the frame draws (sky, sun, moon, the sky's light): a client mod's
-    /// (`sky_environment`), else PvP & HUD's time of day, else the world's. The world's own
+    /// (`sky_environment`), else the look's time of day, else the world's. The world's own
     /// `day_time` and everything that plays by it stay.
     pub(in crate::game) fn view_day_time(&self) -> i64 {
         self.view_sky(self.clock.fraction() as f32).0
     }
     /// The rain and thunder levels the frame draws (rain, the sky's colour and light, fog): a
-    /// client mod's (`sky_environment`), else PvP & HUD's weather, else the world's. Gameplay
+    /// client mod's (`sky_environment`), else the look's weather, else the world's. Gameplay
     /// (riptide, mobs, crops) keeps the world's.
     pub(in crate::game) fn view_weather(&self, partial: f32) -> (f32, f32) {
         let (_, rain, thunder) = self.view_sky(partial);
         (rain, thunder)
     }
     /// The day time and the rain and thunder levels the frame draws, `partial` ticks past the last
-    /// tick: PvP & HUD's or the world's, then what a client mod asks for (`sky_environment`).
+    /// tick: the look's (`game/interface/look.rs`) or the world's, then what a client mod asks
+    /// for (`sky_environment`).
     fn view_sky(&self, partial: f32) -> (i64, f32, f32) {
-        let tweaks = self.settings.extras.pvp.tweaks;
-        let day_time = horizon_client::pvp::view_day_time(
-            self.world.day_time,
-            tweaks.time.filter(|_| self.own_view()),
-        );
-        let weather = match tweaks.weather {
-            Some(w) if self.own_view() && self.can_have_weather() => w.levels(),
+        let own = self.own_view();
+        let day_time = if own {
+            self.look_day_time(self.world.day_time)
+        } else {
+            self.world.day_time
+        };
+        let weather = match self.look_weather() {
+            Some(levels) if own && self.can_have_weather() => levels,
             _ => self.weather_levels(partial),
         };
         if self.remote.is_none() {
@@ -222,63 +237,76 @@ impl Game<'_> {
         let (rain, thunder) = asked_weather(weather, (rain, thunder), self.can_have_weather());
         (asked_time, rain, thunder)
     }
-    // What the engine reads from PvP & HUD. Every engine use goes through these, so each becomes
-    // one engine knob or hook (vanilla's value when nothing is registered) when PvP & HUD leaves
-    // the engine (docs/layers.md, plan M5). The HUD editor (`hud_editor.rs`) reads the widgets.
+    // What the engine reads of PvP & HUD, under the names mods know (each `Game` method is a mod
+    // point). Each reads the look (`game/interface/look.rs`), never the options, so the engine
+    // keeps working when PvP & HUD leaves it (docs/layers.md, plan M5). The HUD editor
+    // (`hud_editor.rs`) reads the widgets.
 
     /// Combat feel Legacy's pictures: 1.8.9's sword block, flat item pose and hand swing.
     pub(in crate::game) fn pvp_legacy_look(&self) -> bool {
-        self.settings.extras.pvp.combat.legacy
+        self.legacy_pose()
     }
     /// Combat feel Legacy hides the attack indicator unless the player keeps it.
     pub(in crate::game) fn pvp_hides_attack_indicator(&self) -> bool {
-        let combat = self.settings.extras.pvp.combat;
-        combat.legacy && !combat.indicator
+        self.attack_indicator_hidden()
     }
-    /// Legacy rules: the hits a server resolves follow 1.8.9 (`legacy_rules.rs`).
+    /// The PvP & HUD option for legacy rules: what this window asks its server to play by.
     pub(in crate::game) fn pvp_legacy_rules(&self) -> bool {
-        self.settings.extras.pvp.combat.rules
+        self.pvp_options().combat.rules
     }
-    /// The server's legacy rules, from server.toml or the window's options.
-    pub(in crate::game) fn set_pvp_legacy_rules(&mut self, on: bool) {
-        self.settings.extras.pvp.combat.rules = on;
+    /// The server's legacy rules (`horizon_hooks::server_rules`), the hits it resolves follow
+    /// 1.8.9 (`legacy_rules.rs`). A server reads it again at its tick's start, so the new
+    /// rule applies from the next tick: one hit keeps one rule.
+    pub(in crate::game) fn set_pvp_legacy_rules(&self, on: bool) {
+        horizon_hooks::server_rules::set_legacy_combat(on);
+        self.legacy_combat.set(on);
+    }
+    /// Sets the server's legacy rules from this window's option: only the window that hosts the
+    /// world does, so a LAN guest or a splitscreen player never changes its host's rules.
+    pub(in crate::game) fn apply_pvp_legacy_rules(&self) {
+        self.set_pvp_legacy_rules(self.pvp_legacy_rules());
     }
     /// A sound Combat feel Legacy keeps quiet.
     pub(in crate::game) fn pvp_mutes_sound(&self, name: &str) -> bool {
-        self.settings.extras.pvp.combat.mutes_sound(name)
+        self.sound_muted(name)
     }
     /// A particle Combat feel Legacy doesn't draw (sweeps, damage hearts).
     pub(in crate::game) fn pvp_hides_particle(&self, ty: ParticleType) -> bool {
-        self.settings.extras.pvp.combat.hides_particle(ty)
+        self.particle_hidden(ty)
     }
     /// The block outline, hurt overlay and glint colours the renderer draws with.
     pub(in crate::game) fn pvp_render_frame(&self) -> Frame {
-        self.settings.extras.pvp.frame()
+        self.look_frame()
     }
     /// The enchantment glint's colour texel, 0 for vanilla's.
     pub(in crate::game) fn pvp_glint_texel(&self) -> u32 {
-        self.settings.extras.pvp.tweaks.glint_texel()
+        self.glint_texel()
     }
     /// The held shield's size in percent (100 is vanilla's).
     pub(in crate::game) fn pvp_shield_size(&self) -> u8 {
-        self.settings.extras.pvp.tweaks.shield_size
+        self.shield_size()
     }
     /// The totem animation's scale (1 is vanilla's).
     pub(in crate::game) fn pvp_totem_scale(&self) -> f32 {
-        f32::from(self.settings.extras.pvp.tweaks.totem_size) / 100.0
+        self.totem_scale()
     }
     /// How far the first-person fire overlay is lowered, as a fraction (0 is vanilla's).
     pub(in crate::game) fn pvp_fire_lower(&self) -> f32 {
-        f32::from(self.settings.extras.pvp.tweaks.fire_lower) / 100.0
+        self.fire_lower()
     }
     /// Lava's fog as with fire resistance, and water's as fully adapted.
     pub(in crate::game) fn pvp_clear_fluids(&self) -> (bool, bool) {
-        let tweaks = self.settings.extras.pvp.tweaks;
-        (tweaks.clear_lava, tweaks.clear_water)
+        self.clear_fluids()
     }
-    /// The chat's options: Ctrl+F search, copy on click, and the rest (`ChatOptions::qol`).
+    /// The chat's options: Ctrl+F search, copy on click, timestamps, repeats counted.
     pub(in crate::game) fn pvp_chat(&self) -> ChatOptions {
-        self.settings.extras.pvp.chat
+        let chat = self.chat_look();
+        ChatOptions {
+            timestamps: chat.timestamps,
+            compact: chat.compact,
+            copy: chat.copy,
+            search: chat.search,
+        }
     }
     /// This player attacked entity `id`, `distance` from the eyes to where the crosshair's
     /// ray met its box (the combo counter waits for the server's report; the reach widget
@@ -290,7 +318,7 @@ impl Game<'_> {
     }
     /// A mouse press, counted for clicks per second while playing with a widget that shows them.
     pub(in crate::game) fn pvp_click(&mut self, button: MouseButton) {
-        let hud = &self.settings.extras.pvp.hud;
+        let hud = &self.pvp_options().hud;
         if !(hud.cps || hud.keys) || self.screen != crate::game::Screen::Playing {
             return;
         }
@@ -322,12 +350,12 @@ impl Game<'_> {
     }
     /// Whether the effects widget replaces vanilla's effect icons (`Hud.extractEffects`).
     pub(in crate::game) fn pvp_effects_shown(&self) -> bool {
-        self.settings.extras.pvp.hud.effects
+        self.effect_icons_hidden()
     }
     /// The HUD widgets that are on, after the minimap and before mods' boxes. Each rebuilds its
     /// lines only when what it shows changed.
     pub(in crate::game) fn draw_pvp_hud(&mut self, batch: &mut HudBatch, corners: &mut Corners) {
-        let hud = self.settings.extras.pvp.hud;
+        let hud = self.pvp_options().hud;
         if self.player.is_none() || !hud.any() {
             // The editor frames only what was drawn.
             self.pvp.boxes.clear();
@@ -349,7 +377,7 @@ impl Game<'_> {
             (at, pvp_hud::facing(self.yaw))
         });
         // The address is copied only when it changed (`server_address` borrows the whole game).
-        let server = self.server_address().filter(|_| multiplayer);
+        let server = self.last_server.address().filter(|_| multiplayer);
         let server = (hud.server && self.pvp.server.next.as_deref() != server)
             .then(|| server.map(str::to_owned));
         let now = self.started.elapsed().as_secs_f64();
@@ -365,8 +393,8 @@ impl Game<'_> {
         let state = &mut self.pvp;
         if hud.armour {
             let w = &mut state.armour;
-            w.next = (armour, hud.armour_percent);
-            w.refresh(|(pieces, percent), lines| {
+            w.next = (armour, hud.armour_percent, hud.armour_gap);
+            w.refresh(|(pieces, percent, gap), lines| {
                 let mode = if *percent {
                     Durability::Percent
                 } else {
@@ -380,6 +408,7 @@ impl Game<'_> {
                     let text = pvp_hud::durability(*damage, *max, mode).unwrap_or_default();
                     let mut line = Line::new(Icon::Armour(i as u8), text, &width);
                     line.colour = pvp_hud::durability_colour(*damage, *max);
+                    line.gap = *gap;
                     lines.push(line);
                 }
             });
@@ -556,7 +585,7 @@ impl Game<'_> {
             text: hud.text.argb(),
             shadow: hud.shadow,
         };
-        let layout = self.settings.extras.pvp.layout;
+        let layout = self.pvp_options().layout;
         let screen = (batch.width, batch.height);
         let mut boxes = std::mem::take(&mut self.pvp.boxes);
         boxes.clear();
@@ -766,9 +795,17 @@ impl Game<'_> {
     /// the inventory and off hand (arrows for a bow or crossbow). None for a single item.
     fn held_count(&self) -> Option<(usize, Arc<str>, u32)> {
         let held = self.held()?;
-        let ranged = matches!(&*held.item, "minecraft:bow" | "minecraft:crossbow");
+        let ranged = &*held.item == "minecraft:crossbow"
+            || self
+                .items()
+                .get(&held.item)
+                .is_some_and(|i| i.is("minecraft:bow"));
         let counts = |s: &horizon_client::items::ItemStack| match ranged {
-            true => ARROWS.contains(&&*s.item),
+            // `ProjectileWeaponItem.ARROW_ONLY`: the `#minecraft:arrows` tag,
+            // which a data pack may add its own arrows to.
+            true => {
+                ARROWS.contains(&&*s.item) || self.items().item_in_tag("minecraft:arrows", &s.item)
+            }
             false => s.item == held.item,
         };
         let slots = self.inventory.iter().map(Option::as_ref).enumerate();
@@ -801,7 +838,7 @@ impl Game<'_> {
         let icons = pvp_hud::icon_column(lines);
         let mut top = y + pvp_hud::PAD;
         for line in lines {
-            let inner = line.height() - 2.0;
+            let inner = line.inner_height();
             let size = line.icon.size();
             let (ix, iy) = (x + pvp_hud::PAD, top + (inner - size) / 2.0);
             match &line.icon {
@@ -861,6 +898,20 @@ fn asked_weather(before: (f32, f32), asked: (f32, f32), has_weather: bool) -> (f
         }
     };
     (level(asked.0, before.0), level(asked.1, before.1))
+}
+
+#[cfg(test)]
+mod options_tests {
+    use super::{Pvp, options_in_effect};
+
+    /// A build without the page plays by vanilla's options, whatever a copied file says.
+    #[test]
+    fn a_build_without_extras_ignores_the_settings_files_options() {
+        let mut own = Pvp::default();
+        assert!(own.parse_line("hitboxColour", "cyan"));
+        assert_eq!(options_in_effect(true, &own), &own);
+        assert_eq!(options_in_effect(false, &own), &Pvp::default());
+    }
 }
 
 #[cfg(test)]

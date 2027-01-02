@@ -5,12 +5,14 @@
 //! Colors are float vectors as in 26.3 (`Vector3fc`, `Vector4fc` with alpha last), and all math
 //! is `f32` in Java's order of operations.
 use serde_json::Value as Json;
+use std::sync::Arc;
 
 /// `AttributeTypes`. The types without a ported codec are `Other`: their values are kept as
 /// JSON and can only be overridden.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Boolean,
+    TriState,
     Float,
     AngleDegrees,
     RgbColor,
@@ -18,10 +20,59 @@ pub enum Kind {
     Other,
 }
 
+/// `net.minecraft.util.TriState`, whose codec is a bool or its serialized name
+/// (`"true"`/`"false"`/`"default"`), the bool reading as `TRUE`/`FALSE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TriState {
+    True,
+    False,
+    Default,
+}
+
+impl TriState {
+    /// `TriState.from(boolean)`.
+    pub fn from_bool(value: bool) -> Self {
+        if value { Self::True } else { Self::False }
+    }
+
+    /// `StringRepresentable.getSerializedName`.
+    pub fn serialized_name(self) -> &'static str {
+        match self {
+            Self::True => "true",
+            Self::False => "false",
+            Self::Default => "default",
+        }
+    }
+
+    /// The `toBoolean` answer as an `Option`: `TRUE`/`FALSE` answer themselves,
+    /// `DEFAULT` leaves the caller's state as it is (`None`).
+    pub fn as_bool(self) -> Option<bool> {
+        match self {
+            Self::True => Some(true),
+            Self::False => Some(false),
+            Self::Default => None,
+        }
+    }
+
+    /// `TriState.CODEC`: a JSON bool, or the serialized name.
+    fn parse(json: &Json) -> Result<Self, String> {
+        if let Some(value) = json.as_bool() {
+            return Ok(Self::from_bool(value));
+        }
+        match json.as_str() {
+            Some("true") => Ok(Self::True),
+            Some("false") => Ok(Self::False),
+            Some("default") => Ok(Self::Default),
+            _ => Err(format!("not a tri-state: {json}")),
+        }
+    }
+}
+
 /// An attribute's value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Bool(bool),
+    TriState(TriState),
     Float(f32),
     Rgb([f32; 3]),
     Argb([f32; 4]),
@@ -30,9 +81,14 @@ pub enum Value {
 
 enum Default {
     Bool(bool),
+    TriState(TriState),
     Float(f32),
     Rgb(i32),
     Argb(i32),
+    /// An `Other` type's serialized default name (`MoonPhase.FULL_MOON`).
+    Other(&'static str),
+    /// An `Other` type's empty-object default (`AmbientSounds.EMPTY`, kept as its JSON).
+    Object,
     Unported,
 }
 
@@ -65,7 +121,7 @@ const fn a(id: &'static str, kind: Kind, default: Default, range: Range) -> Attr
 }
 
 /// `EnvironmentAttributes`, in registration order.
-pub static ATTRIBUTES: [Attribute; 51] = {
+pub static ATTRIBUTES: [Attribute; 52] = {
     use Default as D;
     use Kind::*;
     [
@@ -124,8 +180,19 @@ pub static ATTRIBUTES: [Attribute; 51] = {
         a("visual/sun_angle", AngleDegrees, D::Float(0.0), Range::Any),
         a("visual/moon_angle", AngleDegrees, D::Float(0.0), Range::Any),
         a("visual/star_angle", AngleDegrees, D::Float(0.0), Range::Any),
-        a("visual/moon_phase", Other, D::Unported, Range::Any),
+        a(
+            "visual/moon_phase",
+            Other,
+            D::Other("full_moon"),
+            Range::Any,
+        ),
         a("visual/star_brightness", Float, D::Float(0.0), UNIT),
+        a(
+            "visual/has_sky_occluder",
+            Boolean,
+            D::Bool(false),
+            Range::Any,
+        ),
         a(
             "visual/block_light_tint",
             RgbColor,
@@ -155,7 +222,7 @@ pub static ATTRIBUTES: [Attribute; 51] = {
         a("visual/ambient_particles", Other, D::Unported, Range::Any),
         a("audio/background_music", Other, D::Unported, Range::Any),
         a("audio/music_volume", Float, D::Float(1.0), UNIT),
-        a("audio/ambient_sounds", Other, D::Unported, Range::Any),
+        a("audio/ambient_sounds", Other, D::Object, Range::Any),
         a(
             "audio/firefly_bush_sounds",
             Boolean,
@@ -201,7 +268,12 @@ pub static ATTRIBUTES: [Attribute; 51] = {
             D::Bool(false),
             Range::Any,
         ),
-        a("gameplay/eyeblossom_open", Other, D::Unported, Range::Any),
+        a(
+            "gameplay/eyeblossom_open",
+            TriState,
+            D::TriState(crate::environment_attributes::TriState::Default),
+            Range::Any,
+        ),
         a(
             "gameplay/turtle_egg_hatch_chance",
             Float,
@@ -327,12 +399,15 @@ impl Attribute {
     pub fn default_value(&self) -> Option<Value> {
         Some(match self.default {
             Default::Bool(b) => Value::Bool(b),
+            Default::TriState(t) => Value::TriState(t),
             Default::Float(f) => Value::Float(f),
             Default::Rgb(c) => {
                 let [r, g, b, _] = channels(c);
                 Value::Rgb([r, g, b])
             }
             Default::Argb(c) => Value::Argb(channels(c)),
+            Default::Other(name) => Value::Other(Json::String(name.to_owned())),
+            Default::Object => Value::Other(Json::Object(serde_json::Map::new())),
             Default::Unported => return None,
         })
     }
@@ -349,9 +424,10 @@ impl Attribute {
     }
 
     /// `EnvironmentAttribute.valueCodec`: the type's codec, then `AttributeRange.validate`.
-    fn value(&self, json: &Json) -> Result<Value, String> {
+    pub fn value(&self, json: &Json) -> Result<Value, String> {
         let value = match self.kind {
             Kind::Boolean => Value::Bool(boolean(json)?),
+            Kind::TriState => Value::TriState(TriState::parse(json)?),
             Kind::Float | Kind::AngleDegrees => Value::Float(float(json)?),
             Kind::RgbColor => Value::Rgb(rgb(json)?),
             Kind::ArgbColor => Value::Argb(argb(json)?),
@@ -783,9 +859,10 @@ fn java_max(a: f32, b: f32) -> f32 {
     }
 }
 
-/// `EnvironmentAttributeMap`: at most one entry per attribute.
+/// `EnvironmentAttributeMap`: at most one entry per attribute. Roll
+/// snapshots can keep an immutable biome map without copying its entries.
 #[derive(Clone, Default)]
-pub struct AttributeMap(Vec<(&'static Attribute, Entry)>);
+pub struct AttributeMap(Arc<Vec<(&'static Attribute, Entry)>>);
 
 impl std::fmt::Debug for AttributeMap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -805,8 +882,8 @@ impl AttributeMap {
                 let entry = Entry::parse(attribute, entry).map_err(|e| format!("{id}: {e}"))?;
                 Ok((attribute, entry))
             })
-            .collect::<Result<_, _>>()
-            .map(Self)
+            .collect::<Result<Vec<_>, _>>()
+            .map(|entries| Self(Arc::new(entries)))
     }
 
     /// A map built in code (`EnvironmentAttributeMap.Builder`); a later entry for the same
@@ -814,25 +891,35 @@ impl AttributeMap {
     pub fn from_entries(entries: impl IntoIterator<Item = (&'static Attribute, Entry)>) -> Self {
         let mut map = Self::default();
         for (attribute, entry) in entries {
-            map.0.retain(|(a, _)| a.id != attribute.id);
-            map.0.push((attribute, entry));
+            map.set(attribute, entry);
         }
         map
     }
 
     /// Sets the attribute's entry, replacing the one it had.
     pub fn set(&mut self, attribute: &'static Attribute, entry: Entry) {
-        self.0.retain(|(a, _)| a.id != attribute.id);
-        self.0.push((attribute, entry));
+        let entries = Arc::make_mut(&mut self.0);
+        entries.retain(|(a, _)| a.id != attribute.id);
+        entries.push((attribute, entry));
     }
 
     /// Drops the attribute's entry.
     pub fn remove(&mut self, attribute: &Attribute) {
-        self.0.retain(|(a, _)| a.id != attribute.id);
+        Arc::make_mut(&mut self.0).retain(|(a, _)| a.id != attribute.id);
     }
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Whether both maps hold the same entries in the same order, every number to its bits: `==`
+    /// tells two functions apart, and the printed form 0.0 from -0.0.
+    pub fn same_entries(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+            || self.0.len() == other.0.len()
+                && self.0.iter().zip(other.0.iter()).all(|((a, x), (b, y))| {
+                    a.id == b.id && x == y && format!("{x:?}") == format!("{y:?}")
+                })
     }
 
     pub fn get(&self, attribute: &Attribute) -> Option<&Entry> {
@@ -866,6 +953,18 @@ pub enum Lerp {
 }
 
 impl Attribute {
+    /// `EnvironmentAttribute.isPositional`. Only these two registrations opt
+    /// out in `EnvironmentAttributes`.
+    pub fn positional(&self) -> bool {
+        !matches!(self.id, "gameplay/sky_light_level" | "gameplay/fast_lava")
+    }
+
+    /// `AttributeType.toFloat`. 26.4.1 registers no attribute of type
+    /// INTEGER, the only type with a `toInt` conversion.
+    pub fn numeric(&self) -> bool {
+        matches!(self.kind, Kind::Float | Kind::AngleDegrees)
+    }
+
     /// `EnvironmentAttribute.isSpatiallyInterpolated`: mixed across nearby biomes.
     pub fn spatially_interpolated(&self) -> bool {
         self.id.starts_with("visual/")
@@ -913,7 +1012,7 @@ impl Attribute {
 
 #[cfg(test)]
 mod finite_tests {
-    use super::AttributeMap;
+    use super::{AttributeMap, TriState, Value, attribute};
     use serde_json::json;
 
     #[test]
@@ -921,5 +1020,40 @@ mod finite_tests {
         let refused = AttributeMap::parse(&json!({"minecraft:visual/cloud_height": 1e300}));
         assert!(refused.unwrap_err().contains("not a finite float"));
         assert!(AttributeMap::parse(&json!({"minecraft:visual/cloud_height": 192.5})).is_ok());
+    }
+
+    #[test]
+    fn eyeblossom_open_is_a_tri_state_defaulting_to_default() {
+        // `EnvironmentAttributes.EYEBLOSSOM_OPEN`: the `tri_state` type, `TriState.DEFAULT`
+        // default, `TriState.CODEC` (a bool or "true"/"false"/"default"), override only.
+        let eyeblossom = attribute("minecraft:gameplay/eyeblossom_open").expect("registered");
+        assert_eq!(
+            eyeblossom.default_value(),
+            Some(Value::TriState(TriState::Default))
+        );
+        let entry = |json: serde_json::Value| {
+            AttributeMap::parse(&json!({"minecraft:gameplay/eyeblossom_open": json}))
+        };
+        let applied = |json: serde_json::Value| {
+            entry(json)
+                .expect("entry")
+                .apply(eyeblossom, &Value::TriState(TriState::Default))
+        };
+        assert_eq!(applied(json!(true)), Value::TriState(TriState::True));
+        assert_eq!(applied(json!(false)), Value::TriState(TriState::False));
+        assert_eq!(applied(json!("true")), Value::TriState(TriState::True));
+        assert_eq!(
+            applied(json!("default")),
+            Value::TriState(TriState::Default)
+        );
+        assert!(entry(json!("yes")).is_err(), "not a tri-state name");
+        assert!(
+            entry(json!({"modifier": "and", "argument": true})).is_err(),
+            "the tri_state type allows no boolean modifier"
+        );
+        assert_eq!(
+            applied(json!({"modifier": "override", "argument": false})),
+            Value::TriState(TriState::False)
+        );
     }
 }

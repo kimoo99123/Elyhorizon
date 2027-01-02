@@ -1,6 +1,7 @@
 //! Owned item values. Registry-dependent validation belongs to the game's write boundary.
 use crate::ItemKey;
 use horizon_core::nbt::{Compound, JavaString, Tag};
+use horizon_core::provenance::StackId;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -57,13 +58,40 @@ impl From<&Components> for Compound {
 /// stages the slot, cursor and cancellation flags together. Independent host effects,
 /// including storage writes, commands and messages, are not undone by output validation.
 // no wire: decoding rejects zero counts through new and validates component patches through set_components; damage is applied through set_damage.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct ItemStack {
     item: ItemKey,
     count: NonZeroU32,
     damage: Option<u32>,
     components: Option<Arc<Components>>,
+    origin: StackId,
+    nested: Vec<StackId>,
+    flagged: bool,
+    bundle_selected: i32,
+}
+
+impl PartialEq for ItemStack {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_item(other) && self.count == other.count && self.same_components(other)
+    }
+}
+
+impl Eq for ItemStack {}
+
+impl std::fmt::Debug for ItemStack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut stack = f.debug_struct("ItemStack");
+        stack
+            .field("item", &self.item)
+            .field("count", &self.count)
+            .field("damage", &self.damage)
+            .field("components", &self.components);
+        if self.origin.is_tracked() {
+            stack.field("origin", &self.origin);
+        }
+        stack.finish()
+    }
 }
 
 /// A stack operation could not represent the requested count.
@@ -140,6 +168,130 @@ impl crate::NoBackend for StackWriteError {
     }
 }
 
+/// Why [`ItemsClientHost::give_stack`](crate::prelude::ItemsClientHost::give_stack) did not give
+/// the stack.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum CreativeGiveError {
+    /// The client is not in a world, world resources are not loaded, or no host backend is present.
+    Unavailable,
+    /// The local player is not in creative mode.
+    NotCreative,
+    /// The stack was refused at the game's item conversion boundary.
+    Stack(StackWriteError),
+}
+
+impl From<StackWriteError> for CreativeGiveError {
+    fn from(error: StackWriteError) -> Self {
+        Self::Stack(error)
+    }
+}
+
+impl crate::NoBackend for CreativeGiveError {
+    fn no_backend() -> Self {
+        Self::Unavailable
+    }
+}
+
+impl std::fmt::Display for CreativeGiveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable => f.write_str("creative give is unavailable: not in a loaded world"),
+            Self::NotCreative => f.write_str("creative give requires creative mode"),
+            Self::Stack(error) => write!(
+                f,
+                "the stack was refused at the item conversion boundary: {error:?}"
+            ),
+        }
+    }
+}
+impl std::error::Error for CreativeGiveError {}
+
+/// Why encoding or decoding an [`ItemStack`] as vanilla JSON failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum ItemJsonError {
+    /// No active world or item registry is available for this operation.
+    Unavailable,
+    /// The input text is not syntactically valid JSON (or exceeds the codec's size/depth bound).
+    InvalidJson {
+        /// Diagnostic reason for the JSON syntax failure.
+        reason: String,
+    },
+    /// A specific JSON field failed decoding or validation.
+    InvalidField {
+        /// Failing field path (for example `"id"`, `"count"`, or `"components.minecraft:damage"`).
+        field: String,
+        /// Diagnostic reason for the field failure.
+        reason: String,
+    },
+    /// The JSON value or stack is invalid outside a single named field.
+    InvalidValue {
+        /// Diagnostic reason for the failure.
+        reason: String,
+    },
+}
+
+impl ItemJsonError {
+    /// The failing field path when this error points to a specific field.
+    pub fn field(&self) -> Option<&str> {
+        match self {
+            Self::InvalidField { field, .. } => Some(field.as_str()),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ItemJsonError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable => f.write_str("item JSON codec is unavailable outside a world"),
+            Self::InvalidJson { reason } => write!(f, "invalid JSON: {reason}"),
+            Self::InvalidField { field, reason } => {
+                write!(f, "invalid field '{field}': {reason}")
+            }
+            Self::InvalidValue { reason } => write!(f, "invalid value: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for ItemJsonError {}
+
+impl crate::NoBackend for ItemJsonError {
+    fn no_backend() -> Self {
+        Self::Unavailable
+    }
+}
+
+impl From<StackWriteError> for ItemJsonError {
+    fn from(error: StackWriteError) -> Self {
+        match error {
+            StackWriteError::Unavailable => Self::Unavailable,
+            StackWriteError::UnknownItem => Self::InvalidField {
+                field: "id".to_owned(),
+                reason: "unknown item".to_owned(),
+            },
+            StackWriteError::CountExceeded { maximum } => Self::InvalidField {
+                field: "count".to_owned(),
+                reason: format!("count exceeds maximum {maximum}"),
+            },
+            StackWriteError::DamageExceeded { maximum } => Self::InvalidField {
+                field: "components.minecraft:damage".to_owned(),
+                reason: format!("damage exceeds maximum {maximum}"),
+            },
+            StackWriteError::InvalidComponents { reason } => Self::InvalidField {
+                field: "components".to_owned(),
+                reason: reason.to_string(),
+            },
+            other => Self::InvalidValue {
+                reason: format!("{other:?}"),
+            },
+        }
+    }
+}
+
 /// The two nonempty portions of a consuming split. Either portion can be absent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -153,6 +305,11 @@ pub struct StackSplit {
 
 /// The most lore lines the item packet reader takes.
 const MAX_LORE_LINES: usize = 256;
+/// The most entries of a container or bundle `contained_stacks` reads.
+const MAX_CONTAINED: usize = 256;
+/// How deep `nesting_depth` looks, and how many stacks it visits.
+const MAX_NESTING: u32 = 64;
+const MAX_NESTING_VISITS: usize = 65_536;
 
 impl ItemStack {
     /// Construct a nonempty stack. Registry maxima are validated by the game on writes.
@@ -162,6 +319,10 @@ impl ItemStack {
             count: NonZeroU32::new(count)?,
             damage: None,
             components: None,
+            origin: StackId::NONE,
+            nested: Vec::new(),
+            flagged: false,
+            bundle_selected: -1,
         })
     }
     /// Construct a single item without a component patch.
@@ -171,8 +332,48 @@ impl ItemStack {
             count: NonZeroU32::MIN,
             damage: None,
             components: None,
+            origin: StackId::NONE,
+            nested: Vec::new(),
+            flagged: false,
+            bundle_selected: -1,
         }
     }
+    pub(crate) fn origin(&self) -> StackId {
+        self.origin
+    }
+
+    /// The runtime bundle selection index; -1 means none. Carried
+    /// separately from the component patch, as vanilla carries it on the
+    /// stack snapshot rather than in saved components.
+    pub fn bundle_selected(&self) -> i32 {
+        self.bundle_selected
+    }
+    /// Set the runtime bundle selection index.
+    pub fn set_bundle_selected(&mut self, selected: i32) {
+        self.bundle_selected = selected;
+    }
+
+    pub(crate) fn set_origin(&mut self, origin: StackId) {
+        self.origin = origin;
+    }
+
+    pub(crate) fn nested(&self) -> &[StackId] {
+        &self.nested
+    }
+
+    pub(crate) fn set_nested(&mut self, nested: Vec<StackId>) {
+        self.nested = nested;
+    }
+
+    pub(crate) fn set_flagged(&mut self, flagged: bool) {
+        self.flagged = flagged;
+    }
+
+    /// Whether the server is holding this stack or an item inside it in quarantine.
+    pub fn provenance_flagged(&self) -> bool {
+        self.flagged
+    }
+
     /// The process-local identity of this item.
     pub fn item(&self) -> ItemKey {
         self.item
@@ -210,6 +411,34 @@ impl ItemStack {
     /// Whether a nonzero numeric damage override is stored on the stack.
     pub fn is_damaged(&self) -> bool {
         self.damage.is_some_and(|damage| damage != 0)
+    }
+    /// Side: server.
+    /// Wear this stack through the game's own durability logic, as vanilla's
+    /// `ItemStack.hurtAndBreak(amount, level, player, onBreak)` does for a stack
+    /// nobody wears (one passed by value in a hook, or held in a container or block entity):
+    ///
+    /// - enchantments' durability effects apply (`EnchantmentHelper.processDurabilityChange`,
+    ///   such as Unbreaking), drawing from `level`'s random source;
+    /// - a non-damageable or unbreakable item is returned unchanged;
+    /// - reaching max damage breaks one item away, returning `Ok(None)` when the last item breaks;
+    /// - when `player` is `Some`, the player must be live and in `level`: a creative player
+    ///   (infinite materials) takes no wear, and the item durability advancement trigger fires
+    ///   for them;
+    /// - any `ItemPart::damage_item` listener runs during the wear.
+    ///
+    /// Returns the updated stack (or `None` if the last item broke); the caller is responsible
+    /// for writing it back where it lives.
+    /// Refused with [`StackWriteError::Unavailable`] on a client, for a stale level or one other
+    /// than the level in place, or for a `player` who is unavailable or in another level.
+    pub fn hurt_and_break(
+        &self,
+        host: &mut dyn crate::ServerHost,
+        level: crate::LevelRef,
+        amount: i32,
+        player: Option<crate::PlayerRef>,
+    ) -> Result<Option<Self>, StackWriteError> {
+        let backend = crate::backend_mut_of(host).ok_or(StackWriteError::Unavailable)?;
+        backend.item_stack_hurt_and_break(self, level, amount, player)
     }
     /// Add items. Overflow leaves the stack unchanged; registry maxima are checked on writes.
     pub fn grow(&mut self, count: u32) -> Result<(), StackError> {
@@ -290,7 +519,10 @@ impl ItemStack {
                 return Err(StackError::ConflictingDamage);
             }
         }
-        let patch = &mut Arc::make_mut(self.components.get_or_insert_with(Default::default)).patch;
+        if nested_component(id) && self.component_value(id) != Some(&value) {
+            self.nested.clear();
+        }
+        let patch = &mut Arc::make_mut(self.components.get_or_insert_default()).patch;
         patch.remove(&JavaString::from(format!("!{id}").as_str()));
         patch.insert(JavaString::from(id), value);
         Ok(())
@@ -303,10 +535,12 @@ impl ItemStack {
         if id == "minecraft:damage" {
             self.damage = None;
         }
+        if nested_component(id) && self.component_value(id).is_some() {
+            self.nested.clear();
+        }
         let removed = JavaString::from(format!("!{id}").as_str());
         if removal {
-            let patch =
-                &mut Arc::make_mut(self.components.get_or_insert_with(Default::default)).patch;
+            let patch = &mut Arc::make_mut(self.components.get_or_insert_default()).patch;
             patch.remove(&JavaString::from(id));
             patch.insert(removed, Tag::Compound(Compound::new()));
             return;
@@ -394,6 +628,13 @@ impl ItemStack {
         }
         let next = damage.or(self.damage);
         patch.remove(&JavaString::from("minecraft:damage"));
+        if !self.nested.is_empty()
+            && ["minecraft:container", "minecraft:bundle_contents"]
+                .into_iter()
+                .any(|id| self.component_value(id) != patch.get(&JavaString::from(id)))
+        {
+            self.nested.clear();
+        }
         self.damage = next;
         self.components = (!patch.is_empty()).then(|| Arc::new(Components::from(patch)));
         Ok(())
@@ -419,6 +660,37 @@ impl ItemStack {
         }
         Some(stack)
     }
+    /// Decode native mod storage, preserving provenance from `to_saved_nbt`.
+    /// Vanilla item compounds remain readable and have no tracked identity.
+    pub fn from_saved_nbt(host: &dyn crate::Host, value: &Compound) -> Option<Self> {
+        let mut stack = Self::from_nbt(host, value)?;
+        let key = JavaString::from("horizon:provenance");
+        let binding = JavaString::from("horizon:provenance_binding");
+        if let Some(Tag::LongArray(ids)) = value.get(&key)
+            && let Some((&own, nested)) = ids.split_first()
+        {
+            let mut seen = std::collections::HashSet::new();
+            let valid = ids
+                .iter()
+                .all(|&id| id == 0 || StackId::from_raw(id as u64).seq() != 0 && seen.insert(id));
+            if valid {
+                // Ignore unbound nested IDs from the undeployed pre-2C sidecar.
+                stack.origin = StackId::from_raw(own as u64);
+                if !nested.is_empty()
+                    && saved_child_binding(value)
+                        .as_ref()
+                        .is_some_and(|expected| value.get(&binding) == Some(expected))
+                {
+                    stack.nested = nested
+                        .iter()
+                        .map(|&id| StackId::from_raw(id as u64))
+                        .collect();
+                }
+            }
+        }
+        Some(stack)
+    }
+
     /// Sets the stack's shown name and lore (`minecraft:custom_name`, `minecraft:lore`), as
     /// Bukkit's `ItemMeta.displayName` and `lore` do: None removes the name, an empty `lore`
     /// removes the lore. The texts become component NBT through the host
@@ -466,6 +738,12 @@ impl ItemStack {
         let name = self.component_value("minecraft:custom_name")?;
         host.text_from_nbt(name).ok().flatten()
     }
+    /// `display_name` as plain characters (`Text::plain`, no styling): what a mod compares a
+    /// custom name against, as Paper's `PlainTextComponentSerializer` over
+    /// `ItemMeta.displayName()`. None when `display_name` is.
+    pub fn display_name_plain(&self, host: &dyn crate::Host) -> Option<String> {
+        self.display_name(host).map(|name| name.plain())
+    }
     /// The stack's lore lines (`minecraft:lore`, `ItemMeta.lore`), top first, as `set_display`
     /// writes them. A line that is not one text component is left out; a stack with no lore
     /// of its own has none.
@@ -478,6 +756,16 @@ impl ItemStack {
             .take(MAX_LORE_LINES)
             .filter_map(|line| host.text_from_nbt(line).ok().flatten())
             .collect()
+    }
+    /// `ItemStack.getUseAnimation`: the animation played while using this stack
+    /// (`Bow`, `Eat`, `Drink`, `Block`, `Spear`, ...), including its consumable,
+    /// shield and kinetic data and any `ItemPart::use_animation` override.
+    /// Returns [`crate::UseAnimation::None`] for an unknown item or a host
+    /// without an engine backend.
+    pub fn use_animation(&self, host: &dyn crate::Host) -> crate::UseAnimation {
+        crate::backend::backend_of(host)
+            .and_then(|backend| backend.item_stack_use_animation(self))
+            .unwrap_or(crate::UseAnimation::None)
     }
     /// The decimal numbers of the stack's `minecraft:custom_model_data` (its `floats`; the first
     /// is Bukkit's `getCustomModelData`), empty when it has none of its own.
@@ -528,6 +816,235 @@ impl ItemStack {
         }
         patch.get(&JavaString::from(id))
     }
+    /// The enchantments the stack carries itself (`minecraft:enchantments`, Bukkit's
+    /// `ItemMeta.getEnchants`): each registry id with its level, in id order. A prototype's
+    /// enchantments are not the stack's own, and an entry whose level is not a nonnegative
+    /// integer is left out.
+    pub fn enchantments(&self) -> Vec<(String, u32)> {
+        self.enchantment_levels("minecraft:enchantments")
+    }
+    /// The enchantments an enchanted book stores (`minecraft:stored_enchantments`, Bukkit's
+    /// `EnchantmentStorageMeta.getStoredEnchants`), read as [`ItemStack::enchantments`] reads them.
+    pub fn stored_enchantments(&self) -> Vec<(String, u32)> {
+        self.enchantment_levels("minecraft:stored_enchantments")
+    }
+    /// The `id: level` compound of an enchantment component, as (id, level) pairs.
+    fn enchantment_levels(&self, id: &str) -> Vec<(String, u32)> {
+        let Some(Tag::Compound(levels)) = self.component_value(id) else {
+            return Vec::new();
+        };
+        levels
+            .iter()
+            .filter_map(|(key, level)| {
+                // Vanilla's integer codec takes any integral tag; a negative level is refused.
+                let level = match level {
+                    Tag::Byte(v) => i64::from(*v),
+                    Tag::Short(v) => i64::from(*v),
+                    Tag::Int(v) => i64::from(*v),
+                    Tag::Long(v) => *v,
+                    _ => return None,
+                };
+                // The engine's level codec takes 1 to 255 and drops a level outside it.
+                u32::try_from(level)
+                    .ok()
+                    .filter(|level| (1..=255).contains(level))
+                    .map(|level| (key.to_string_lossy(), level))
+            })
+            .collect()
+    }
+
+    /// Force the enchantment glint on or off (`minecraft:enchantment_glint_override`, Bukkit's
+    /// `ItemMeta.setEnchantmentGlintOverride`); `None` returns the stack to the item's own rule.
+    /// Clearing records a removal when the item's prototype sets the component, so its default does
+    /// not come back.
+    pub fn set_glint_override(&mut self, host: &dyn crate::Host, glint: Option<bool>) {
+        const ID: &str = "minecraft:enchantment_glint_override";
+        match glint {
+            Some(on) => {
+                let _ = self.set_component_value(ID, Tag::Byte(i8::from(on)));
+            }
+            None => {
+                let default = host.item_default_component(self.item, ID);
+                self.remove_component_value(ID, default.is_some());
+            }
+        }
+    }
+    /// Hide or show the whole tooltip (`minecraft:tooltip_display.hide_tooltip`, Bukkit's
+    /// `ItemMeta.setHideTooltip`). The other keys of the display, such as `hidden_components`, are kept.
+    /// The stack's own display, else the item's prototype display, is the base; a display left with no
+    /// key is removed, recording a removal when the prototype sets it.
+    pub fn set_tooltip_hidden(&mut self, host: &dyn crate::Host, hidden: bool) {
+        const ID: &str = "minecraft:tooltip_display";
+        let own = self.component_value(ID).cloned();
+        // An explicit removal of the display stays a removal: the prototype's display is not
+        // the base then.
+        let removed = self.components().is_some_and(|c| {
+            c.as_nbt()
+                .contains_key(&JavaString::from(format!("!{ID}").as_str()))
+        });
+        let base = own.or_else(|| {
+            if removed {
+                None
+            } else {
+                host.item_default_component(self.item, ID)
+            }
+        });
+        let mut display = match base {
+            Some(Tag::Compound(display)) => display,
+            _ => Compound::new(),
+        };
+        if hidden {
+            display.insert(JavaString::from("hide_tooltip"), Tag::Byte(1));
+        } else {
+            display.remove(&JavaString::from("hide_tooltip"));
+        }
+        if display.is_empty() {
+            let default = host.item_default_component(self.item, ID);
+            self.remove_component_value(ID, default.is_some());
+        } else {
+            let _ = self.set_component_value(ID, Tag::Compound(display));
+        }
+    }
+    /// Dye the stack's colour (`minecraft:dyed_color`, Bukkit's `LeatherArmorMeta.setColor`): `Some(rgb)`
+    /// sets the 24-bit colour (bits above 24 are dropped) as the component's plain int;
+    /// `None` returns the stack to the item's own colour, recording a removal when the prototype sets it.
+    pub fn set_leather_color(&mut self, host: &dyn crate::Host, rgb: Option<u32>) {
+        const ID: &str = "minecraft:dyed_color";
+        match rgb {
+            Some(rgb) => {
+                // The current codec: a bare int (`horizon-items` reads it with `rgb_color_from_tag`).
+                let _ = self.set_component_value(ID, Tag::Int((rgb & 0x00FF_FFFF) as i32));
+            }
+            None => {
+                let default = host.item_default_component(self.item, ID);
+                self.remove_component_value(ID, default.is_some());
+            }
+        }
+    }
+
+    /// The stacks inside this stack, one level down: its `minecraft:container` (a shulker box, a
+    /// chest or barrel item) in the order stored, then its `minecraft:bundle_contents` (a bundle).
+    /// Read from the stack's own components, as `from_nbt` reads an item: an entry whose item the
+    /// host does not know, whose count is zero or that is malformed is left out, and at most
+    /// 256 entries of each are read. Empty for a stack with neither component. Call it again on
+    /// a result to go further down, or use `nesting_depth`.
+    pub fn contained_stacks(&self, host: &dyn crate::Host) -> Vec<ItemStack> {
+        let mut stacks = Vec::new();
+        if let Some(Tag::List(entries)) = self.component_value("minecraft:container") {
+            for entry in entries.iter().take(MAX_CONTAINED) {
+                let Tag::Compound(entry) = entry else {
+                    continue;
+                };
+                if let Some(Tag::Compound(item)) = entry.get(&JavaString::from("item"))
+                    && let Some(stack) = Self::from_nbt(host, item)
+                {
+                    stacks.push(stack);
+                }
+            }
+        }
+        if let Some(Tag::List(entries)) = self.component_value("minecraft:bundle_contents") {
+            for entry in entries.iter().take(MAX_CONTAINED) {
+                if let Tag::Compound(item) = entry
+                    && let Some(stack) = Self::from_nbt(host, item)
+                {
+                    stacks.push(stack);
+                }
+            }
+        }
+        stacks
+    }
+    /// How many containers deep this stack nests: 0 for a stack that holds no stack, 1 for a
+    /// shulker box of plain items, 2 for one with a bundle inside, and so on. The walk stops at
+    /// 64 levels and answers 64, so a hostile item cannot make it deep or slow; with at most
+    /// 256 entries per level it also stops after 65,536 stacks in all.
+    pub fn nesting_depth(&self, host: &dyn crate::Host) -> u32 {
+        let mut budget = MAX_NESTING_VISITS;
+        let patch = self.components().map(|patch| patch.as_nbt());
+        Self::nesting_depth_within(host, patch, MAX_NESTING, &mut budget).min(MAX_NESTING)
+    }
+    /// The depth below the component patch `patch`, walking the borrowed NBT: no descendant is
+    /// cloned, so a hostile deep item costs no copies of its payloads.
+    fn nesting_depth_within(
+        host: &dyn crate::Host,
+        patch: Option<&Compound>,
+        levels: u32,
+        budget: &mut usize,
+    ) -> u32 {
+        let Some(patch) = patch else {
+            return 0;
+        };
+        if levels == 0 {
+            return 0;
+        }
+        let mut deepest = 0;
+        for inner in Self::contained_patches(host, patch) {
+            if *budget == 0 {
+                return MAX_NESTING;
+            }
+            *budget -= 1;
+            deepest = deepest.max(1 + Self::nesting_depth_within(host, inner, levels - 1, budget));
+        }
+        deepest
+    }
+    /// The component patches (None for an item with none) of the stacks `contained_stacks` would
+    /// read from `patch`, in the same order, with the same filtering of entries `from_nbt` refuses.
+    fn contained_patches<'a>(
+        host: &dyn crate::Host,
+        patch: &'a Compound,
+    ) -> Vec<Option<&'a Compound>> {
+        let own = |id: &str| {
+            if patch.contains_key(&JavaString::from(format!("!{id}").as_str())) {
+                return None;
+            }
+            patch.get(&JavaString::from(id))
+        };
+        let mut found = Vec::new();
+        if let Some(Tag::List(entries)) = own("minecraft:container") {
+            for entry in entries.iter().take(MAX_CONTAINED) {
+                if let Tag::Compound(entry) = entry
+                    && let Some(Tag::Compound(item)) = entry.get(&JavaString::from("item"))
+                    && let Some(inner) = Self::readable_item(host, item)
+                {
+                    found.push(inner);
+                }
+            }
+        }
+        if let Some(Tag::List(entries)) = own("minecraft:bundle_contents") {
+            for entry in entries.iter().take(MAX_CONTAINED) {
+                if let Tag::Compound(item) = entry
+                    && let Some(inner) = Self::readable_item(host, item)
+                {
+                    found.push(inner);
+                }
+            }
+        }
+        found
+    }
+    /// `from_nbt`'s checks on an item compound without building the stack: Some(its component
+    /// patch) when it reads, None when `from_nbt` would refuse it.
+    fn readable_item<'a>(
+        host: &dyn crate::Host,
+        item: &'a Compound,
+    ) -> Option<Option<&'a Compound>> {
+        let Tag::String(id) = item.get(&JavaString::from("id"))? else {
+            return None;
+        };
+        let id = crate::Identifier::parse(&id.to_string_lossy()).ok()?;
+        let key = host.item_key(&id)?;
+        let count = match item.get(&JavaString::from("count")) {
+            None => 1,
+            Some(value) => damage_value(value).ok()?,
+        };
+        Self::new(key, count)?;
+        match item.get(&JavaString::from("components")) {
+            Some(Tag::Compound(patch)) => {
+                patch_damage(patch).ok()?;
+                Some(Some(patch))
+            }
+            None => Some(None),
+            _ => None,
+        }
+    }
     /// Encode the item NBT escape using this host's canonical id, never a process-local key.
     /// Returns None when id metadata is unavailable. Only components present on the
     /// stack are written; effective defaults and maxima belong to the items host area.
@@ -551,6 +1068,42 @@ impl ItemStack {
         }
         Some(value)
     }
+
+    /// Encode native mod storage with provenance. Use `to_nbt` for vanilla data.
+    pub fn to_saved_nbt(&self, host: &dyn crate::Host) -> Option<Compound> {
+        let mut value = self.to_nbt(host)?;
+        if self.origin.is_tracked() || self.nested.iter().any(|id| id.is_tracked()) {
+            let ids = std::iter::once(self.origin)
+                .chain(self.nested.iter().copied())
+                .map(|id| id.raw() as i64)
+                .collect();
+            if !self.nested.is_empty()
+                && let Some(binding) = saved_child_binding(&value)
+            {
+                value.insert(JavaString::from("horizon:provenance_binding"), binding);
+            }
+            value.insert(JavaString::from("horizon:provenance"), Tag::LongArray(ids));
+        }
+        Some(value)
+    }
+}
+
+fn saved_child_binding(value: &Compound) -> Option<Tag> {
+    let Tag::Compound(patch) = value.get(&JavaString::from("components"))? else {
+        return None;
+    };
+    let children: Compound = ["minecraft:container", "minecraft:bundle_contents"]
+        .into_iter()
+        .filter_map(|key| {
+            let key = JavaString::from(key);
+            Some((key.clone(), patch.get(&key)?.clone()))
+        })
+        .collect();
+    (!children.is_empty()).then_some(Tag::Compound(children))
+}
+
+fn nested_component(id: &str) -> bool {
+    matches!(id, "minecraft:container" | "minecraft:bundle_contents")
 }
 
 pub(crate) fn unsigned_tag(value: u32) -> Tag {
@@ -587,281 +1140,7 @@ mod tests {
 
     include!("item_stack_damage_tests.rs");
     include!("item_stack_component_tests.rs");
+    include!("item_stack_provenance_fuzz_tests.rs");
 
-    /// A host whose text NBT is the literal string, and which refuses "bad".
-    struct TextNbt;
-    impl crate::prelude::TextHost for TextNbt {
-        fn text_from_nbt(&self, tag: &Tag) -> Result<Option<crate::Text>, crate::TextFormError> {
-            Ok(match tag {
-                Tag::String(s) => Some(crate::Text::literal(s.to_string_lossy())),
-                _ => None,
-            })
-        }
-        fn text_to_nbt(&self, text: &crate::Text) -> Result<Tag, crate::TextFormError> {
-            match &text.content {
-                crate::text::TextContent::Literal(s) if s == "bad" => {
-                    Err(crate::TextFormError::Malformed)
-                }
-                crate::text::TextContent::Literal(s) => Ok(Tag::String(s.as_str().into())),
-                _ => Err(crate::TextFormError::Malformed),
-            }
-        }
-    }
-    impl crate::Host for TextNbt {
-        fn backend(&self) -> Option<crate::BackendRef<'_>> {
-            None
-        }
-    }
-    /// Its items have no prototype defaults.
-    impl crate::prelude::ItemsHost for TextNbt {
-        fn item_key(&self, _: &crate::Identifier) -> Option<ItemKey> {
-            None
-        }
-        fn item_default_component(&self, _: ItemKey, _: &str) -> Option<Tag> {
-            None
-        }
-    }
-    crate::impl_host_areas!(TextNbt, except(text, items));
-
-    #[test]
-    fn set_display_writes_and_clears_the_name_and_lore_components() {
-        let name = |stack: &ItemStack| {
-            stack.components().and_then(|c| {
-                c.as_nbt()
-                    .get(&JavaString::from("minecraft:custom_name"))
-                    .cloned()
-            })
-        };
-        let lore = |stack: &ItemStack| {
-            stack
-                .components()
-                .and_then(|c| c.as_nbt().get(&JavaString::from("minecraft:lore")).cloned())
-        };
-        let mut stack = ItemStack::of(ItemKey(0));
-        let lines = [crate::Text::literal("one"), crate::Text::literal("two")];
-        stack
-            .set_display(&TextNbt, Some(&crate::Text::literal("Sword")), &lines)
-            .unwrap();
-        assert_eq!(name(&stack), Some(Tag::String("Sword".into())));
-        assert_eq!(
-            lore(&stack),
-            Some(Tag::List(vec![
-                Tag::String("one".into()),
-                Tag::String("two".into())
-            ]))
-        );
-        // A refused text changes nothing.
-        let before = stack.clone();
-        assert_eq!(
-            stack.set_display(&TextNbt, None, &[crate::Text::literal("bad")]),
-            Err(crate::TextFormError::Malformed)
-        );
-        assert_eq!(stack, before);
-        stack.set_display(&TextNbt, None, &[]).unwrap();
-        assert!(stack.components().is_none(), "both components removed");
-    }
-
-    /// The name and lore `set_display` wrote read back, a stack with none reads empty, a line that is
-    /// not a text is left out, and the model data's floats and strings read in order.
-    #[test]
-    fn display_and_custom_model_data_read_back() {
-        let mut stack = ItemStack::of(ItemKey(0));
-        assert_eq!(stack.display_name(&TextNbt), None);
-        assert!(stack.lore(&TextNbt).is_empty());
-        assert!(stack.custom_model_data_floats().is_empty());
-        let lines = [crate::Text::literal("one"), crate::Text::literal("two")];
-        stack
-            .set_display(&TextNbt, Some(&crate::Text::literal("Sword")), &lines)
-            .unwrap();
-        assert_eq!(
-            stack.display_name(&TextNbt),
-            Some(crate::Text::literal("Sword"))
-        );
-        assert_eq!(stack.lore(&TextNbt), lines);
-        stack
-            .set_component_value(
-                "minecraft:lore",
-                Tag::List(vec![
-                    Tag::String("a".into()),
-                    Tag::Int(3),
-                    Tag::String("b".into()),
-                ]),
-            )
-            .unwrap();
-        assert_eq!(
-            stack.lore(&TextNbt),
-            [crate::Text::literal("a"), crate::Text::literal("b")]
-        );
-        let mut data = Compound::new();
-        data.insert(
-            JavaString::from("floats"),
-            Tag::List(vec![
-                Tag::Float(1.5f32.to_bits()),
-                Tag::Float(7.0f32.to_bits()),
-            ]),
-        );
-        data.insert(
-            JavaString::from("strings"),
-            Tag::List(vec![Tag::String("gem".into())]),
-        );
-        stack
-            .set_component_value("minecraft:custom_model_data", Tag::Compound(data))
-            .unwrap();
-        assert_eq!(stack.custom_model_data_floats(), [1.5, 7.0]);
-        assert_eq!(stack.custom_model_data_strings(), ["gem".to_owned()]);
-    }
-
-    /// A patch holding a component and its removal marker reads as removed; model-data floats
-    /// take any numeric tag.
-    #[test]
-    fn removal_markers_hide_components_and_floats_take_any_number() {
-        let mut stack = ItemStack::of(ItemKey(0));
-        let mut data = Compound::new();
-        data.insert(
-            JavaString::from("floats"),
-            Tag::List(vec![
-                Tag::Int(1),
-                Tag::Double(2.5f64.to_bits()),
-                Tag::String("x".into()),
-            ]),
-        );
-        let mut patch = Compound::new();
-        patch.insert(
-            JavaString::from("minecraft:custom_name"),
-            Tag::String("Sword".into()),
-        );
-        patch.insert(
-            JavaString::from("minecraft:lore"),
-            Tag::List(vec![Tag::String("a".into())]),
-        );
-        patch.insert(
-            JavaString::from("minecraft:custom_model_data"),
-            Tag::Compound(data),
-        );
-        stack.set_components(patch.clone()).unwrap();
-        assert_eq!(stack.custom_model_data_floats(), [1.0, 2.5]);
-        for id in ["custom_name", "lore", "custom_model_data"] {
-            patch.insert(
-                JavaString::from(format!("!minecraft:{id}").as_str()),
-                Tag::Compound(Compound::new()),
-            );
-        }
-        stack.set_components(patch).unwrap();
-        assert_eq!(stack.display_name(&TextNbt), None);
-        assert!(stack.lore(&TextNbt).is_empty());
-        assert!(stack.custom_model_data_floats().is_empty());
-        assert!(stack.custom_model_data_strings().is_empty());
-    }
-
-    /// [`TextNbt`] over an item whose prototype supplies a name and a lore.
-    struct Prototyped;
-    impl crate::prelude::TextHost for Prototyped {
-        fn text_to_nbt(&self, text: &crate::Text) -> Result<Tag, crate::TextFormError> {
-            TextNbt.text_to_nbt(text)
-        }
-    }
-    impl crate::prelude::ItemsHost for Prototyped {
-        fn item_key(&self, _: &crate::Identifier) -> Option<ItemKey> {
-            None
-        }
-        fn item_default_component(&self, _: ItemKey, id: &str) -> Option<Tag> {
-            matches!(id, "minecraft:custom_name" | "minecraft:lore")
-                .then(|| Tag::String("default".into()))
-        }
-    }
-    impl crate::Host for Prototyped {
-        fn backend(&self) -> Option<crate::BackendRef<'_>> {
-            None
-        }
-    }
-    crate::impl_host_areas!(Prototyped, except(text, items));
-
-    /// More than 256 lore lines is refused before either component changes, and clearing the name
-    /// or the lore of an item whose prototype supplies one records a removal.
-    #[test]
-    fn set_display_limits_the_lore_and_records_the_removal_of_a_prototype_default() {
-        let mut stack = ItemStack::of(ItemKey(0));
-        let lines = vec![crate::Text::literal("l"); 257];
-        let before = stack.clone();
-        assert_eq!(
-            stack.set_display(&TextNbt, Some(&crate::Text::literal("Sword")), &lines),
-            Err(crate::TextFormError::Malformed)
-        );
-        assert_eq!(stack, before, "neither component changed");
-        stack
-            .set_display(&TextNbt, None, &vec![crate::Text::literal("l"); 256])
-            .unwrap();
-        assert!(stack.components().is_some());
-        // no prototype default: clearing leaves no trace; with one, the removal is recorded
-        let mut plain = ItemStack::of(ItemKey(0));
-        plain.set_display(&TextNbt, None, &[]).unwrap();
-        assert!(plain.components().is_none());
-        let mut named = ItemStack::of(ItemKey(0));
-        named.set_display(&Prototyped, None, &[]).unwrap();
-        let patch = named.components().unwrap().as_nbt();
-        assert!(patch.contains_key(&JavaString::from("!minecraft:custom_name")));
-        assert!(patch.contains_key(&JavaString::from("!minecraft:lore")));
-    }
-
-    struct Number;
-    impl Component for Number {
-        type Value = i32;
-        fn id(&self) -> &str {
-            "test:number"
-        }
-        fn decode(&self, value: &Tag) -> Option<i32> {
-            match value {
-                Tag::Int(value) => Some(*value),
-                _ => None,
-            }
-        }
-        fn encode(&self, value: i32) -> Tag {
-            Tag::Int(value)
-        }
-    }
-
-    #[test]
-    fn count_validation_is_atomic_and_registry_independent() {
-        let key = ItemKey(0);
-        assert!(ItemStack::new(key, 0).is_none());
-        let mut stack = ItemStack::new(key, u32::MAX).unwrap();
-        assert_eq!(stack.grow(1), Err(StackError::CountOverflow));
-        assert_eq!(stack.set_count(0), Err(StackError::Empty));
-        assert_eq!(stack.count(), u32::MAX);
-        stack.set_damage(u32::MAX);
-        assert_eq!(stack.damage(), u32::MAX);
-    }
-
-    #[test]
-    fn splits_conserve_items_without_an_empty_sentinel() {
-        for n in [0, 1, 4, 5, u32::MAX] {
-            let mut stack = ItemStack::new(ItemKey(0), 4).unwrap();
-            stack.set(&Number, 17).unwrap();
-            let split = stack.split(n);
-            assert_eq!(split.taken.as_ref().map_or(0, ItemStack::count), n.min(4));
-            assert_eq!(
-                split.remainder.as_ref().map_or(0, ItemStack::count),
-                4 - n.min(4)
-            );
-            for portion in [split.taken, split.remainder].into_iter().flatten() {
-                assert_eq!(portion.get(&Number), Some(17));
-            }
-        }
-        assert!(ItemStack::of(ItemKey(0)).shrink(1).is_none());
-    }
-
-    #[test]
-    fn patches_are_lazy_and_comparisons_ignore_counts() {
-        let mut stack = ItemStack::of(ItemKey(0));
-        assert!(stack.components().is_none());
-        stack.set(&Number, 19).unwrap();
-        let mut other = stack.clone();
-        other.grow(3).unwrap();
-        assert!(stack.is_stackable_with(&other));
-        other.remove(&Number);
-        assert!(!stack.same_components(&other));
-        assert!(other.components().is_none());
-        stack.remove(&Number);
-        assert!(stack.is_stackable_with(&other));
-    }
+    include!("item_stack_tests.rs");
 }

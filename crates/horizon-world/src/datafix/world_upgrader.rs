@@ -347,7 +347,7 @@ impl RegionStorageUpgrader {
         file: &Path,
         pos: ChunkPos,
     ) -> io::Result<bool> {
-        let limits = Limits::default();
+        let limits = Limits::chunks();
         if open.reader.as_ref().is_none_or(|(path, _)| path != file) {
             open.reader = Some((file.to_path_buf(), RegionFile::open(file)?));
         }
@@ -710,6 +710,12 @@ fn work_with_threads(
     recreate: bool,
     threads: usize,
 ) {
+    if let Err(error) = crate::world_storage::require_anvil(base, "optimize world") {
+        eprintln!("{error}");
+        progress.set_status(UpgradeStatus::Failed);
+        progress.set_finished(true);
+        return;
+    }
     let started = std::time::Instant::now();
     upgrade_levels(
         base,

@@ -245,6 +245,27 @@ pub fn owned_emotes(
     Ok(emotes)
 }
 
+/// Wears `item` in `slot`, or takes it off with `None`, for the account `name`; only while they
+/// show themselves as a Horizon player (else the service answers 409).
+pub fn wear(
+    kept: &mut Kept,
+    service: &impl Call,
+    name: &str,
+    mut join: impl FnMut(&str) -> Result<(), String>,
+    slot: &str,
+    item: Option<&str>,
+) -> Result<(), String> {
+    kept.call(
+        service,
+        name,
+        &mut join,
+        "PUT",
+        "/v1/equipped",
+        &json!({ "slot": slot, "item": item }),
+    )
+    .map(|_| ())
+}
+
 /// Whether the account `name` owns at least one cosmetic (signed in as `set_visible` does).
 pub fn owns(
     service: &impl Call,
@@ -332,6 +353,10 @@ mod tests {
                 })),
                 "/v1/presence" if s == Some("svc") => Ok(json!({"listed": body["listed"]})),
                 "/v1/emote" if s == Some("svc") => Ok(json!({"emote": body["emote"]})),
+                "/v1/equipped" if s == Some("svc") => Ok(json!({
+                    "slot": body["slot"],
+                    "item": body["item"],
+                })),
                 _ => Err("HTTP 401".into()),
             }
         }
@@ -491,6 +516,31 @@ mod tests {
         ));
         play_emote(&mut kept, &service, "Alex", join, Some("wave_hello")).unwrap();
         assert_eq!(joins.get(), 2);
+    }
+
+    #[test]
+    fn wear_sends_the_slot_and_item() {
+        let service = Service::default();
+        let join = |id: &str| {
+            *service.joined.borrow_mut() = Some(id.to_owned());
+            Ok(())
+        };
+        let mut kept = Kept::default();
+        wear(&mut kept, &service, "Alex", join, "back", Some("cape_1")).unwrap();
+        wear(&mut kept, &service, "Alex", join, "back", None).unwrap();
+        let sent = service.sent.borrow();
+        let wears: Vec<(&str, &Value)> = sent
+            .iter()
+            .filter(|c| c.1 == "/v1/equipped")
+            .map(|c| (c.0.as_str(), &c.3))
+            .collect();
+        assert_eq!(
+            wears,
+            [
+                ("PUT", &json!({"slot": "back", "item": "cape_1"})),
+                ("PUT", &json!({"slot": "back", "item": Value::Null})),
+            ]
+        );
     }
 
     #[test]

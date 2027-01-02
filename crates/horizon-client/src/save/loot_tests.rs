@@ -30,12 +30,13 @@ pub(super) fn fixture() -> (BlockRegistry, Biomes) {
     .unwrap();
     fs::remove_dir_all(&root).unwrap();
     let registry = BlockRegistry::from_nbt(&Tag::compound([
-        ("DataVersion", Tag::Int(DATA_VERSION)),
+        ("DataVersion", Tag::Int(horizon_world::DATA_VERSION)),
         (
             "states",
             Tag::List(vec![
                 Tag::compound([("id", string("minecraft:air"))]),
                 Tag::compound([("id", string("minecraft:chest"))]),
+                Tag::compound([("id", string("test:crate"))]),
             ]),
         ),
         (
@@ -43,11 +44,144 @@ pub(super) fn fixture() -> (BlockRegistry, Biomes) {
             Tag::compound([
                 ("minecraft:air", Tag::Int(0)),
                 ("minecraft:chest", Tag::Int(1)),
+                ("test:crate", Tag::Int(2)),
             ]),
         ),
     ]))
     .unwrap();
     (registry, biomes)
+}
+
+#[test]
+#[ignore = "daily"]
+fn pending_mod_loot_round_trip_keeps_occupied_slots() {
+    use crate::block_entity_types::{self, BlockEntityTypes};
+    use crate::containers::{BlockEntity, ModBlockEntity, ModBlockEntityFields};
+    const CHILD: &str = "HORIZON_TEST_MOD_LOOT_ROUND_TRIP";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "save::loot_tests::pending_mod_loot_round_trip_keeps_occupied_slots",
+                "--include-ignored",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    block_entity_types::install(BlockEntityTypes::new(
+        [("test:crate".into(), "test:machine".into())].into(),
+        vec!["test:machine".into()],
+    ))
+    .unwrap();
+    assert!(crate::containers::register_mod_block_menus([(
+        "test:crate".into(),
+        "minecraft:generic_9x1".into(),
+    )]));
+    let (registry, biomes) = fixture();
+    let pos = (1, 64, 2);
+    let mut chunk = Chunk::empty(0, 0);
+    chunk.set(pos.0, pos.1, pos.2, 2);
+    let mut entity = BlockEntity::Mod(Box::new(ModBlockEntity::new(
+        "test:machine".into(),
+        ModBlockEntityFields::default(),
+    )));
+    // A block with a menu owns slots even before anyone has opened it.
+    let empty = Tag::List(Vec::new());
+    let data = block_entity_data(pos, &entity, "test:crate", None);
+    assert_eq!(data.get("Items"), Some(&empty));
+    let legacy = block_entity_data(pos, &entity, "test:slotless", None);
+    assert!(legacy.get("Items").is_none());
+    let restored = full_block_entity_data(pos, &entity, "test:crate", Some(&legacy), None, None);
+    assert_eq!(restored.get("Items"), Some(&empty));
+    let BlockEntity::Mod(machine) = &mut entity else {
+        unreachable!()
+    };
+    machine.nbt.insert("Items".into(), Tag::Int(7));
+    let opaque = block_entity_data(pos, &entity, "test:crate", None);
+    assert_eq!(opaque.get("Items"), Some(&Tag::Int(7)));
+    let (_, mut entity) = decode_block_entity(&legacy).unwrap();
+    let BlockEntity::Mod(machine) = &mut entity else {
+        unreachable!()
+    };
+    machine
+        .items
+        .push(Some(crate::items::ItemStack::new("minecraft:stick", 3)));
+    chunk.block_entities.push((pos, entity));
+    let pending = PendingContainerLoot {
+        table: string("test:loot"),
+        seed: Some(Tag::Long(42)),
+    };
+    chunk.saved = Some(Arc::new(ChunkExtras {
+        pending_loot: [(pos, pending.clone())].into_iter().collect(),
+        ..Default::default()
+    }));
+    let loaded = decode(&encode(&chunk, &registry, &biomes), &registry, &biomes).unwrap();
+    assert_eq!(loaded.saved.as_ref().unwrap().pending_loot[&pos], pending);
+    let BlockEntity::Mod(entity) = &loaded.block_entities[0].1 else {
+        panic!("lost mod container");
+    };
+    assert_eq!(entity.items[0].as_ref().unwrap().count, 3);
+    assert!(!entity.nbt.contains_key(&"LootTable".into()));
+
+    // Clear the last occupied slot while the table is still pending, then
+    // consume the table without receiving anything. Only the latter writes [].
+    let mut chunk = loaded;
+    let BlockEntity::Mod(machine) = &mut chunk.block_entities[0].1 else {
+        unreachable!()
+    };
+    machine.items[0] = None;
+    let saved = encode(&chunk, &registry, &biomes);
+    let Some(Tag::List(records)) = saved.tag.get("block_entities") else {
+        panic!("missing block entities");
+    };
+    assert!(records[0].get("Items").is_none());
+    assert_eq!(PendingContainerLoot::from_tag(&records[0]), Some(pending));
+    Arc::make_mut(chunk.saved.as_mut().unwrap())
+        .pending_loot
+        .clear();
+    for _ in 0..2 {
+        let saved = encode(&chunk, &registry, &biomes);
+        let Some(Tag::List(records)) = saved.tag.get("block_entities") else {
+            panic!("missing block entities");
+        };
+        assert_eq!(records[0].get("Items"), Some(&empty));
+        assert!(PendingContainerLoot::from_tag(&records[0]).is_none());
+        chunk = decode(&saved, &registry, &biomes).unwrap();
+    }
+}
+
+/// What a player put into a container whose loot table is missing is saved beside the table, and
+/// both are read back.
+#[test]
+fn a_container_keeps_its_items_and_its_waiting_loot_table() {
+    let (registry, biomes) = fixture();
+    let pos = (1, 64, 2);
+    let waiting = PendingContainerLoot {
+        table: string("test:gone"),
+        seed: Some(Tag::Long(42)),
+    };
+    let mut chunk = reload_loot_case(&registry, &biomes, "test:gone", 42, 0);
+    let index = (chunk.block_entities.iter())
+        .position(|(at, _)| *at == pos)
+        .unwrap();
+    let crate::containers::BlockEntity::Chest(slots) = &mut chunk.block_entities[index].1 else {
+        panic!("chest");
+    };
+    slots[5] = Some(crate::items::ItemStack::new("minecraft:diamond", 3));
+    for _ in 0..2 {
+        chunk = decode(&encode(&chunk, &registry, &biomes), &registry, &biomes).unwrap();
+        assert_eq!(chunk.saved.as_ref().unwrap().pending_loot[&pos], waiting);
+        assert_eq!(
+            chunk.block_entities[index].1.slots()[5]
+                .as_ref()
+                .unwrap()
+                .count,
+            3
+        );
+    }
 }
 
 fn reload_loot_case(
@@ -83,7 +217,8 @@ fn reload_loot_case(
                 seed: Some(Tag::Long(seed)),
             },
         )]
-        .into(),
+        .into_iter()
+        .collect(),
         ..Default::default()
     };
     // Exactly the production transition used when the player opens the chest.
@@ -170,7 +305,7 @@ fn unopened_loot_tags_round_trip_exactly() {
             .block_entities
             .push((pos, crate::containers::BlockEntity::Chest(vec![None; 27])));
         chunk.saved = Some(Arc::new(ChunkExtras {
-            pending_loot: [(pos, pending)].into(),
+            pending_loot: [(pos, pending)].into_iter().collect(),
             ..Default::default()
         }));
         for _ in 0..2 {
@@ -352,7 +487,7 @@ fn generated_structure_chest_stays_pending_after_save_and_reload() {
         TerrainResources {
             data: None,
             dir: &root.join("worldgen"),
-            registry: assets.registry,
+            registry: &assets.registry,
             biomes: &biomes,
             item_data: &items,
         },
@@ -396,11 +531,11 @@ fn generated_structure_chest_stays_pending_after_save_and_reload() {
     ));
     fs::create_dir(&dir).unwrap();
     let save = SaveDir::new(dir.clone(), LevelShape::OVERWORLD);
-    save.save(&[Arc::new(chunk)], assets.registry, &biomes)
+    save.save(&[Arc::new(chunk)], &assets.registry, &biomes)
         .unwrap();
     save.flush().unwrap();
     let reopened = SaveDir::new(dir.clone(), LevelShape::OVERWORLD);
-    let reloaded = reopened.load(43, 21, assets.registry, &biomes).unwrap();
+    let reloaded = reopened.load(43, 21, &assets.registry, &biomes).unwrap();
     assert_eq!(
         reloaded.saved.as_ref().unwrap().pending_loot.get(&CHEST),
         Some(&expected)
@@ -416,7 +551,7 @@ fn generated_structure_chest_stays_pending_after_save_and_reload() {
             .iter()
             .all(Option::is_none)
     );
-    let saved = encode(&reloaded, assets.registry, &biomes);
+    let saved = encode(&reloaded, &assets.registry, &biomes);
     let Tag::List(entities) = saved.tag.get("block_entities").unwrap() else {
         panic!()
     };
@@ -687,4 +822,137 @@ fn stored_lock_resolves_item_tags_and_decodes_subpredicates_on_command_and_reloa
             full_block_entity_data(pos, entity, "minecraft:chest", Some(source), None, None);
         assert_eq!(queried.get("components"), Some(&expected));
     }
+}
+
+#[test]
+fn randomizable_container_distinguishes_chests_and_slotless_mod_entities() {
+    use crate::containers::{BlockEntity, ModBlockEntity, ModBlockEntityFields};
+    let chest = BlockEntity::Chest(vec![None; 27]);
+    assert!(randomizable_container(&chest, "minecraft:chest"));
+
+    let slotless = BlockEntity::Mod(Box::new(ModBlockEntity::new(
+        "test:machine".to_owned(),
+        ModBlockEntityFields::default(),
+    )));
+    assert!(!randomizable_container(&slotless, "test:machine"));
+
+    let placeholder = BlockEntity::Mod(Box::new(ModBlockEntity::new(
+        String::new(),
+        ModBlockEntityFields::default(),
+    )));
+    assert!(!randomizable_container(&placeholder, "test:machine"));
+}
+
+/// A spawn egg whose saved entity type no registry holds, as a 1.10 world's upgrade leaves it.
+const OLD_EGG: &str = r#"{Slot:0b,id:"minecraft:bat_spawn_egg",count:3,components:{"minecraft:entity_data":{id:"Bat"}}}"#;
+const DECODED_EGG: &str = r#"{Slot:0b,id:"minecraft:bat_spawn_egg",count:3}"#;
+
+#[test]
+fn a_full_chunks_block_entity_items_are_decoded_against_the_worlds_registry() {
+    let (registry, biomes) = fixture();
+    let read = |input: &str| horizon_core::nbt::parse_snbt(input).unwrap().0;
+    let chest = registry.default_state("minecraft:chest").unwrap();
+    let mut chunk = Chunk::empty(0, 0);
+    chunk.set(1, 64, 2, chest.0);
+    let mut saved = encode(&chunk, &registry, &biomes);
+    let Tag::Compound(fields) = &mut saved.tag else {
+        panic!("saved chunk must be a compound");
+    };
+    fields.insert(
+        "block_entities".into(),
+        Tag::List(vec![read(&format!(
+            r#"{{id:"minecraft:chest",x:1,y:64,z:2,Items:[{OLD_EGG}]}}"#
+        ))]),
+    );
+    let tables = SaveTables::for_heightmaps(crate::assets::Properties::for_tests(&[]));
+    tables.install_saved_item_registry(Arc::default());
+    let items = |saved: &NamedTag| {
+        let loaded = decode_with(
+            saved,
+            &registry,
+            &biomes,
+            Some(&tables),
+            ColumnLayout::VANILLA,
+        )
+        .expect("load chunk");
+        loaded.saved.as_ref().unwrap().block_entity_sources[0]
+            .1
+            .get("Items")
+            .cloned()
+    };
+    assert_eq!(items(&saved), Some(Tag::List(vec![read(DECODED_EGG)])));
+
+    // A strict read, as crash recovery does before it rewrites a chunk, changes nothing.
+    let context = BackendContext {
+        registry: &registry,
+        biomes: &biomes,
+        tables: Some(&tables),
+        shape: LevelShape::OVERWORLD,
+    };
+    let mut rest = Chunk::empty(0, 0);
+    rest.set(1, 64, 2, chest.0);
+    decode_rest_strict(&saved, &mut rest, &context).expect("a lossless read");
+    let full = decode_saved_full_strict(&saved, &context).expect("a lossless read");
+    for chunk in [rest, full] {
+        assert_eq!(
+            chunk.saved.as_ref().unwrap().block_entity_sources[0]
+                .1
+                .get("Items"),
+            Some(&Tag::List(vec![read(OLD_EGG)]))
+        );
+    }
+
+    // One without a position does not load, and is kept as saved.
+    let lost = read(&format!(r#"{{id:"minecraft:chest",Items:[{OLD_EGG}]}}"#));
+    let mut unplaced = saved.clone();
+    put(
+        &mut unplaced.tag,
+        "block_entities",
+        Tag::List(vec![lost.clone()]),
+    );
+    let loaded = decode_with(
+        &unplaced,
+        &registry,
+        &biomes,
+        Some(&tables),
+        ColumnLayout::VANILLA,
+    )
+    .expect("load chunk");
+    assert_eq!(loaded.saved.as_ref().unwrap().block_entities, [lost]);
+
+    // A proto chunk's block entities are saved again as they were.
+    let mut proto = saved.clone();
+    let Tag::Compound(fields) = &mut proto.tag else {
+        unreachable!()
+    };
+    fields.insert("status".into(), Tag::String("minecraft:features".into()));
+    let loaded = decode_proto(
+        &proto,
+        &registry,
+        &biomes,
+        Some(&tables),
+        ColumnLayout::VANILLA,
+    )
+    .expect("load proto chunk");
+    let again = encode_proto(&loaded, &registry, &biomes, None, LevelShape::OVERWORLD);
+    let block_entities = |saved: &NamedTag| saved.tag.get("block_entities").cloned();
+    assert_eq!(block_entities(&again), block_entities(&proto));
+}
+
+/// The world's opener is read before its registry is loaded.
+#[test]
+fn the_openers_saved_items_are_decoded_once_the_registry_is_loaded() {
+    let read = |input: &str| horizon_core::nbt::parse_snbt(input).unwrap().0;
+    let tag = read(&format!("{{Inventory:[{OLD_EGG}],EnderItems:[{OLD_EGG}]}}"));
+    let mut level = Level::default();
+    level.read_player(&tag);
+    level.player_extra = Some(tag);
+    level.drop_undecodable_items(&Default::default());
+    assert_eq!(
+        level.inventory,
+        [(0, "minecraft:bat_spawn_egg".to_owned(), 3, 0)]
+    );
+    assert!(level.inventory_components.is_empty());
+    let kept = level.ender_items[0].as_ref().expect("the egg");
+    assert_eq!((kept.count, &kept.extra), (3, &None));
 }

@@ -46,7 +46,7 @@ fn maker(root: &Path) -> impl Fn(&str) -> Result<Instance, String> + '_ {
             icon: None,
             group: None,
             version: None,
-            channel: Default::default(),
+            held: Default::default(),
             native_profile: crate::native_mods::Profile::Optimized,
             played: Duration::ZERO,
             last_played: None,
@@ -59,19 +59,10 @@ fn maker(root: &Path) -> impl Fn(&str) -> Result<Instance, String> + '_ {
 const NONE: &dyn Fn(&str, f32) = &|_, _| {};
 
 /// Bytes `build_import::is_game` accepts as a game build: this platform's
-/// executable magic followed by the mod API mark every Horizon program
+/// executable magic followed by the mod API mark every KNG Client program
 /// carries. Not a real program -- `what` only has to recognise one.
 fn fake_program() -> Vec<u8> {
-    let magic: &[u8] = if cfg!(windows) {
-        b"MZ"
-    } else if cfg!(target_os = "macos") {
-        &[0xcf, 0xfa, 0xed, 0xfe]
-    } else {
-        b"ELF"
-    };
-    let mut bytes = magic.to_vec();
-    bytes.extend_from_slice(&horizon_platform::mod_package::game_identity::MARK);
-    bytes
+    crate::test_support::game_program::program(b"")
 }
 
 #[test]
@@ -389,7 +380,8 @@ fn a_zip_bomb_stops_at_the_limit_and_leaves_nothing() {
         ],
     );
     assert!(fs::metadata(&bomb).unwrap().len() < 4 << 10);
-    let refused = import_any(&bomb, NONE, &maker(&made), false, 16 << 10).unwrap_err();
+    let refused =
+        import_any(&bomb, NONE, &maker(&made), false, 16 << 10, download::fetch).unwrap_err();
     assert!(refused.contains("more than 16 KiB"), "{refused}");
     assert!(!made.join("bomb").exists(), "the half-made instance goes");
     // Under the limit, all of it comes in; the limit counts every file together.
@@ -401,7 +393,7 @@ fn a_zip_bomb_stops_at_the_limit_and_leaves_nothing() {
             ("servers.dat", &[2u8; 8 << 10]),
         ],
     );
-    let i = import_any(&two, NONE, &maker(&made), false, 16 << 10).unwrap();
+    let i = import_any(&two, NONE, &maker(&made), false, 16 << 10, download::fetch).unwrap();
     assert_eq!(fs::read(i.home.join("servers.dat")).unwrap().len(), 8 << 10);
     let three = dir.join("three.zip");
     zip_file(
@@ -411,7 +403,15 @@ fn a_zip_bomb_stops_at_the_limit_and_leaves_nothing() {
             ("servers.dat", &[2u8; 8 << 10 | 1]),
         ],
     );
-    assert!(import_any(&three, NONE, &maker(&made), false, 16 << 10).is_err());
+    assert!(import_any(
+        &three,
+        NONE,
+        &maker(&made),
+        false,
+        16 << 10,
+        download::fetch
+    )
+    .is_err());
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -431,7 +431,8 @@ fn a_mrpack_bomb_stops_at_the_limit_too() {
             ("overrides/kubejs/data.bin", &[0u8; 64 << 10]),
         ],
     );
-    let refused = import_any(&pack, NONE, &maker(&made), true, 16 << 10).unwrap_err();
+    let refused =
+        import_any(&pack, NONE, &maker(&made), true, 16 << 10, download::fetch).unwrap_err();
     assert!(refused.contains("more than 16 KiB"), "{refused}");
     assert!(!made.join("bomb").exists(), "the half-made instance goes");
     fs::remove_dir_all(&dir).unwrap();

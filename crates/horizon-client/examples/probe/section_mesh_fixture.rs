@@ -92,12 +92,9 @@ fn scene(
         let i = chunk_index(x, z)?;
         let s = ((y - MIN_Y) >> 4) as usize;
         let section = Arc::make_mut(&mut chunks[i].sections[s]);
-        if let Light::Uniform(v) = section.light {
-            section.light = Light::Full(Box::new([v; 4096]));
-        }
-        if let Light::Full(values) = &mut section.light {
-            values[index(x, y, z)] = packed(int(&cell[3])?, int(&cell[4])?);
-        }
+        let mut values = section.light.to_array();
+        values[index(x, y, z)] = packed(int(&cell[3])?, int(&cell[4])?);
+        section.light = Light::full(&values);
     }
     let (mut zoom, mut blend_radius) = (BiomeZoom::new(0), 2);
     let smooth_lighting = row["smooth"].as_bool().unwrap_or(true);
@@ -146,6 +143,7 @@ fn scene(
         leaf_culling: LeafCullingMode::Off,
         hidden_states: &[],
         part_tables: Default::default(),
+        model_data: &[],
     };
     let section_y = int(&row["section_y"])?;
     let started = Instant::now();
@@ -189,9 +187,10 @@ fn scene(
 }
 pub fn main() -> Result<()> {
     let args: Vec<_> = crate::args().skip(1).collect();
-    if args.len() != 3 {
+    if args.len() != 3 && args.len() != 4 {
         return Err(
-            "usage: section_mesh_fixture RESOURCES (INPUT.jsonl | facts) OUTPUT.jsonl".into(),
+            "usage: section_mesh_fixture RESOURCES (INPUT.jsonl | facts) OUTPUT.jsonl [FACTS.jsonl]"
+                .into(),
         );
     }
     let root = PathBuf::from(&args[0]);
@@ -199,11 +198,11 @@ pub fn main() -> Result<()> {
     let render = assets.reload(&horizon_assets::resource_source::ResourceRoot::directory(
         root.to_path_buf(),
     ))?;
-    let facts = BlockFacts::load(&root, assets.registry)?;
+    let facts = BlockFacts::load(&root, &assets.registry)?;
     let mut biomes = Biomes::load(&horizon_assets::resource_source::ResourceRoot::directory(
         root.to_path_buf(),
     ))?;
-    let visibility = models::load_visibility(&root, assets.registry)?;
+    let visibility = models::load_visibility(&root, &assets.registry)?;
     let tables = MeshTables::new(&assets, &render, &facts, visibility, None)?;
     let names: BTreeMap<u32, &str> = render
         .sprite_layers
@@ -211,8 +210,10 @@ pub fn main() -> Result<()> {
         .map(|(name, layer)| (*layer, name.as_str()))
         .collect();
     let pristine = biomes.list.clone();
-    let mut output = BufWriter::new(fs::File::create(&args[2])?);
-    if args[1] == "facts" {
+    let facts_only = args[1] == "facts";
+    if facts_only || args.len() == 4 {
+        let path = if facts_only { &args[2] } else { &args[3] };
+        let mut output = BufWriter::new(fs::File::create(path)?);
         // The per-state facts the mesher derives, in the oracle's order and positions.
         let positions = [(0, 0), (5, -3), (-17, 31), (123, -456), (9, 2)];
         for id in 0..assets.registry.len() as u32 {
@@ -231,8 +232,11 @@ pub fn main() -> Result<()> {
             output.write_all(b"\n")?;
         }
         output.flush()?;
-        return Ok(());
+        if facts_only {
+            return Ok(());
+        }
     }
+    let mut output = BufWriter::new(fs::File::create(&args[2])?);
     let (mut elapsed, mut sections) = (Duration::ZERO, 0u32);
     for line in BufReader::new(fs::File::open(&args[1])?).lines() {
         let row: Value = serde_json::from_str(&line?)?;

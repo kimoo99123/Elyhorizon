@@ -20,7 +20,7 @@ The codec returns NBT unchanged to `SaveDir`, which owns data fixes and status d
 
 The default codec is zstd level 1. The level affects only encoding. The encoder writes the content
 size and checksum in the frame; there is no separate size prefix. The decoder limits decompressed
-output to 64 MiB. Any compliant zstd decoder can read the frames, independent of the zrip library.
+output to 1 GiB. Any compliant zstd decoder can read the frames, independent of the zrip library.
 
 ## Native payload version 1
 
@@ -76,6 +76,11 @@ placeholders for missing datapacks have load-order-dependent IDs and cannot be s
 a backend must retain such a chunk as NBT or refuse the save rather than drop the unknown names.
 Any table mismatch is an error. There is no implicit remap.
 
+Encode and decode calls supply the current dimension context, even before the optional save
+tables are ready. The codec caches ID-table hashes, and a tracker can reuse a durable base
+only with the same ID tables. Block entity revisions are unique across stores in one process;
+the codec's tag cache can survive a level reopening without reusing a tag from another store.
+
 ## Cumulative deltas and durability
 
 Read one full base and at most one delta. A delta cannot stand alone. After validation of
@@ -126,5 +131,5 @@ independently must leave `D1` alone until `B2` is durable. Recovery can then see
 without its last synced changes. Every individual record replacement must itself recover
 as the old or new record, not a torn record.
 
-Compressed and uncompressed records are capped at 64 MiB, each tick list at 1,048,576 entries,
-and NBT at 1,048,576 nodes and depth 128.
+Compressed and uncompressed records are capped at 1 GiB, as is embedded NBT. Each tick list is
+capped at 1,048,576 entries. NBT uses the chunk limits of 134,217,728 nodes and depth 512.

@@ -442,7 +442,9 @@ pub fn stored_component_equal(id: &str, a: &ItemStack, b: &ItemStack) -> bool {
         "minecraft:dyed_color" => a.dyed_color == b.dyed_color,
         "minecraft:ominous_bottle_amplifier" => a.ominous_amplifier == b.ominous_amplifier,
         "minecraft:map_post_processing" => a.map_post_processing == b.map_post_processing,
-        "minecraft:writable_book_content" => a.writable_pages == b.writable_pages,
+        "minecraft:writable_book_content" => {
+            a.writable_pages == b.writable_pages && a.writable_filtered_matches(b)
+        }
         "minecraft:written_book_content" => a.written == b.written,
         "minecraft:suspicious_stew_effects" => a.stew_effects == b.stew_effects,
         "minecraft:pot_decorations" => match (&a.pot_decorations, &b.pot_decorations) {
@@ -614,6 +616,40 @@ impl<'a> MobVisibility<'a> {
             visibility,
         })
     }
+}
+
+/// A saved `mob_visibility` with the entity types its holder set names: one id,
+/// a `#tag` of `tags`, or a list of ids.
+pub fn mob_visibility(
+    value: &Tag,
+    tags: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+) -> Option<crate::items::MobVisibility> {
+    let parsed = MobVisibility::parse(value)?;
+    let full = |id: &str| match id.contains(':') {
+        true => id.to_owned(),
+        false => format!("minecraft:{id}"),
+    };
+    let targeting = match parsed.targets {
+        Tag::String(target) => {
+            let target = target.to_string_lossy();
+            match target.strip_prefix('#') {
+                Some(tag) => tags.get(&full(tag)).cloned().unwrap_or_default(),
+                None => [full(&target)].into(),
+            }
+        }
+        Tag::List(targets) => targets
+            .iter()
+            .filter_map(|target| match target {
+                Tag::String(target) => Some(full(&target.to_string_lossy())),
+                _ => None,
+            })
+            .collect(),
+        _ => return None,
+    };
+    Some(crate::items::MobVisibility {
+        targeting,
+        visibility: parsed.visibility,
+    })
 }
 
 fn mob_visibility_equal(a: Option<&Tag>, b: Option<&Tag>) -> bool {

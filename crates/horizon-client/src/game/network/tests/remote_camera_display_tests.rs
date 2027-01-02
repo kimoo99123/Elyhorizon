@@ -20,11 +20,35 @@ fn a_server_camera_on_a_display_takes_the_view_from_the_player() {
         frames: &[],
         tnts: &[],
         displays: &displays,
+        dropped: &[],
+        orbs: &[],
+        falling: &[],
+        paintings: &[],
+        cushions: &[],
+        others: &[],
+        carts: &[],
+        bolts: &[],
+        crystals: &[],
+        breaths: &[],
+        interactions: &Default::default(),
+        remote_knots: &Default::default(),
+        knots: &[],
+        hook: None,
+        remote_hooks: &[],
+        tridents: &[],
+        rockets: &[],
+        ominous: &[],
+        fangs: &[],
+        projectiles: &[],
+        thrown_potions: &[],
+        clouds: &[],
+        general: &[],
+        dragons: &Default::default(),
     };
 
     // The packet names the display: the camera leaves the player (id 5).
-    let camera = camera_after_packet(None, 5, 21, entities.holds(21));
-    assert_eq!(camera, Some(21));
+    let camera = camera_after_packet(None, 5, 21, entities.view(21).is_some());
+    assert_eq!(camera, Some(super::ServerCamera::Entity(21)));
 
     // `Camera.alignWithEntity`: the display's position and yaw, its eyes at
     // its feet (`EntityType.ITEM_DISPLAY` is `sized(0.0F, 0.0F)`), not living.

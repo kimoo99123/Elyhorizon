@@ -163,6 +163,13 @@ pub const DOCK_H: f32 = 50.0;
 pub const BUTTON_H: f32 = 20.0;
 /// A row's name and control, from its group panel's edges.
 pub const INSET: f32 = 10.0;
+/// A slider's value beside its track, and the gap between them.
+pub const SLIDER_VALUE_W: f32 = 76.0;
+pub const SLIDER_VALUE_GAP: f32 = 6.0;
+/// The handle's middle stops this far from the track's ends.
+pub const SLIDER_END: f32 = 5.0;
+/// Round a segment's label.
+const SEGMENT_PAD: f32 = 5.0;
 
 pub fn fill(batch: &mut HudBatch, atlas: &HudAtlas, [x, y, w, h]: [f32; 4], color: u32) {
     batch.fill(atlas, x, y, w, h, color);
@@ -382,7 +389,8 @@ fn scrolling_label(
         color,
     );
 }
-/// A slider: its value over a thin track filled in the accent up to the handle at `position`.
+/// A slider: a thin track filled in the accent up to the handle at `position`, its value at the
+/// right end of `rect`; or vanilla's, the value on the track.
 pub fn slider(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
@@ -395,34 +403,198 @@ pub fn slider(
         return vanilla::slider(batch, atlas, rect, value, position, (hover, live));
     }
     let [x, y, w, h] = rect;
-    let color = if live { WHITE } else { muted() };
-    scrolling_label(
-        batch,
-        atlas,
-        value,
-        [x + 2.0, y + 1.0, w - 4.0],
-        (y, h),
-        color,
-    );
-    let line = y + h - 3.0;
-    let at = x + (position.clamp(0.0, 1.0) * (w - 4.0)).round();
-    fill(batch, atlas, [x, line, w, 2.0], track_fill());
-    fill(
-        batch,
-        atlas,
-        [x, line, at - x, 2.0],
-        if live { accent() } else { muted() },
-    );
-    let handle = [at, line - 3.0, 4.0, 8.0];
-    fill(
-        batch,
-        atlas,
-        handle,
-        if live { handle_fill() } else { muted() },
-    );
-    if hover && live {
-        ring(batch, atlas, [at - 1.0, line - 4.0, 6.0, 10.0], accent());
+    let ty = y + ((h - 8.0) / 2.0).floor();
+    let color = match (live, hover) {
+        (false, _) => muted(),
+        (true, true) => WHITE,
+        (true, false) => soft(),
+    };
+    // The value ends where every row's control does; a long one slides in its own room.
+    let room = SLIDER_VALUE_W.min(w);
+    let shown = atlas.font.width_text(&value.resolved());
+    if shown <= room {
+        batch.text_styled(atlas, value, x + w - shown, ty, color, true);
+    } else {
+        scrolling_label(batch, atlas, value, [x + w - room, ty, room], (y, h), color);
     }
+    let track = w - room - SLIDER_VALUE_GAP;
+    let line = y + (h / 2.0).floor() - 1.0;
+    // The handle's middle follows the pointer (`Columns::slider_at`).
+    let at = (x + SLIDER_END + position.clamp(0.0, 1.0) * (track - 2.0 * SLIDER_END)).round();
+    let start = x + SLIDER_END - 2.0;
+    let end = x + track - SLIDER_END + 2.0;
+    fill(batch, atlas, [start, line, end - start, 2.0], track_fill());
+    let filled = if live { accent() } else { muted() };
+    fill(batch, atlas, [start, line, at - start, 2.0], filled);
+    let handle = if live { handle_fill() } else { muted() };
+    fill(batch, atlas, [at - 2.0, line - 3.0, 4.0, 8.0], handle);
+    if hover && live {
+        ring(batch, atlas, [at - 3.0, line - 4.0, 6.0, 10.0], accent());
+    }
+}
+/// A slider over the colours it goes through (`ramp`, evenly spaced), its value where every
+/// slider has it. On vanilla's surfaces the value is on the track, as vanilla's sliders have it.
+pub fn ramp_slider(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    [x, y, w, h]: [f32; 4],
+    value: &Text,
+    position: f32,
+    ramp: &[u32],
+    lit: bool,
+) {
+    let ty = y + ((h - 8.0) / 2.0).floor();
+    let shown = atlas.font.width_text(&value.resolved());
+    let track = if vanilla_surfaces() {
+        w
+    } else {
+        w - SLIDER_VALUE_W.min(w) - SLIDER_VALUE_GAP
+    };
+    let bar = if vanilla_surfaces() {
+        [x, y + 1.0, w, h - 2.0]
+    } else {
+        let start = x + SLIDER_END - 2.0;
+        [start, y + 4.0, track - 2.0 * SLIDER_END + 4.0, h - 8.0]
+    };
+    let [bx, by, bw, bh] = bar;
+    fill(
+        batch,
+        atlas,
+        [bx - 1.0, by - 1.0, bw + 2.0, bh + 2.0],
+        SWATCH_EDGE,
+    );
+    let each = bw / ramp.len().saturating_sub(1).max(1) as f32;
+    for (i, pair) in ramp.windows(2).enumerate() {
+        let part = [bx + i as f32 * each, by, each, bh];
+        batch.fill_corners(atlas, part, [pair[0], pair[1], pair[1], pair[0]]);
+    }
+    let at = (x + SLIDER_END + position.clamp(0.0, 1.0) * (track - 2.0 * SLIDER_END)).round();
+    let handle = [at - 2.0, by - 2.0, 4.0, bh + 4.0];
+    fill(batch, atlas, handle, SWATCH_EDGE);
+    fill(batch, atlas, [at - 1.0, by - 1.0, 2.0, bh + 2.0], WHITE);
+    if lit {
+        ring(batch, atlas, [at - 3.0, by - 3.0, 6.0, bh + 6.0], accent());
+    }
+    let tx = if vanilla_surfaces() {
+        x + ((w - shown) / 2.0).floor()
+    } else {
+        x + w - shown
+    };
+    let color = if lit { WHITE } else { soft() };
+    batch.text_styled(atlas, value, tx, ty, color, true);
+}
+/// Round the picker's colours and their handles.
+const SWATCH_EDGE: u32 = hex(0x000000, 255);
+/// A colour shown as a sample.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Swatch {
+    /// No colour: an empty well struck through.
+    Off,
+    /// The colour under it, inverted: half white, half black.
+    Inverted,
+    /// This one, opaque.
+    Solid(u32),
+}
+/// A colour's sample in `rect`, ringed in white while it is the chosen one, in the accent while
+/// it is pointed at.
+pub fn swatch(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    rect: [f32; 4],
+    swatch: Swatch,
+    (picked, lit): (bool, bool),
+) {
+    let [x, y, w, h] = rect;
+    let inner = [x + 1.0, y + 1.0, w - 2.0, h - 2.0];
+    // A light edge, so black shows on the dark plate.
+    fill(batch, atlas, rect, track_fill());
+    match swatch {
+        Swatch::Off => {
+            fill(batch, atlas, inner, button_fill());
+            let line = y + (h / 2.0).floor() - 1.0;
+            fill(batch, atlas, [x + 4.0, line, w - 8.0, 2.0], muted());
+        }
+        Swatch::Inverted => {
+            let half = (inner[2] / 2.0).floor();
+            fill(batch, atlas, inner, SWATCH_EDGE);
+            fill(batch, atlas, [inner[0], inner[1], half, inner[3]], WHITE);
+        }
+        Swatch::Solid(color) => fill(batch, atlas, inner, color),
+    }
+    let around = [x - 1.0, y - 1.0, w + 2.0, h + 2.0];
+    match (picked, lit) {
+        (true, _) => ring(batch, atlas, around, WHITE),
+        (_, true) => ring(batch, atlas, around, accent()),
+        _ => {}
+    }
+}
+/// A colour sample's size in a row.
+const SAMPLE: [f32; 2] = [24.0, 10.0];
+/// Where a colour setting's sample is, ending at `right` on its row at `y`.
+pub fn colour_sample(right: f32, y: f32) -> [f32; 4] {
+    let [w, h] = SAMPLE;
+    [right - w, y + (ROW - h) / 2.0, w, h]
+}
+/// The colours of one `hue` (opaque): white to it along the top, down to black, with a mark at
+/// `at` (saturation and brightness, 0 to 1 each).
+pub fn colour_field(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    rect: [f32; 4],
+    hue: u32,
+    (saturation, brightness): (f32, f32),
+) {
+    let [x, y, w, h] = rect;
+    fill(
+        batch,
+        atlas,
+        [x - 1.0, y - 1.0, w + 2.0, h + 2.0],
+        SWATCH_EDGE,
+    );
+    batch.fill_corners(atlas, rect, [WHITE, hue, hue, WHITE]);
+    let (clear, black) = (hex(0x000000, 0), hex(0x000000, 255));
+    batch.fill_corners(atlas, rect, [clear, clear, black, black]);
+    let at_x = (x + saturation * w).round();
+    let at_y = (y + (1.0 - brightness) * h).round();
+    ring(
+        batch,
+        atlas,
+        [at_x - 4.0, at_y - 4.0, 8.0, 8.0],
+        SWATCH_EDGE,
+    );
+    ring(batch, atlas, [at_x - 3.0, at_y - 3.0, 6.0, 6.0], WHITE);
+}
+/// How wide a choice of a row's segments is with `label` in it.
+pub fn segment_w(atlas: &HudAtlas, label: &str) -> f32 {
+    atlas.font.width(label) + 2.0 * SEGMENT_PAD
+}
+/// One choice of a row that shows them all side by side: the picked one on the face, or on
+/// vanilla's surfaces the selection's box.
+pub fn segment(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    rect: [f32; 4],
+    label: &str,
+    (picked, hover, live): (bool, bool, bool),
+) {
+    let [x, y, _, h] = rect;
+    match (picked, vanilla_surfaces()) {
+        (true, true) => vanilla::selected(batch, atlas, rect),
+        (true, false) if live => fill(batch, atlas, rect, face()),
+        (_, true) => {}
+        _ => fill(batch, atlas, rect, well_fill()),
+    }
+    if hover && live && !picked {
+        fill(batch, atlas, rect, button_hover());
+    }
+    let color = match (live, picked || hover) {
+        (false, _) => muted(),
+        (true, true) => WHITE,
+        (true, false) => soft(),
+    };
+    let ty = y + ((h - 8.0) / 2.0).floor();
+    let label = Text::literal(label.to_owned());
+    batch.text_styled(atlas, &label, x + SEGMENT_PAD, ty, color, true);
 }
 /// A value that a press steps through: in a well, between the arrows that say so.
 pub fn cycler(
@@ -481,12 +653,7 @@ pub fn cost_color(cost: Cost) -> u32 {
 mod tests {
     use super::*;
 
-    fn atlas() -> HudAtlas {
-        HudAtlas::build(&horizon_assets::resource_source::ResourceSource::directory(
-            (std::path::Path::new("/nonexistent/horizon-test-assets")).to_owned(),
-        ))
-        .unwrap()
-    }
+    use crate::hud::test_atlas as atlas;
 
     fn x_span(batch: &HudBatch, plain: &HudBatch) -> (f32, f32) {
         let label = |v: &&crate::hud::HudVertex| !plain.vertices.iter().any(|p| p.pos == v.pos);
@@ -549,6 +716,10 @@ mod tests {
                     "{name}: {:?} outside the widget",
                     v.pos
                 );
+            }
+            // The flat slider's value sits at its right end.
+            if name == "slider on Flat" {
+                continue;
             }
             // The label's own glyphs (past the widget's fill) start centred.
             let mut batch = HudBatch::scratch([640, 480]);

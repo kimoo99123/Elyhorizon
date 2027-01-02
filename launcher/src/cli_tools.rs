@@ -7,14 +7,16 @@ use clap::{ArgAction, Command};
 use serde_json::{json, Map, Value};
 
 /// CLI commands that are not generated tools: the MCP server itself; No AI, the player's switch
-/// and never an agent's; trusting native mods' code, the player's decision too; the ones
-/// mcp.rs runs in the session; and the game's session handoff, a file holding a token.
+/// and never an agent's; trusting native mods' code, the player's decision too; and the ones
+/// mcp.rs runs in the session.
 const NOT_TOOLS: &[&str] = &[
     "mcp",
     "completions",
     "agent-config",
     "no-ai",
     "native-build",
+    // It writes the player's shell profile: the player's decision.
+    "cli-path",
     // It installs a program nothing signed: the player's decision.
     "import-build",
     "developer-install",
@@ -51,6 +53,8 @@ pub const DESTRUCTIVE: &[&str] = &[
     // as game arguments, and a Java home or JVM arguments (-javaagent) that run code.
     "game-args",
     "instance java",
+    // It moves the instance's worlds, packs and screenshots to the Trash.
+    "instance delete",
 ];
 
 /// The horizon-server commands `servers run` may pass without `confirm: true`: they only read. Every
@@ -284,6 +288,13 @@ impl Tool {
             }
         }
         positional.sort_by_key(|(index, _)| *index);
+        // A name or a text can start with a dash; behind `--` it isn't read as an option.
+        let dashed = positional
+            .iter()
+            .any(|(_, v)| v.iter().any(|v| v.starts_with('-')));
+        if dashed && last.is_empty() {
+            words.push("--".into());
+        }
         words.extend(positional.into_iter().flat_map(|(_, v)| v));
         if !last.is_empty() {
             words.push("--".into());
@@ -329,7 +340,7 @@ fn session_tool(words: &str) -> &'static str {
         "account list" => "`account_list`",
         "mcp" => "none: this command is the MCP server",
         "agent-config" => "none: it prints how to connect a client to `mcp`",
-        "account session" => "none: the game's own session handoff",
+        "cli-path" => "none: it writes the player's shell profile",
         _ => "none: the player's switch",
     }
 }
@@ -477,6 +488,7 @@ mod tests {
             "data_status",
             "data_bug",
             "account_select",
+            "account_refresh",
             "benchmark",
         ] {
             assert!(names.iter().any(|n| n == want), "{want} missing: {names:?}");
@@ -488,6 +500,7 @@ mod tests {
             "server",
             "account_sign_in",
             "account_session",
+            "cli_path",
         ] {
             assert!(!names.iter().any(|n| n == not), "{not}");
         }
@@ -564,6 +577,52 @@ mod tests {
     }
 
     #[test]
+    fn a_value_may_start_with_a_dash() {
+        let given = |name: &str, args: Value| {
+            let words = tool(name).argv(&args).unwrap();
+            let all = std::iter::once("horizon-launcher".to_owned()).chain(words);
+            let mut found = crate::cli::command()
+                .try_get_matches_from(all)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            while let Some((_, sub)) = found.remove_subcommand() {
+                found = sub;
+            }
+            found
+        };
+        let report = "- open a world\n- the game freezes";
+        let found = given("bug_report", json!({ "text": report }));
+        assert_eq!(found.get_one::<String>("text").unwrap(), report);
+        let found = given("worlds_backup", json!({ "world": "--- Survival ---" }));
+        assert_eq!(
+            found.get_one::<String>("world").unwrap(),
+            "--- Survival ---"
+        );
+        let found = given("game_args", json!({ "args": "--demo", "confirm": true }));
+        assert_eq!(found.get_one::<String>("args").unwrap(), "--demo");
+    }
+
+    #[test]
+    fn settings_that_decide_trust_need_confirm() {
+        let settings = tool("settings");
+        for key in ["proxy", "custom-cert-path", "minecraft-dir", "server-dir"] {
+            let call = json!({ "key": key, "value": "x" });
+            assert!(
+                settings.argv(&call).unwrap_err().contains("confirm"),
+                "{key}"
+            );
+            let agreed = json!({ "key": key, "value": "x", "confirm": true });
+            assert!(settings.argv(&agreed).is_ok(), "{key}");
+        }
+        for free in [json!({}), json!({ "key": "accent", "value": "blue" })] {
+            assert!(settings.argv(&free).is_ok(), "{free}");
+        }
+        assert!(tool("instance_delete")
+            .argv(&json!({ "name": "x" }))
+            .unwrap_err()
+            .contains("confirm"));
+    }
+
+    #[test]
     fn destructive_tools_need_confirm() {
         let remove = tool("remove");
         assert_eq!(remove.describe()["annotations"]["destructiveHint"], true);
@@ -595,7 +654,7 @@ mod tests {
             tool("game_args")
                 .argv(&json!({ "args": "--server-thread", "confirm": true }))
                 .unwrap(),
-            ["game-args", "--server-thread"]
+            ["game-args", "--", "--server-thread"]
         );
         // horizon-server commands that change the server wait for the player; reading doesn't.
         let run = tool("servers_run");

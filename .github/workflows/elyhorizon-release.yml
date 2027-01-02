@@ -1,9 +1,9 @@
-name: Elyhorizon release
+name: KNG Client release
 
 on:
   push:
     branches: [main]
-    tags: ['elyhorizon-v*']
+    tags: ['kng-client-v*']
   workflow_dispatch:
     inputs:
       version:
@@ -19,7 +19,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: elyhorizon-${{ github.ref_type == 'tag' && github.ref_name || inputs.version || github.ref_name }}
+  group: kng-client-${{ github.ref_type == 'tag' && github.ref_name || inputs.version || github.ref_name }}
   # Keep a build alive when another commit reaches main. Cancelling a queued
   # matrix run can leave GitHub with a failed workflow that has no jobs/logs.
   cancel-in-progress: false
@@ -31,7 +31,7 @@ env:
 
 jobs:
   build:
-    if: github.repository == 'kkerneldev/Elyhorizon'
+    if: github.repository == 'kiadkiad676767-lgtm/KingClient'
     runs-on: windows-latest
     timeout-minutes: 90
     outputs:
@@ -59,7 +59,7 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           $version = if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_EVENT_NAME -eq 'push') {
-            $env:GITHUB_REF_NAME -replace '^elyhorizon-v', ''
+            $env:GITHUB_REF_NAME -replace '^kng-client-v', ''
           } elseif ($env:GITHUB_EVENT_NAME -eq 'push') {
             "0.0.0-ci.$env:GITHUB_RUN_NUMBER"
           } else { $env:INPUT_VERSION }
@@ -67,10 +67,10 @@ jobs:
             throw 'Expected a version such as 0.2.1 or 0.2.1-beta.1'
           }
           "version=$version" >> $env:GITHUB_OUTPUT
-          "tag=elyhorizon-v$version" >> $env:GITHUB_OUTPUT
+          "tag=kng-client-v$version" >> $env:GITHUB_OUTPUT
           "commit=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT
           "HORIZON_LAUNCHER_VERSION=$version" >> $env:GITHUB_ENV
-          "HORIZON_LAUNCHER_TAG=elyhorizon-v$version" >> $env:GITHUB_ENV
+          "HORIZON_LAUNCHER_TAG=kng-client-v$version" >> $env:GITHUB_ENV
           "HORIZON_VERSION=$version" >> $env:GITHUB_ENV
           $scratch = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString('N'))
           foreach ($key in @('HORIZON_HOME', 'HORIZON_LAUNCHER_HOME', 'XDG_DATA_HOME',
@@ -94,7 +94,7 @@ jobs:
           workspaces: |
             . -> target
             launcher -> target
-          shared-key: elyhorizon-windows-${{ env.GAME_PROFILE }}
+          shared-key: kng-client-windows-${{ env.GAME_PROFILE }}
           cache-bin: true
           cache-all-crates: true
           cache-on-failure: true
@@ -119,24 +119,24 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          $folder = 'dist/Elyhorizon'
+          $folder = 'dist/KNG-Client'
           New-Item -ItemType Directory -Path $folder -Force | Out-Null
           Copy-Item launcher/target/release/horizon-launcher.exe $folder
-          # The native Horizon wizard is selected by the executable's setup name.
-          Copy-Item launcher/target/release/horizon-launcher.exe "$folder/ELYHorizon-setup.exe"
+          # The native setup wizard is selected by the executable's setup name.
+          Copy-Item launcher/target/release/horizon-launcher.exe "$folder/KNG-Client-setup.exe"
           Copy-Item "target/$env:GAME_PROFILE/horizon-client.exe" $folder
           Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, docs/elyby-account.md $folder
           Copy-Item packaging/windows/elyhorizon-readme.txt "$folder/README.txt"
-          $archive = "Elyhorizon-$env:VERSION-windows-x64.zip"
+          $archive = "KNG-Client-$env:VERSION-windows-x64.zip"
           Compress-Archive -Path $folder -DestinationPath "dist/$archive"
           "### Windows x64 bundle: $archive" >> $env:GITHUB_STEP_SUMMARY
-      - name: Build Elyhorizon installer
+      - name: Build KNG Client installer
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
           if (!(Test-Path $compiler)) { throw 'Inno Setup 6 compiler is missing on this runner' }
-          $payload = (Resolve-Path dist/Elyhorizon).Path
+          $payload = (Resolve-Path dist/KNG-Client).Path
           $output = (Resolve-Path dist).Path
           $numeric = ($env:VERSION -split '-')[0] + '.0'
           & $compiler "/DAppVersion=$env:VERSION" "/DNumericVersion=$numeric" "/DPayloadDir=$payload" "/DBuildOutputDir=$output" packaging/windows/elyhorizon.iss
@@ -145,12 +145,12 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          $installed = Join-Path $env:RUNNER_TEMP ('elyhorizon-install-' + [guid]::NewGuid().ToString('N'))
-          $setup = (Resolve-Path "dist/Elyhorizon-$env:VERSION-windows-x64-setup.exe").Path
+          $installed = Join-Path $env:RUNNER_TEMP ('kng-client-install-' + [guid]::NewGuid().ToString('N'))
+          $setup = (Resolve-Path "dist/KNG-Client-$env:VERSION-windows-x64-setup.exe").Path
           $process = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS', '/TASKS=', "/DIR=`"$installed`"") -WindowStyle Hidden -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "Installer failed: $($process.ExitCode)" }
           foreach ($name in @('horizon-launcher.exe', 'horizon-client.exe')) {
-            $expected = (Get-FileHash "dist/Elyhorizon/$name" -Algorithm SHA256).Hash
+            $expected = (Get-FileHash "dist/KNG-Client/$name" -Algorithm SHA256).Hash
             if ((Get-FileHash (Join-Path $installed $name) -Algorithm SHA256).Hash -ne $expected) {
               throw "Installer did not install the matching $name"
             }
@@ -160,7 +160,7 @@ jobs:
           Remove-Item Env:HORIZON_ELY_CLIENT_ID -ErrorAction SilentlyContinue
           Remove-Item Env:HORIZON_ELY_CLIENT_SECRET -ErrorAction SilentlyContinue
           Remove-Item Env:HORIZON_ELY_REDIRECT_URI -ErrorAction SilentlyContinue
-          $env:HORIZON_LAUNCHER_HOME = Join-Path $env:RUNNER_TEMP ('elyhorizon-clean-' + [guid]::NewGuid().ToString('N'))
+          $env:HORIZON_LAUNCHER_HOME = Join-Path $env:RUNNER_TEMP ('kng-client-clean-' + [guid]::NewGuid().ToString('N'))
           $auth = & (Join-Path $installed 'horizon-launcher.exe') --json account ely-status | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or $auth.client_id -ne $expectedClientId -or $auth.bundled_client_id -ne $expectedClientId -or $auth.flow -ne 'authorization_code_pkce' -or $auth.client_secret_required -ne $false) {
             throw 'Installed launcher is missing its public PKCE configuration'
@@ -180,16 +180,16 @@ jobs:
           } | Set-Content -Encoding ascii dist/SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: elyhorizon-windows-x64
+          name: kng-client-windows-x64
           path: |
             dist/*.zip
-            dist/*-setup.exe
+            dist/KNG-Client-${{ steps.version.outputs.version }}-windows-x64-setup.exe
             dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 14
 
   linux:
-    if: github.repository == 'kkerneldev/Elyhorizon'
+    if: false
     name: Linux x86_64
     runs-on: ubuntu-22.04
     timeout-minutes: 90
@@ -213,12 +213,14 @@ jobs:
           set -euo pipefail
           version=$INPUT_VERSION
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            if [[ "$GITHUB_REF_TYPE" == tag ]]; then version=${GITHUB_REF_NAME#elyhorizon-v}; else version="0.0.0-ci.$GITHUB_RUN_NUMBER"; fi
+            if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+              version=${GITHUB_REF_NAME#kng-client-v}
+            else version="0.0.0-ci.$GITHUB_RUN_NUMBER"; fi
           fi
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]] || { echo '::error::Invalid release version'; exit 1; }
           echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "HORIZON_LAUNCHER_VERSION=$version" >> "$GITHUB_ENV"
-          echo "HORIZON_LAUNCHER_TAG=elyhorizon-v$version" >> "$GITHUB_ENV"
+          echo "HORIZON_LAUNCHER_TAG=kng-client-v$version" >> "$GITHUB_ENV"
           echo "HORIZON_VERSION=$version" >> "$GITHUB_ENV"
           scratch=$(mktemp -d)
           for key in HORIZON_HOME HORIZON_LAUNCHER_HOME XDG_DATA_HOME XDG_CONFIG_HOME HORIZON_LAUNCHER_TRASH HORIZON_LAUNCHER_CLIPBOARD HORIZON_LAUNCHER_DESKTOP; do
@@ -239,7 +241,7 @@ jobs:
           workspaces: |
             . -> target
             launcher -> target
-          shared-key: elyhorizon-linux-${{ env.GAME_PROFILE }}
+          shared-key: kng-client-linux-${{ env.GAME_PROFILE }}
           cache-bin: true
           cache-all-crates: true
           cache-on-failure: true
@@ -338,7 +340,7 @@ jobs:
           sha256sum *.tar.gz *.AppImage *.flatpak > SHA256SUMS-linux
       - uses: actions/upload-artifact@v4
         with:
-          name: elyhorizon-linux-x86_64
+          name: kng-client-linux-x86_64
           path: |
             dist/*.tar.gz
             dist/*.AppImage
@@ -348,7 +350,7 @@ jobs:
           retention-days: 14
 
   macos:
-    if: github.repository == 'kkerneldev/Elyhorizon'
+    if: false
     name: macOS ${{ matrix.arch }}
     strategy:
       fail-fast: false
@@ -382,12 +384,14 @@ jobs:
           set -euo pipefail
           version=$INPUT_VERSION
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            if [[ "$GITHUB_REF_TYPE" == tag ]]; then version=${GITHUB_REF_NAME#elyhorizon-v}; else version="0.0.0-ci.$GITHUB_RUN_NUMBER"; fi
+            if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+              version=${GITHUB_REF_NAME#kng-client-v}
+            else version="0.0.0-ci.$GITHUB_RUN_NUMBER"; fi
           fi
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]] || { echo '::error::Invalid release version'; exit 1; }
           echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "HORIZON_LAUNCHER_VERSION=$version" >> "$GITHUB_ENV"
-          echo "HORIZON_LAUNCHER_TAG=elyhorizon-v$version" >> "$GITHUB_ENV"
+          echo "HORIZON_LAUNCHER_TAG=kng-client-v$version" >> "$GITHUB_ENV"
           echo "HORIZON_VERSION=$version" >> "$GITHUB_ENV"
           scratch=$(mktemp -d)
           for key in HORIZON_HOME HORIZON_LAUNCHER_HOME XDG_DATA_HOME XDG_CONFIG_HOME HORIZON_LAUNCHER_TRASH HORIZON_LAUNCHER_CLIPBOARD HORIZON_LAUNCHER_DESKTOP; do
@@ -408,7 +412,7 @@ jobs:
           workspaces: |
             . -> target
             launcher -> target
-          shared-key: elyhorizon-macos-${{ matrix.arch }}-${{ env.GAME_PROFILE }}
+          shared-key: kng-client-macos-${{ matrix.arch }}-${{ env.GAME_PROFILE }}
           cache-bin: true
           cache-all-crates: true
           cache-on-failure: true
@@ -454,7 +458,7 @@ jobs:
           shasum -a 256 *.zip *.dmg > SHA256SUMS-macos-${{ matrix.arch }}
       - uses: actions/upload-artifact@v4
         with:
-          name: elyhorizon-macos-${{ matrix.arch }}
+          name: kng-client-macos-${{ matrix.arch }}
           path: |
             dist/*.zip
             dist/*.dmg
@@ -464,7 +468,7 @@ jobs:
 
   release:
     needs: [build, linux, macos]
-    if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish)
+    if: always() && ((github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && needs.build.result == 'success' && (needs.linux.result == 'success' || needs.linux.result == 'skipped') && (needs.macos.result == 'success' || needs.macos.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -480,16 +484,14 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          pattern: elyhorizon-*
+          pattern: kng-client-*
           merge-multiple: true
           path: dist
       - name: Combine platform checksums
         run: |
+          shopt -s nullglob
           sed -i 's/\r$//' dist/SHA256SUMS
-          for sums in dist/SHA256SUMS-*; do
-            cat "$sums" >> dist/SHA256SUMS
-            rm "$sums"
-          done
+          for sums in dist/SHA256SUMS-*; do cat "$sums" >> dist/SHA256SUMS; rm "$sums"; done
       - name: Verify archive checksum
         working-directory: dist
         run: sha256sum --check SHA256SUMS
@@ -516,24 +518,16 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          cat > notes.md <<'NOTES'
-          Windows x64: download the windows-x64-setup.exe installer and run it.
-          The installer installs Elyhorizon for your Windows account, adds a Start menu shortcut,
-          and includes both the launcher and matching Horizon client. Administrator access is not required.
-          A portable ZIP is also available; extract it and keep both executables together.
-          Linux x86_64: use the AppImage, install the Flatpak bundle with `flatpak install --user ./Elyhorizon-*-linux-x86_64.flatpak`, or extract the tar.gz.
-          macOS: choose arm64 for Apple Silicon or x64 for Intel; open the DMG and drag Elyhorizon into Applications.
-          Mac apps are ad hoc signed, not Apple-notarized; macOS may require explicit approval to open them.
-
-          Includes the matching Horizon client with Ely.by account and skin support.
-          Browser sign-in uses public Desktop OAuth with S256 PKCE; no client secret is included or required.
-          SHA256SUMS contains the archive checksum. Minecraft game files are downloaded or prepared at runtime.
-          NOTES
+          printf 'Windows x64 only: download the KNG-Client-%s-windows-x64-setup.exe installer and run it.\nThe installer includes the launcher and matching Horizon client; administrator access is not required.\nA portable ZIP is also available. Keep both executables together.\n\nBrowser sign-in uses public Desktop OAuth with S256 PKCE; no client secret is included or required.\nSHA256SUMS contains the package checksums. Minecraft game files are downloaded or prepared at runtime.\n' "$VERSION" > notes.md
           if [[ -f "docs/releases/elyhorizon-$VERSION.md" ]]; then
             cp "docs/releases/elyhorizon-$VERSION.md" notes.md
           fi
           options=(--latest)
           if [[ "$VERSION" == *-* ]]; then options=(--latest=false --prerelease); fi
-          gh release create "$TAG" dist/*.zip dist/*-setup.exe dist/*.tar.gz dist/*.AppImage dist/*.flatpak dist/*.dmg dist/SHA256SUMS --verify-tag \
-            --title "ELYHorizon $VERSION" --notes-file notes.md --draft "${options[@]}"
+          shopt -s nullglob
+          assets=(dist/*.zip dist/*.tar.gz dist/*.AppImage dist/*.flatpak dist/*.dmg dist/SHA256SUMS)
+          setup="dist/KNG-Client-$VERSION-windows-x64-setup.exe"
+          if [[ -f "$setup" ]]; then assets+=("$setup"); fi
+          gh release create "$TAG" "${assets[@]}" --verify-tag \
+            --title "KNG Client $VERSION" --notes-file notes.md --draft "${options[@]}"
           gh release edit "$TAG" --draft=false "${options[@]}"

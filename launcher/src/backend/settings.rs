@@ -58,9 +58,9 @@ impl WhilePlaying {
     }
 }
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Settings {
-    /// Compatibility selection for older launchers and for channels' fallback rules.
+    /// Compatibility selection for older launchers and Latest's installed fallback.
     pub selected: Option<String>,
     /// Compatibility record of the last version followed by the launcher.
     #[serde(default)]
@@ -72,7 +72,7 @@ pub struct Settings {
     /// Game asset architecture. Auto preserves the launcher's process-architecture behavior.
     #[serde(default)]
     pub game_architecture: GameArchitecture,
-    /// The instance Play starts (`instances`), by id. Unset means Horizon, the game's home.
+    /// The instance Play starts (`instances`), by id. Unset means KNG Client, the game's home.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance: Option<String>,
     pub minecraft_dir: Option<PathBuf>,
@@ -85,6 +85,11 @@ pub struct Settings {
     /// (`prune_old_versions`). Only a player who turned it off has `false` here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prune_old_versions: Option<bool>,
+    /// Whether Versions and Instance Settings list older, unsupported Minecraft versions.
+    /// Off by default so only the current Minecraft version (plus any already-installed or
+    /// pinned older version) is shown unless the player opts in.
+    #[serde(default)]
+    pub show_outdated_versions: bool,
     /// How many of the newest release versions pruning keeps. Unset means [`KEEP_NEWEST`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_versions: Option<usize>,
@@ -92,6 +97,10 @@ pub struct Settings {
     /// means yes; removing the entry stores `false`, so it doesn't come back on the next start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop_entry: Option<bool>,
+    /// macOS: whether the launcher keeps its command line tool on the PATH (`cli_path`). Unset
+    /// means yes; taking it away stores `false`, so it isn't linked again on the next start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_path: Option<bool>,
     /// Extra arguments for the game's command line, as one line (see [`split_args`]). Empty by
     /// default. Appended after the launcher's own arguments, so they can add to or override them.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -101,6 +110,8 @@ pub struct Settings {
     /// Unset means none: the environment's `HTTPS_PROXY` and `HTTP_PROXY` apply instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_cert_path: Option<String>,
     /// Only read to move an old light appearance to the Taiga theme (`parse`): always dark now,
     /// a theme being one look.
     #[serde(default)]
@@ -123,17 +134,17 @@ pub struct Settings {
     /// one now (the owner gate's screen).
     #[serde(default)]
     pub owner_notice_seen: bool,
-    /// Seconds a partner banner (the sidebar's card or the Servers page's banner) has been on
-    /// screen, over every start, up to `partner::SEEN_BEFORE_HIDE`: only then can the player hide it.
+    /// Seconds elapsed over every start, up to `partner::SEEN_BEFORE_HIDE`: only then can the
+    /// player hide the Servers page's partner banner.
     #[serde(default)]
     pub partner_seen_secs: u64,
-    /// The player hid a partner banner: the sidebar's card and the Servers page's banner are both gone for good.
+    /// The player hid the Servers page's partner banner for good.
     #[serde(default)]
     pub partner_hidden: bool,
     /// What the window does while the game runs. Stays by default.
     #[serde(default)]
     pub while_playing: WhilePlaying,
-    /// The accent colour on top of the appearance (`themes::Accent`). Horizon's violet by default.
+    /// The accent colour on top of the appearance (`themes::Accent`). KNG Client's violet by default.
     #[serde(default)]
     pub accent: crate::themes::Accent,
     /// How much white the glass look's plates take, in percent (the mockup's Glass, 0 to 16).
@@ -145,7 +156,7 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blur: Option<f32>,
     /// The launcher theme (`themes::theme`): its sky behind the light appearance. Unset is
-    /// Horizon's own.
+    /// KNG Client's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
     /// The cheaper scene for older computers (a lower-resolution sky, a box blur, the scene
@@ -153,13 +164,13 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub performance: Option<bool>,
     /// Home's background: a picture the player picked, kept in the data folder under this name
-    /// (`themes::keep_background`). Unset shows Horizon's landscape.
+    /// (`themes::keep_background`). Unset shows KNG Client's landscape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
     /// The window's language. Unset follows the system's (`i18n::Language::system`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<crate::i18n::Language>,
-    /// Whether what the browser installed from Horizon's registry updates by itself, at start
+    /// Whether what the browser installed from KNG Client's registry updates by itself, at start
     /// and before Play (`browser::horizon::auto`). Unset is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mods_auto_update: Option<bool>,
@@ -180,7 +191,7 @@ pub struct Settings {
     /// Managed cache limit in GiB (unset: 25; zero: no automatic cleanup). Player data isn't cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_limit_gib: Option<u64>,
-    /// The accent picked under each launcher theme, by its id (`themes::HORIZON` for Horizon's
+    /// The accent picked under each launcher theme, by its id (`themes::HORIZON` for KNG Client's
     /// own), so going back to a theme brings back its colour. A launcher older than this map
     /// drops it when it saves: the themes then only start from their own accents again.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -189,6 +200,28 @@ pub struct Settings {
     /// move even when the system asks for less.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reduce_motion: Option<bool>,
+    /// A hosted server's port is opened on the router by itself while it runs (`router_port`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub router_port: bool,
+}
+
+/// Writes `bytes` to `path`, owner-only on Unix (`0600`): `settings.json` can hold a proxy's
+/// user name and password, and it reaches its name by a rename of this file. The mode is set
+/// before the bytes are written (and again on a file a crashed save left behind, whose mode
+/// creation alone would not tighten), so the bytes never sit in a wider file. On Windows the
+/// file inherits the data folder's ACLs, as `fs::write` did.
+fn write_owner_only(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)
 }
 
 /// Writes `bytes` to `path`, owner-only on Unix (`0600`): `settings.json` can hold a proxy's
@@ -214,19 +247,111 @@ impl Settings {
     /// Takes the selection (`selected`, `following`) as `saved` has it: what the command line,
     /// or another window, saved meanwhile.
     pub fn selection_from(&mut self, saved: &Settings) {
-        self.selected = saved.selected.clone();
-        self.following = saved.following.clone();
+        // Unchanged is the usual case (a poll that found the same file): don't free and
+        // re-copy strings that already hold the saved value.
+        if self.selected != saved.selected {
+            self.selected = saved.selected.clone();
+        }
+        if self.following != saved.following {
+            self.following = saved.following.clone();
+        }
     }
 
     /// Remember an explicit approval; merely finding an installed toolchain never grants it.
     pub fn allow_native_mods(&mut self) -> Result<(), String> {
-        self.native_mods_allowed_at = Some(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|error| error.to_string())?
-                .as_secs(),
-        );
-        self.save()
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_secs();
+        self.edit_consents(|saved| saved.native_mods_allowed_at = Some(now))
+    }
+
+    /// Edits the saved native-mod permission and takes the result: a stale copy of the other
+    /// settings, or of a consent revoked elsewhere, is never written back.
+    pub(crate) fn edit_consents(&mut self, change: impl FnOnce(&mut Self)) -> Result<(), String> {
+        let saved = Self::edit(|saved| {
+            change(saved);
+            Ok(true)
+        })?;
+        self.take_consents(saved);
+        Ok(())
+    }
+
+    fn take_consents(&mut self, from: Self) {
+        self.native_mods_allowed_at = from.native_mods_allowed_at;
+        self.native_mod_consents = from.native_mod_consents;
+        self.native_consents_migrated = from.native_consents_migrated;
+    }
+
+    /// Whether the player consented to native mod `id` as it now stands: the recorded digest
+    /// of its files is exactly `digest`.
+    pub fn native_mod_consented(&self, id: &str, digest: &str) -> bool {
+        self.native_mod_consents
+            .get(id)
+            .is_some_and(|d| d.contains(digest))
+    }
+
+    /// Record consent to each of `mods` (`id`, file digest) as it now stands, and the global
+    /// first-use permission with it; saved before returning.
+    pub fn record_native_mod_consents(&mut self, mods: &[(String, String)]) -> Result<(), String> {
+        self.record_reviewed_consents(mods, self.native_mods_allowed_at)
+    }
+
+    /// Read the permission when a build question opens, even in a stale window.
+    pub fn native_permission() -> Result<Option<u64>, String> {
+        Ok(Self::load_checked()?.native_mods_allowed_at)
+    }
+
+    /// Compare under the same lock as the write. Only a first-use question can
+    /// enable native code when the permission is absent.
+    pub fn record_reviewed_consents(
+        &mut self,
+        mods: &[(String, String)],
+        observed: Option<u64>,
+    ) -> Result<(), String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_secs();
+        let mut changed = false;
+        let saved = Self::edit(|saved| {
+            if saved.native_mods_allowed_at != observed {
+                changed = true;
+                return Ok(false);
+            }
+            saved.native_mods_allowed_at.get_or_insert(now);
+            saved.record_consents(mods);
+            saved.native_consents_migrated = true;
+            Ok(true)
+        })?;
+        self.take_consents(saved);
+        if changed {
+            return Err(crate::i18n::tr(
+                "Native mod permission changed. Review the mods again before allowing them.",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Install toggles may cover more than one package digest. Build approval
+    /// covers only the latest group for that operation and instance. Replacing
+    /// its sources also retires the previous dependency approval.
+    pub(crate) fn record_consents(&mut self, mods: &[(String, String)]) {
+        for (id, digest) in mods {
+            if id.starts_with("!native-v1:") {
+                if !self.native_mod_consented(id, digest) {
+                    self.native_mod_consents.remove(&format!("{id}:registry"));
+                }
+                self.native_mod_consents
+                    .insert(id.clone(), [digest.clone()].into());
+            } else {
+                self.native_mod_consents
+                    .entry(id.clone())
+                    .or_default()
+                    .insert(digest.clone());
+            }
+        }
     }
 
     /// Whether the player consented to native mod `id` as it now stands: the recorded digest
@@ -296,18 +421,21 @@ impl Settings {
 
     /// Reads settings for operations that must preserve existing data on any read failure.
     pub(crate) fn load_checked() -> Result<Self, String> {
-        let path = data_dir().join("settings.json");
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => {
-                return Ok(Self {
-                    instance_versions_migrated: true,
-                    ..Self::default()
-                });
-            }
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-        };
-        Self::parse_checked(&text).map_err(|e| format!("{}: {e}", path.display()))
+        Self::read_checked(&data_dir().join("settings.json"), Self::parse_checked)
+    }
+
+    fn read_checked(
+        path: &Path,
+        parse: impl FnOnce(&str) -> serde_json::Result<Self>,
+    ) -> Result<Self, String> {
+        match fs::read_to_string(path) {
+            Ok(text) => parse(&text).map_err(|e| format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !path.is_symlink() => Ok(Self {
+                instance_versions_migrated: true,
+                ..Self::default()
+            }),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
     }
 
     /// The saved settings when an install of a version just ended, `before` being what was
@@ -332,19 +460,79 @@ impl Settings {
             // A fresh launcher has no global pick to absorb.
             settings.instance_versions_migrated = true;
         }
-        let legacy = serde_json::from_str::<serde_json::Value>(text)
-            .ok()
-            .and_then(|v| v.as_object().map(|o| !o.contains_key("following")))
-            .unwrap_or(false);
+        let legacy = settings.follow_legacy_selection(text, installed);
+        (settings, legacy)
+    }
+
+    fn follow_legacy_selection(
+        &mut self,
+        text: &str,
+        installed: impl FnOnce() -> Vec<String>,
+    ) -> bool {
+        // Only whether `following` is there matters (`"following": null` was written, so it
+        // counts as present), so a presence-only probe reads the file skipping every other
+        // value instead of retaining a second, whole `Value` tree -- a map node and a string
+        // per leaf, consent digests included -- beside the settings just parsed. A duplicate
+        // `following` key fails the probe, as the old tree's `contains_key` also answered
+        // present; a non-object or unreadable file fails it too, likewise not legacy.
+        #[derive(Default)]
+        enum Following {
+            #[default]
+            Missing,
+            Present,
+        }
+        // Map-only on purpose: a derived probe struct also reads a JSON
+        // array positionally, so `[]` would probe as "field missing"
+        // (legacy) where the old tree answered not-legacy for every
+        // non-object. Values are skipped unseen (a written `null` counts
+        // as present, like any other value).
+        impl<'de> serde::Deserialize<'de> for Following {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct PresenceMap;
+                impl<'de> serde::de::Visitor<'de> for PresenceMap {
+                    type Value = Following;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("a settings object")
+                    }
+
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Following, A::Error> {
+                        let mut found = Following::Missing;
+                        while let Some(key) = map.next_key::<String>()? {
+                            let is_following = key == "following";
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                            if is_following {
+                                if matches!(found, Following::Present) {
+                                    return Err(serde::de::Error::duplicate_field("following"));
+                                }
+                                found = Following::Present;
+                            }
+                        }
+                        Ok(found)
+                    }
+                }
+                deserializer.deserialize_map(PresenceMap)
+            }
+        }
+        let legacy = matches!(
+            serde_json::from_str::<Following>(text),
+            Ok(Following::Missing)
+        );
         if legacy
-            && settings
+            && self
                 .selected
                 .as_deref()
                 .is_some_and(|s| crate::nightly::date_of(s).is_some())
         {
-            settings.adopt_legacy_selection(&installed());
+            self.adopt_legacy_selection(&installed());
         }
-        (settings, legacy)
+        legacy
     }
 
     /// Settles the selection after `tag` was installed for `cause`, `installed` being every
@@ -395,8 +583,7 @@ impl Settings {
             .as_ref()
             .is_none_or(|s| !installed.contains(s))
         {
-            self.selected =
-                crate::nightly::latest_for(crate::instances::Channel::Nightly, installed, None);
+            self.selected = crate::nightly::latest_for(installed, None);
             self.following = self.selected.clone();
         }
     }
@@ -405,30 +592,65 @@ impl Settings {
     }
 
     fn parse_checked(text: &str) -> serde_json::Result<Self> {
+        // The common case is a file this launcher wrote: every field already the type it
+        // declares, so it reads straight into the struct in one pass. The tolerant path
+        // below used to be the only one, and it costs a whole `Value` tree (a map node and
+        // a string allocation per leaf) plus a second traversal to convert it, for every
+        // start. Anything the direct read rejects -- a bad appearance, a non-boolean
+        // effect flag, a non-numeric `glass` -- is exactly what the tolerant
+        // path salvages field by field, so a direct failure falls through to it unchanged
+        // rather than losing the rest. A direct success needs no tidying: every field it
+        // accepted is one the tolerant path would have kept as it stands -- with one
+        // exception. serde reads a struct from a JSON array by position, so the direct
+        // read accepts `"effects": [false, false, false]` as three flags off, where the
+        // tolerant path drops a non-object `effects` and keeps the default (all on). The
+        // forms can only disagree when the direct read turned something off, so a probe
+        // that reads only `effects` as a `Value` runs just then (however the key is
+        // spelled) and sends the array form through the tolerant path as before; an
+        // array that reads to all-on matches the default either way.
+        fn effects_is_array(text: &str) -> bool {
+            #[derive(serde::Deserialize)]
+            struct EffectsForm {
+                effects: Option<serde_json::Value>,
+            }
+            serde_json::from_str::<EffectsForm>(text)
+                .ok()
+                .and_then(|probe| probe.effects)
+                .is_some_and(|v| v.is_array())
+        }
+        if let Ok(mut settings) = serde_json::from_str::<Self>(text) {
+            if settings.effects == crate::effects::Effects::ALL || !effects_is_array(text) {
+                look_settings::settle(&mut settings);
+                return Ok(settings);
+            }
+        }
         let mut value = serde_json::from_str::<serde_json::Value>(text)?;
         if let Some(fields) = value.as_object_mut() {
+            // Borrowed, not cloned: the checks only ask whether the value reads as the type.
+            use serde::Deserialize as _;
             // An appearance from a newer launcher is Dark, not a reason to lose every setting.
             if fields
                 .get("appearance")
-                .is_some_and(|a| serde_json::from_value::<Appearance>(a.clone()).is_err())
+                .is_some_and(|a| Appearance::deserialize(a).is_err())
             {
                 fields.remove("appearance");
             }
             if fields
                 .get("while_playing")
-                .is_some_and(|w| serde_json::from_value::<WhilePlaying>(w.clone()).is_err())
+                .is_some_and(|w| WhilePlaying::deserialize(w).is_err())
             {
                 fields.remove("while_playing");
             }
             if fields
                 .get("game_architecture")
-                .is_some_and(|a| serde_json::from_value::<GameArchitecture>(a.clone()).is_err())
+                .is_some_and(|a| GameArchitecture::deserialize(a).is_err())
             {
                 fields.remove("game_architecture");
             }
-            if fields.get("accent").is_some_and(|a| {
-                serde_json::from_value::<crate::themes::Accent>(a.clone()).is_err()
-            }) {
+            if fields
+                .get("accent")
+                .is_some_and(|a| crate::themes::Accent::deserialize(a).is_err())
+            {
                 fields.remove("accent");
             }
             // A glass or blur that isn't a number is the default, not a reason to lose the rest.
@@ -438,10 +660,72 @@ impl Settings {
                 }
             }
             look_settings::tidy(fields);
+            // The rest of the fields, each dropped alone when it isn't what it says, for the
+            // same reason: one mistyped value must not lose every setting at the next save.
+            fn drop_bad<T: serde::de::DeserializeOwned>(
+                fields: &mut serde_json::Map<String, serde_json::Value>,
+                key: &str,
+            ) {
+                if fields
+                    .get(key)
+                    .is_some_and(|v| serde_json::from_value::<T>(v.clone()).is_err())
+                {
+                    fields.remove(key);
+                }
+            }
+            drop_bad::<Option<String>>(fields, "selected");
+            drop_bad::<Option<String>>(fields, "following");
+            drop_bad::<bool>(fields, "instance_versions_migrated");
+            drop_bad::<Option<String>>(fields, "instance");
+            drop_bad::<std::path::PathBuf>(fields, "minecraft_dir");
+            drop_bad::<std::path::PathBuf>(fields, "server_dir");
+            drop_bad::<Option<bool>>(fields, "install_new_versions");
+            drop_bad::<Option<bool>>(fields, "prune_old_versions");
+            drop_bad::<bool>(fields, "show_outdated_versions");
+            drop_bad::<Option<usize>>(fields, "keep_versions");
+            drop_bad::<Option<bool>>(fields, "desktop_entry");
+            drop_bad::<Option<bool>>(fields, "cli_path");
+            drop_bad::<String>(fields, "game_args");
+            drop_bad::<Option<String>>(fields, "proxy");
+            drop_bad::<bool>(fields, "ping_notice_seen");
+            drop_bad::<bool>(fields, "ping_off");
+            drop_bad::<bool>(fields, "welcomed");
+            drop_bad::<bool>(fields, "owner_notice_seen");
+            drop_bad::<u64>(fields, "partner_seen_secs");
+            drop_bad::<bool>(fields, "partner_hidden");
+            drop_bad::<Option<String>>(fields, "theme");
+            drop_bad::<Option<bool>>(fields, "performance");
+            drop_bad::<bool>(fields, "router_port");
+            drop_bad::<Option<String>>(fields, "background");
+            drop_bad::<Option<bool>>(fields, "mods_auto_update");
+            drop_bad::<Option<u64>>(fields, "native_mods_allowed_at");
+            // Never ask an older launcher to repeat its global-permission migration.
+            if fields
+                .get("native_consents_migrated")
+                .is_some_and(|v| !v.is_boolean())
+            {
+                fields.insert(
+                    "native_consents_migrated".into(),
+                    serde_json::Value::Bool(true),
+                );
+            }
+            drop_bad::<Option<u64>>(fields, "cache_limit_gib");
+            // Consents keep the entries that are digest lists; a map that isn't one goes whole.
+            match fields.get_mut("native_mod_consents") {
+                Some(serde_json::Value::Object(consents)) => consents.retain(|_, digests| {
+                    serde_json::from_value::<std::collections::BTreeSet<String>>(digests.clone())
+                        .is_ok()
+                }),
+                Some(_) => {
+                    fields.remove("native_mod_consents");
+                }
+                None => {}
+            }
             // A language this launcher doesn't have yet follows the system's.
-            if fields.get("language").is_some_and(|l| {
-                serde_json::from_value::<Option<crate::i18n::Language>>(l.clone()).is_err()
-            }) {
+            if fields
+                .get("language")
+                .is_some_and(|l| Option::<crate::i18n::Language>::deserialize(l).is_err())
+            {
                 fields.remove("language");
             }
         }
@@ -453,11 +737,15 @@ impl Settings {
     pub fn desktop_entry(&self) -> bool {
         self.desktop_entry.unwrap_or(true)
     }
+    /// Whether the launcher keeps its command line tool on the PATH (macOS).
+    pub fn cli_path(&self) -> bool {
+        self.cli_path.unwrap_or(true)
+    }
     /// The window's language: the one picked, else the system's.
     pub fn language(&self) -> crate::i18n::Language {
         self.language.unwrap_or_else(crate::i18n::Language::system)
     }
-    /// Whether new Horizon versions are installed automatically.
+    /// Whether new KNG Client versions are installed automatically.
     pub fn auto_install(&self) -> bool {
         self.install_new_versions.unwrap_or(true)
     }
@@ -490,12 +778,234 @@ impl Settings {
         self.keep_versions.unwrap_or(KEEP_NEWEST).max(1)
     }
     pub fn save(&self) -> Result<(), String> {
-        // The window and background jobs share the process's temporary file.
-        static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.save_in(&data_dir())
+    }
+
+    fn save_in(&self, dir: &Path) -> Result<(), String> {
+        let _guard = Self::lock(dir)?;
+        Self::write_locked(dir, self)
+    }
+
+    fn fields(&self) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+        match serde_json::to_value(self).map_err(|e| e.to_string())? {
+            serde_json::Value::Object(fields) => Ok(fields),
+            _ => unreachable!("Settings serializes as an object"),
+        }
+    }
+
+    /// Edit only the requested keys under the writer lock. Keep fields from newer
+    /// launchers and initialize a missing file with the usual first-run settings.
+    fn edit_fields(
+        change: impl FnOnce(Self, &mut serde_json::Map<String, serde_json::Value>) -> bool,
+    ) -> Result<(), String> {
+        let dir = data_dir();
+        let _guard = Self::lock(&dir)?;
+        let mut existing = None;
+        let saved = Self::read_checked(&dir.join("settings.json"), |text| {
+            let saved = Self::parse_checked(text)?;
+            existing = Some(serde_json::from_str(text)?);
+            Ok(saved)
+        })?;
+        let mut fields = match existing {
+            Some(fields) => fields,
+            None => saved.fields()?,
+        };
+        if change(saved, &mut fields) {
+            Self::write_locked(&dir, &fields)?;
+        }
+        Ok(())
+    }
+
+    /// Refresh the selection older launchers read. An update uses the pre-download
+    /// list to recognize a legacy follower.
+    pub(super) fn edit_selection(
+        before: Option<&[String]>,
+        change: impl FnOnce(&mut Self) -> bool,
+    ) -> Result<(), String> {
+        Self::edit_fields(|mut saved, fields| {
+            if let Some(before) = before.filter(|_| !fields.contains_key("following")) {
+                saved.adopt_legacy_selection(before);
+            }
+            if !change(&mut saved) {
+                return false;
+            }
+            fields.insert("selected".into(), saved.selected.into());
+            fields.insert("following".into(), saved.following.into());
+            true
+        })
+    }
+
+    pub fn set_desktop_entry(enabled: bool) -> Result<(), String> {
+        Self::edit_fields(|_, fields| {
+            fields.insert("desktop_entry".into(), enabled.into());
+            true
+        })
+    }
+
+    pub fn set_cli_path(enabled: bool) -> Result<(), String> {
+        Self::edit_fields(|_, fields| {
+            fields.insert("cli_path".into(), enabled.into());
+            true
+        })
+    }
+
+    /// Reads and edits the current settings under the same lock used to replace them.
+    /// Return true from the edit to save its result.
+    pub fn edit(change: impl FnOnce(&mut Self) -> Result<bool, String>) -> Result<Self, String> {
+        Self::edit_in(&data_dir(), change)
+    }
+
+    fn edit_in(
+        dir: &Path,
+        change: impl FnOnce(&mut Self) -> Result<bool, String>,
+    ) -> Result<Self, String> {
+        let _guard = Self::lock(dir)?;
+        let mut settings = Self::read_checked(&dir.join("settings.json"), |text| {
+            let mut settings = Self::parse_checked(text)?;
+            settings.follow_legacy_selection(text, || installed_in(&dir.join("versions")));
+            Ok(settings)
+        })?;
+        if change(&mut settings)? {
+            Self::write_locked(dir, &settings)?;
+        }
+        Ok(settings)
+    }
+
+    /// Saves the window's edits since its last successful save. Other fields come from disk.
+    pub fn save_changes(&mut self, baseline: &mut Self) -> Result<(), String> {
+        self.save_changes_in(&data_dir(), baseline)
+    }
+
+    fn save_changes_in(&mut self, dir: &Path, baseline: &mut Self) -> Result<(), String> {
+        use serde_json::Value;
+
+        let before = baseline.fields()?;
+        let after = self.fields()?;
+        let saved = Self::edit_in(dir, |saved| {
+            let mut merged = saved.fields()?;
+            let selection_changed =
+                self.selected != baseline.selected || self.following != baseline.following;
+            for key in before
+                .keys()
+                .chain(after.keys().filter(|key| !before.contains_key(*key)))
+            {
+                // Native permission has its own explicit writes. The selection fields, on
+                // the other hand, must be written together when the window changes either.
+                if matches!(
+                    key.as_str(),
+                    "native_mods_allowed_at"
+                        | "native_mod_consents"
+                        | "native_consents_migrated"
+                        | "effects"
+                        | "theme"
+                        | "accent"
+                        | "theme_accents"
+                ) {
+                    continue;
+                }
+                if before.get(key) == after.get(key)
+                    && !(selection_changed && matches!(key.as_str(), "selected" | "following"))
+                {
+                    continue;
+                }
+                match after.get(key) {
+                    Some(value) => {
+                        merged.insert(key.clone(), value.clone());
+                    }
+                    None => {
+                        merged.remove(key);
+                    }
+                }
+            }
+            let mut merged: Self =
+                serde_json::from_value(Value::Object(merged)).map_err(|e| e.to_string())?;
+            // Each effect switch can be edited independently.
+            for (flag, _, _) in crate::effects::Effects::LIST {
+                let value = self.effects.get(flag);
+                if value != baseline.effects.get(flag) {
+                    merged.effects.set(flag, value);
+                }
+            }
+            merged.merge_theme_edits(baseline, self);
+            // A migration refused by the disk at startup must not restore stale grants.
+            merged.native_consents_migrated |= self.native_consents_migrated;
+            *saved = merged;
+            Ok(true)
+        })?;
+        if self.theme != baseline.theme {
+            self.accent = saved.accent;
+            self.theme_accents = saved.theme_accents;
+        }
+        *baseline = self.clone();
+        Ok(())
+    }
+
+    fn merge_theme_edits(&mut self, baseline: &Self, window: &Self) {
+        use crate::themes::{accent_key, starting_accent};
+
+        let saved_theme = accent_key(self.theme.as_deref());
+        let old_window_theme = accent_key(baseline.theme.as_deref());
+        let window_theme = accent_key(window.theme.as_deref());
+        let switched = window.theme != baseline.theme;
+        // A theme switch remembers the departing color. Resetting the look clears it.
+        if switched
+            && saved_theme != window_theme
+            && (saved_theme != old_window_theme || window.theme_accents.contains_key(saved_theme))
+        {
+            self.theme_accents
+                .insert(saved_theme.to_owned(), self.accent);
+        }
+
+        self.theme_accents.retain(|theme, _| {
+            !baseline.theme_accents.contains_key(theme) || window.theme_accents.contains_key(theme)
+        });
+        for (theme, &accent) in &window.theme_accents {
+            // Switching stores the departing theme's displayed color. A stale copy of
+            // that color is not a new edit.
+            let before = if switched && theme == old_window_theme {
+                Some(baseline.accent)
+            } else {
+                baseline.theme_accents.get(theme).copied()
+            };
+            if before != Some(accent) {
+                if theme == saved_theme {
+                    self.accent = accent;
+                }
+                self.theme_accents.insert(theme.clone(), accent);
+            }
+        }
+        if switched {
+            if saved_theme != window_theme {
+                self.accent = starting_accent(window.theme.as_deref(), &self.theme_accents);
+            }
+            self.theme.clone_from(&window.theme);
+        }
+
+        // Selecting another theme loads its color. Only a separate color change should
+        // replace the latest choice for that theme.
+        let before = if window_theme == old_window_theme {
+            baseline.accent
+        } else {
+            starting_accent(window.theme.as_deref(), &baseline.theme_accents)
+        };
+        if window.accent != before {
+            if window_theme == accent_key(self.theme.as_deref()) {
+                self.accent = window.accent;
+            } else {
+                self.theme_accents
+                    .insert(window_theme.to_owned(), window.accent);
+            }
+        }
+    }
+
+    fn lock(dir: &Path) -> Result<fs::File, String> {
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        lock_update(&dir.join("settings.lock"))
+    }
+
+    fn write_locked(dir: &Path, settings: &impl serde::Serialize) -> Result<(), String> {
         // A write that stops halfway leaves settings.json unreadable, and `load` answers
         // defaults for it: the file is replaced only once it is whole.
-        let dir = data_dir();
         let path = dir.join("settings.json");
         let tmp = dir.join(format!("settings.{}.tmp", std::process::id()));
         let json =

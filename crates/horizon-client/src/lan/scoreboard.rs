@@ -8,7 +8,7 @@
 //! A server's commands change the board in place; each tick a player is
 //! sent the packets that turn what it was last sent into what it should
 //! have now, which are the ones `ServerScoreboard`'s callbacks send.
-use crate::scoreboard::{NumberFormat, RenderType, Scoreboard, component_tag, display_slots};
+use crate::scoreboard::{NumberFormat, RenderType, Scoreboard, component_tag, display_slot_names};
 use crate::text::COLORS;
 use horizon_core::nbt::Tag;
 use horizon_protocol::packets::play::{
@@ -32,6 +32,11 @@ pub struct View {
     teams: BTreeMap<String, (TeamParameters, Vec<String>)>,
 }
 
+/// A number format as the wire carries it (a mod's score update restores the one the board keeps).
+pub fn wire_number_format(f: Option<&NumberFormat>) -> Option<play::NumberFormat> {
+    format(f)
+}
+
 fn format(f: Option<&NumberFormat>) -> Format {
     f.map(|f| match f {
         NumberFormat::Blank => play::NumberFormat::Blank,
@@ -40,10 +45,27 @@ fn format(f: Option<&NumberFormat>) -> Format {
     })
 }
 
+/// The parameters used both to send a team and to validate a mod's edit before applying it.
+pub fn wire_team_parameters(t: &crate::scoreboard::Team) -> TeamParameters {
+    TeamParameters {
+        display_name: component_tag(&t.display_name),
+        prefix: component_tag(&t.prefix),
+        suffix: component_tag(&t.suffix),
+        name_tag_visibility: t.nametag_visibility as i32,
+        collision_rule: t.collision_rule as i32,
+        color: t
+            .color
+            .as_deref()
+            .and_then(|c| COLORS.iter().position(|(_, n, _)| *n == c))
+            .map(|i| i as i32),
+        options: i8::from(t.allow_friendly_fire) | (i8::from(t.see_friendly_invisibles) << 1),
+    }
+}
+
 impl View {
     /// What the board's state gives a client.
     pub fn of(board: &Scoreboard) -> Self {
-        let slots = display_slots();
+        let slots = display_slot_names();
         let display: BTreeMap<i32, String> = board
             .display
             .iter()
@@ -89,20 +111,7 @@ impl View {
             .teams
             .iter()
             .map(|t| {
-                let params = TeamParameters {
-                    display_name: component_tag(&t.display_name),
-                    prefix: component_tag(&t.prefix),
-                    suffix: component_tag(&t.suffix),
-                    name_tag_visibility: t.nametag_visibility as i32,
-                    collision_rule: t.collision_rule as i32,
-                    color: t
-                        .color
-                        .as_deref()
-                        .and_then(|c| COLORS.iter().position(|(_, n, _)| *n == c))
-                        .map(|i| i as i32),
-                    options: i8::from(t.allow_friendly_fire)
-                        | (i8::from(t.see_friendly_invisibles) << 1),
-                };
+                let params = wire_team_parameters(t);
                 (
                     t.name.clone(),
                     (params, t.players.iter().cloned().collect()),

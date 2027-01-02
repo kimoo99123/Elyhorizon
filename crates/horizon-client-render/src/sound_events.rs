@@ -1,18 +1,15 @@
 //! `sounds.json` sound events as vanilla's `SoundManager.Preparations` builds
 //! them: `WeighedSoundEvents` holding files and references to other events
-//! (whose weight is the referenced event's total weight, resolved lazily), the
+//! (whose weight is the referenced event's total weight), the
 //! `replace` and `subtitle` fields, files that do not exist being dropped, and
 //! `WeighedSoundEvents.getSound` drawing `nextInt(totalWeight)` from the sound
 //! instance's random.
 use horizon_assets::resource_source::ResourceSource;
 use horizon_core::random::RandomSource;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-
-/// `SoundManager.EMPTY_SOUND_LOCATION`.
-pub const EMPTY: &str = "minecraft:empty";
-/// `SoundManager.INTENTIONALLY_EMPTY_SOUND_LOCATION`.
-pub const INTENTIONALLY_EMPTY: &str = "minecraft:intentionally_empty";
+use std::sync::{Arc, OnceLock};
 
 /// `SampledFloat` as sounds use it: constants and `MultipliedFloats`.
 #[derive(Clone, Debug, PartialEq)]
@@ -65,16 +62,6 @@ pub struct Sound {
     pub stream: bool,
     pub preload: bool,
     pub attenuation_distance: i32,
-    /// The `EMPTY_SOUND` / `INTENTIONALLY_EMPTY_SOUND` singletons (vanilla
-    /// compares them by identity).
-    pub sentinel: Sentinel,
-}
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Sentinel {
-    #[default]
-    None,
-    Empty,
-    IntentionallyEmpty,
 }
 impl Sound {
     fn file(location: &str) -> Self {
@@ -87,21 +74,6 @@ impl Sound {
             stream: false,
             preload: false,
             attenuation_distance: 16,
-            sentinel: Sentinel::None,
-        }
-    }
-    /// `SoundManager.EMPTY_SOUND`.
-    pub fn empty() -> Self {
-        Self {
-            sentinel: Sentinel::Empty,
-            ..Self::file(EMPTY)
-        }
-    }
-    /// `SoundManager.INTENTIONALLY_EMPTY_SOUND`.
-    pub fn intentionally_empty() -> Self {
-        Self {
-            sentinel: Sentinel::IntentionallyEmpty,
-            ..Self::file(INTENTIONALLY_EMPTY)
         }
     }
     /// `Sound.getAttenuationDistance(volume)`.
@@ -162,6 +134,13 @@ pub fn is_valid_file(text: &[u8]) -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct SoundRegistry {
     events: HashMap<String, WeighedSoundEvents>,
+    unfiltered: OnceLock<Arc<HashMap<String, Pool>>>,
+}
+
+#[derive(Clone, Debug)]
+struct Pool {
+    weights: Box<[i32]>,
+    total: i32,
 }
 /// `Identifier.parse` with the default namespace.
 fn split(id: &str) -> (&str, &str) {
@@ -182,10 +161,10 @@ pub fn normalize(id: &str) -> String {
     format!("{namespace}:{path}")
 }
 /// [`normalize`] without allocating when `id` already carries a non-empty namespace.
-pub(crate) fn normalize_cow(id: &str) -> std::borrow::Cow<'_, str> {
+pub(crate) fn normalize_cow(id: &str) -> Cow<'_, str> {
     match id.split_once(':') {
-        Some((namespace, _)) if !namespace.is_empty() => std::borrow::Cow::Borrowed(id),
-        _ => std::borrow::Cow::Owned(normalize(id)),
+        Some((namespace, _)) if !namespace.is_empty() => Cow::Borrowed(id),
+        _ => Cow::Owned(normalize(id)),
     }
 }
 /// `GsonHelper.getAsFloat`: Gson parses the number's text as a float.
@@ -244,7 +223,6 @@ fn parse_sound(v: &Value) -> Option<Sound> {
         stream: json_bool(v.get("stream").unwrap_or(&Value::Null), false),
         preload: json_bool(v.get("preload").unwrap_or(&Value::Null), false),
         attenuation_distance: json_int(v.get("attenuation_distance").unwrap_or(&Value::Null), 16),
-        sentinel: Sentinel::None,
     })
 }
 /// The files under a namespace's `sounds/`, as `sounds/<path>` with `/`.
@@ -275,6 +253,8 @@ impl SoundRegistry {
             entry.sounds.shrink_to_fit();
         }
         registry.events.shrink_to_fit();
+        // Prepare the ordinary playback pools on the resource loader thread.
+        registry.pools();
         registry
     }
     /// No sound event at all: the resources hold no `sounds.json` (sounds not
@@ -288,6 +268,8 @@ impl SoundRegistry {
         let Some(parsed) = parse_file(namespace, text) else {
             return;
         };
+        // A new or replaced event can change any transitive parent.
+        self.unfiltered.take();
         for (location, replace, subtitle, sounds) in parsed {
             let entry = match self.events.get_mut(&location) {
                 Some(entry) if !replace => entry,
@@ -421,32 +403,59 @@ impl SoundRegistry {
             }
         }
     }
+    fn pool(
+        &self,
+        event: &WeighedSoundEvents,
+        lookup: &Lookup<'_>,
+        refused: &dyn Fn(&str) -> bool,
+    ) -> Pool {
+        let weights: Box<[i32]> = event
+            .sounds
+            .iter()
+            .map(|s| self.entry_weight(s, lookup, refused))
+            .collect();
+        let total = weights.iter().fold(0i32, |sum, w| sum.wrapping_add(*w));
+        Pool { weights, total }
+    }
+    fn pools(&self) -> &HashMap<String, Pool> {
+        self.unfiltered.get_or_init(|| {
+            let mut lookup = Lookup::default();
+            let pools = self
+                .events
+                .iter()
+                .map(|(name, event)| {
+                    self.weigh(name, &mut lookup, &|_| false);
+                    (name.clone(), self.pool(event, &lookup, &|_| false))
+                })
+                .collect();
+            // Split-screen engines clone the registry but can share these pools.
+            Arc::new(pools)
+        })
+    }
     /// `WeighedSoundEvents.getWeight`.
     pub fn weight(&self, event: &str) -> i32 {
-        let mut lookup = Lookup::default();
-        self.weigh(event, &mut lookup, &|_| false);
-        match lookup.weights.get(event) {
-            Some(Weight::Done { weight, .. }) => *weight,
-            _ => 0,
-        }
+        self.pools().get(event).map_or(0, |pool| pool.total)
     }
-    /// `WeighedSoundEvents.getSound`: None when the event is not registered.
+    /// `WeighedSoundEvents.getSound`: None when the event is not registered or
+    /// has nothing to play.
     pub fn sound(&self, event: &str, random: &mut impl RandomSource) -> Option<Sound> {
-        self.sound_except(event, random, &|_| false)
+        let pools = self.pools();
+        self.pick(event, random, |name, _| Cow::Borrowed(&pools[name]))
     }
     /// `WeighedSoundEvents.getSound` with the sounds `refused` names left out
-    /// of every pool: `Sound::empty()` when the event has nothing left to
-    /// play (all of its tracks are off).
+    /// of every pool: `None` when the event has nothing left to play (all of
+    /// its tracks are off), as when it is not registered at all.
     pub fn sound_except(
         &self,
         event: &str,
         random: &mut impl RandomSource,
         refused: &dyn Fn(&str) -> bool,
     ) -> Option<Sound> {
-        let e = self.events.get(event)?;
         let mut lookup = Lookup::default();
         self.weigh(event, &mut lookup, refused);
-        Some(self.pick(e, random, &lookup, refused))
+        self.pick(event, random, |_, e| {
+            Cow::Owned(self.pool(e, &lookup, refused))
+        })
     }
     /// The sound files an event names itself, in `sounds.json` order: the
     /// rows of the Music page. A `"type": "event"` reference is not followed
@@ -464,43 +473,37 @@ impl SoundRegistry {
         tracks
     }
     /// `WeighedSoundEvents.getSound`: a draw in `event`'s pool, and for a reference
-    /// a draw in the referenced event's, down to a sound file. A reference that leads
-    /// into a cycle weighs nothing, so the walk ends.
-    fn pick(
+    /// a draw in the referenced event's, down to a sound file; `None` when the
+    /// pool (or the one descended into) is empty or weighs nothing, before any
+    /// draw is taken. A reference that leads into a cycle weighs nothing, so
+    /// the walk ends.
+    fn pick<'a>(
         &self,
-        event: &WeighedSoundEvents,
+        root: &str,
         random: &mut impl RandomSource,
-        lookup: &Lookup<'_>,
-        refused: &dyn Fn(&str) -> bool,
-    ) -> Sound {
+        pool_for: impl Fn(&str, &WeighedSoundEvents) -> Cow<'a, Pool>,
+    ) -> Option<Sound> {
         let mut references: Vec<&Sound> = Vec::new();
-        let mut event = event;
-        let mut picked = Sound::empty();
+        let mut name = root;
+        let mut picked: Option<Sound> = None;
         'pools: loop {
-            let weights: Vec<i32> = event
-                .sounds
-                .iter()
-                .map(|s| self.entry_weight(s, lookup, refused))
-                .collect();
-            let weight = weights.iter().fold(0i32, |sum, w| sum.wrapping_add(*w));
-            if event.sounds.is_empty() || weight == 0 {
+            let event = self.events.get(name)?;
+            let pool = pool_for(name, event);
+            if pool.total == 0 {
                 break;
             }
-            let Ok(mut index) = random.next_int_bound(weight) else {
+            let Ok(mut index) = random.next_int_bound(pool.total) else {
                 break;
             };
-            for (sound, entry_weight) in event.sounds.iter().zip(weights) {
+            for (sound, entry_weight) in event.sounds.iter().zip(&pool.weights) {
                 index -= entry_weight;
                 if index < 0 {
                     if !sound.event {
-                        picked = sound.clone();
+                        picked = Some(sound.clone());
                         break 'pools;
                     }
-                    let Some(inner) = self.events.get(&sound.location) else {
-                        break 'pools;
-                    };
                     references.push(sound);
-                    event = inner;
+                    name = &sound.location;
                     continue 'pools;
                 }
             }
@@ -508,6 +511,7 @@ impl SoundRegistry {
         }
         // The anonymous reference Weighted, innermost first: the referenced event's
         // sound with this entry's volume, pitch and stream folded in.
+        let mut picked = picked?;
         for sound in references.into_iter().rev() {
             picked = Sound {
                 location: picked.location,
@@ -518,10 +522,9 @@ impl SoundRegistry {
                 stream: picked.stream || sound.stream,
                 preload: picked.preload,
                 attenuation_distance: picked.attenuation_distance,
-                sentinel: Sentinel::None,
             };
         }
-        picked
+        Some(picked)
     }
 }
 
@@ -608,6 +611,49 @@ mod tests {
             r.get("minecraft:b").unwrap().subtitle.as_deref(),
             Some("s.b")
         );
+    }
+
+    #[test]
+    fn nested_draws_follow_the_current_registration() {
+        let mut r = SoundRegistry::default();
+        r.add_file(
+            "minecraft",
+            br#"{
+            "root": {"sounds": [{"name":"child","type":"event","weight":99}, "z"]},
+            "child": {"sounds": [{"name":"x","weight":2}, "y"]}
+        }"#,
+            &|_, _| true,
+        );
+        let mut actual = LegacyRandom::new(42);
+        let mut expected = LegacyRandom::new(42);
+        for _ in 0..32 {
+            let file = if expected.next_int_bound(4).unwrap() == 3 {
+                "minecraft:z"
+            } else if expected.next_int_bound(3).unwrap() < 2 {
+                "minecraft:x"
+            } else {
+                "minecraft:y"
+            };
+            assert_eq!(
+                r.sound("minecraft:root", &mut actual).unwrap().location,
+                file
+            );
+            assert_eq!(actual.next_int(), expected.next_int());
+        }
+        let original = r.clone();
+        r.add_file(
+            "minecraft",
+            br#"{"child":{"replace":true,"sounds":[]}}"#,
+            &|_, _| true,
+        );
+        assert_eq!(original.weight("minecraft:root"), 4);
+        assert_eq!(r.weight("minecraft:root"), 1);
+        assert_eq!(
+            r.sound("minecraft:root", &mut actual).unwrap().location,
+            "minecraft:z"
+        );
+        expected.next_int_bound(1).unwrap();
+        assert_eq!(actual.next_int(), expected.next_int());
     }
 
     #[test]
@@ -754,14 +800,14 @@ mod tests {
     }
 
     #[test]
-    fn missing_files_are_dropped_and_empty_events_give_the_empty_sound() {
+    fn missing_files_are_dropped_and_empty_events_give_no_sound() {
         let mut r = SoundRegistry::default();
         r.add_file("minecraft", br#"{"a": {"sounds": ["gone"]}}"#, &|_, _| {
             false
         });
         assert_eq!(r.weight("minecraft:a"), 0);
         let mut random = LegacyRandom::new(1);
-        assert_eq!(r.sound("minecraft:a", &mut random).unwrap(), Sound::empty());
+        assert!(r.sound("minecraft:a", &mut random).is_none());
         assert!(r.sound("minecraft:b", &mut random).is_none());
     }
 
@@ -812,12 +858,11 @@ mod tests {
             seen,
             ["minecraft:y".to_owned(), "minecraft:z".to_owned()].into()
         );
-        // Nothing left to play: the empty sound, not a missing one.
+        // Nothing left to play: no sound at all.
         let none = |_: &str| true;
-        assert_eq!(
+        assert!(
             r.sound_except("minecraft:outer", &mut random, &none)
-                .unwrap(),
-            Sound::empty()
+                .is_none()
         );
     }
 }

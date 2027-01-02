@@ -60,7 +60,7 @@ pub struct OceanRuinConfig {
 }
 pub(super) fn processors(
     resources: &StructureResources,
-    bindings: &FeatureBlockBindings<'_>,
+    bindings: &FeatureBlockBindings,
     integrity: f32,
     warm: bool,
 ) -> std::result::Result<Arc<ProcessorList>, DecodeError> {
@@ -93,10 +93,9 @@ pub(super) fn processors(
         bindings,
     )?))
 }
-#[allow(clippy::too_many_arguments)]
 fn piece(
     resources: &StructureResources,
-    bindings: &FeatureBlockBindings<'_>,
+    bindings: &FeatureBlockBindings,
     name: &str,
     position: [i32; 3],
     rotation: Rotation,
@@ -123,11 +122,10 @@ fn piece(
         },
     ))
 }
-#[allow(clippy::too_many_arguments)]
 fn add_piece(
     out: &mut Vec<TemplatePiece>,
     resources: &StructureResources,
-    bindings: &FeatureBlockBindings<'_>,
+    bindings: &FeatureBlockBindings,
     position: [i32; 3],
     rotation: Rotation,
     random: &mut impl RandomSource,
@@ -177,7 +175,7 @@ fn add_piece(
 /// OceanRuinPieces.addPieces.
 pub fn pieces(
     resources: &StructureResources,
-    bindings: &FeatureBlockBindings<'_>,
+    bindings: &FeatureBlockBindings,
     position: [i32; 3],
     rotation: Rotation,
     random: &mut impl RandomSource,

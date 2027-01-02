@@ -11,6 +11,7 @@ use horizon_client::{
     text::Text,
     ui::{self, EditBox, Scroll},
 };
+use mod_api::{DebugChart, DebugEntryStatus};
 use winit::event::{ElementState, KeyEvent};
 use winit::keyboard::{KeyCode, PhysicalKey};
 
@@ -96,7 +97,76 @@ const BUTTONS: [(Status, &str, u32); 3] = [
     (Status::AlwaysOn, "debug.entry.always", WARNING),
 ];
 
+/// The path of the entry `id` names, if there is one: a vanilla id with or without
+/// `minecraft:`, or a mod's own id, which that prefix never goes in front of.
+fn entry_path(id: &str) -> Option<&str> {
+    let path = id
+        .strip_prefix("minecraft:")
+        .filter(|path| !path.contains(':'))
+        .unwrap_or(id);
+    horizon_client::debug_entries::entry(path).map(|_| path)
+}
+
 impl Game<'_> {
+    /// `DebugScreenOverlay.showDebugScreen`: whether the debug overlay will draw this frame,
+    /// accounting for enabled debug entries (including always-on entries while F3 is off) and
+    /// HUD visibility (`hide_gui` hides it unless a screen or the title is open).
+    pub(in crate::game) fn debug_overlay_visible(&self) -> bool {
+        let screen_open = self.title.is_some() || self.screen != Screen::Playing;
+        let reduced = self.reduced_debug_info();
+        self.debug_entries.any_enabled(self.debug, reduced) && !(self.ui.hide_gui && !screen_open)
+    }
+    /// `DebugScreenEntryList.getStatus`, for a mod.
+    pub(in crate::game) fn debug_entry_status(&self, id: &str) -> DebugEntryStatus {
+        // The profile keeps the status of a removed mod's entry, which no longer exists.
+        let Some(path) = entry_path(id) else {
+            return DebugEntryStatus::Never;
+        };
+        match self.debug_entries.status(path) {
+            Status::AlwaysOn => DebugEntryStatus::AlwaysOn,
+            Status::InOverlay => DebugEntryStatus::InOverlay,
+            Status::Never => DebugEntryStatus::Never,
+        }
+    }
+    /// `DebugScreenEntryList.setStatus`, for a mod; only an entry that exists.
+    pub(in crate::game) fn set_debug_entry_status(
+        &mut self,
+        id: &str,
+        status: DebugEntryStatus,
+    ) -> bool {
+        let Some(path) = entry_path(id) else {
+            return false;
+        };
+        let status = match status {
+            DebugEntryStatus::AlwaysOn => Status::AlwaysOn,
+            DebugEntryStatus::InOverlay => Status::InOverlay,
+            DebugEntryStatus::Never => Status::Never,
+        };
+        self.debug_entries.set_status(path, status);
+        true
+    }
+    /// `DebugScreenOverlay.showProfilerChart`, `showFpsCharts` and `showNetworkCharts`.
+    pub(in crate::game) fn debug_chart_visible(&self, chart: DebugChart) -> bool {
+        self.debug
+            && match chart {
+                DebugChart::Profiler => self.debug_charts.profiler.shown,
+                DebugChart::Fps => self.debug_charts.fps,
+                DebugChart::Network => self.debug_charts.network,
+            }
+    }
+    /// The chart's F3 key, pressed only when it would change what `visible` asks for.
+    pub(in crate::game) fn set_debug_chart_visible(&mut self, chart: DebugChart, visible: bool) {
+        if self.debug_chart_visible(chart) == visible {
+            return;
+        }
+        let mut overlay = self.debug;
+        match chart {
+            DebugChart::Profiler => self.debug_charts.profiler.toggle(&mut overlay),
+            DebugChart::Fps => self.debug_charts.toggle_fps(&mut overlay),
+            DebugChart::Network => self.debug_charts.toggle_network(&mut overlay),
+        }
+        self.set_debug_overlay(overlay);
+    }
     /// `KeyboardHandler`'s F3+F6: closes the screen if it is open, else opens
     /// it over whatever screen yields (`canInterruptScreen`), closing that
     /// screen first.
@@ -126,20 +196,19 @@ impl Game<'_> {
     /// yields by being overwritten instead.
     fn close_screen_behind_debug_options(&mut self) {
         match self.screen {
-            Screen::Inventory => {
+            Screen::Inventory | Screen::Creative => {
                 self.close_container();
                 self.pause_focus = None;
                 self.set_screen(Screen::Playing);
                 self.pause_menu = true;
                 self.capture(true);
             }
-            Screen::Creative => {
-                self.pad_clear_focus();
-                self.carried = None;
-                self.set_screen(Screen::Playing);
-                self.capture(true);
+            Screen::Mod => {
+                if self.mod_screen_menu().is_some() {
+                    self.close_container();
+                }
+                self.close_mod_screen();
             }
-            Screen::Mod => self.close_mod_screen(),
             _ => {}
         }
     }
@@ -200,6 +269,7 @@ impl Game<'_> {
         self.settings.save(&Self::options_path());
     }
     pub(super) fn draw_debug_options(&mut self, batch: &mut HudBatch) {
+        let cursor = self.cursor.pixel();
         let Some(s) = self.debug_options.as_ref() else {
             self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
             self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
@@ -233,7 +303,7 @@ impl Game<'_> {
         let s = self.debug_options.as_mut().unwrap();
         let first = batch.vertices.len();
         let left = row_left(w);
-        let inside = self.cursor.1 >= top && self.cursor.1 < bottom;
+        let inside = cursor.1 >= top && cursor.1 < bottom;
         let mut tooltip = None;
         for (i, row) in rows.iter().enumerate() {
             let y = top + 2.0 - s.scroll.amount.trunc() + i as f32 * ITEM;
@@ -267,10 +337,10 @@ impl Game<'_> {
                         } else {
                             UNSELECTED
                         });
-                        let hover = inside && ui::hovered(self.cursor, x, cy, BUTTON, 16.0);
+                        let hover = inside && ui::hovered(cursor, x, cy, BUTTON, 16.0);
                         ui::button(batch, atlas, x, cy, BUTTON, 16.0, &label, !selected, hover);
                     }
-                    if !allowed && inside && ui::hovered(self.cursor, cx, y, xs[0] - cx, ITEM) {
+                    if !allowed && inside && ui::hovered(cursor, cx, y, xs[0] - cx, ITEM) {
                         tooltip = Some(Text::translate("debug.options.notAllowed.tooltip", &[]));
                     }
                 }
@@ -291,7 +361,8 @@ impl Game<'_> {
         batch.text_styled(atlas, &title, title_x, header_top + 5.0, u32::MAX, true);
         s.search.x = title_x + atlas.font.width_text(&title) + 8.0;
         s.search.y = header_top;
-        s.search.draw(batch, atlas, None);
+        let hovered = s.search.hovered_at(cursor);
+        s.search.draw_hovered(batch, atlas, None, hovered);
         if s.search.value.is_empty() {
             let hint = Text::translate("debug.options.search", &[])
                 .with_color(HINT)
@@ -324,7 +395,7 @@ impl Game<'_> {
             true,
         ];
         for (i, label) in labels.iter().enumerate() {
-            let hover = ui::hovered(self.cursor, xs[i], fy, FOOTER_BUTTONS[i], 20.0);
+            let hover = ui::hovered(cursor, xs[i], fy, FOOTER_BUTTONS[i], 20.0);
             if i == 3 {
                 horizon_client::widgets::declare_action(
                     horizon_client::widgets::Action::Done,
@@ -350,11 +421,12 @@ impl Game<'_> {
         self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
         if let Some(tooltip) = tooltip {
             let lines = atlas.font.split(&tooltip, 200.0);
-            ui::tooltip(batch, atlas, &lines, self.cursor);
+            ui::tooltip(batch, atlas, &lines, cursor);
         }
     }
     /// A left click: a status button, the search box, a footer button.
     pub(super) fn debug_options_click(&mut self) {
+        let cursor = self.cursor.input();
         let Some(mut s) = self.debug_options.take() else {
             return;
         };
@@ -364,7 +436,7 @@ impl Game<'_> {
         let left = row_left(w);
         // A press on the scrollbar holds it and clicks nothing else.
         if s.scroll.press(
-            self.cursor,
+            cursor,
             left + ROW_WIDTH + 8.0,
             top,
             bottom,
@@ -375,16 +447,16 @@ impl Game<'_> {
         }
         let shift = self.has_shift_down();
         s.search.focused = ui::hovered(
-            self.cursor,
+            cursor,
             s.search.x,
             s.search.y,
             s.search.width,
             s.search.height,
         );
         if s.search.focused {
-            s.search.click(&self.gui.atlas, self.cursor.0, shift, false);
+            s.search.click(&self.gui.atlas, cursor.0, shift, false);
         }
-        let inside = self.cursor.1 >= top && self.cursor.1 < bottom;
+        let inside = cursor.1 >= top && cursor.1 < bottom;
         let mut clicked = None;
         if inside {
             for (i, row) in rows.iter().enumerate() {
@@ -392,7 +464,7 @@ impl Game<'_> {
                 let cy = top + 2.0 - s.scroll.amount.trunc() + i as f32 * ITEM + 2.0;
                 let status = self.debug_entries.status(entry.path);
                 for ((status_of, _, _), x) in BUTTONS.into_iter().zip(button_xs(left + 2.0)) {
-                    if status != status_of && ui::hovered(self.cursor, x, cy, BUTTON, 16.0) {
+                    if status != status_of && ui::hovered(cursor, x, cy, BUTTON, 16.0) {
                         clicked = Some((entry.path, status_of));
                     }
                 }
@@ -406,8 +478,7 @@ impl Game<'_> {
             return;
         }
         let (xs, fy) = footer(w, h);
-        let Some(i) =
-            (0..4).find(|&i| ui::hovered(self.cursor, xs[i], fy, FOOTER_BUTTONS[i], 20.0))
+        let Some(i) = (0..4).find(|&i| ui::hovered(cursor, xs[i], fy, FOOTER_BUTTONS[i], 20.0))
         else {
             return;
         };
@@ -446,7 +517,7 @@ impl Game<'_> {
     /// The pointer moved while the list's scrollbar is held.
     pub(super) fn debug_options_drag(&mut self) {
         let (_, h) = self.gui_size();
-        let y = self.cursor.1;
+        let y = self.cursor.input().1;
         if let Some(s) = &mut self.debug_options
             && s.scroll.held()
         {
@@ -547,8 +618,7 @@ fn debug_options_interrupts(screen: Screen, playing_overlay: bool) -> bool {
         | Screen::Win
         | Screen::DebugOptions
         | Screen::HudEditor
-        | Screen::Studio
-        | Screen::EmoteWheel => false,
+        | Screen::Overlay(_) => false,
     }
 }
 
@@ -561,7 +631,7 @@ mod tests {
         let all = rows("");
         // The renderers `debug_renderer_tests` registers stay for the whole test process.
         let native = |r: &&Row| matches!(r, Row::Option(e) if e.path.contains(':'));
-        assert_eq!(all.iter().filter(|r| !native(r)).count(), 48);
+        assert_eq!(all.iter().filter(|r| !native(r)).count(), 51);
         assert!(matches!(all[0], Row::Category(Category::Text)));
         let renderer = all
             .iter()
@@ -668,19 +738,119 @@ mod tests {
         game
     }
 
+    /// The frames between two paints of the overlay draw its boxes with a pack's `core/gui` too.
+    #[test]
+    #[ignore = "daily"]
+    fn a_copied_debug_overlay_draws_as_a_painted_one_with_a_packs_gui_shader() {
+        use horizon_assets::resource_source::ResourceSource;
+        use horizon_client::hud::{Blend, HudAtlas};
+        let root = std::path::PathBuf::from(
+            std::env::var_os("HORIZON_TEST_RESOURCES").expect("prepared resources required"),
+        );
+        let shader = "assets/minecraft/shaders/core/gui.fsh";
+        let vanilla = std::fs::read_to_string(root.join(shader)).unwrap();
+        let pack = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(pack.path().join(shader).parent().unwrap()).unwrap();
+        let red = vanilla.replace(
+            "vec4 color = vertexColor;",
+            "vec4 color = vec4(1, 0, 0, 1);",
+        );
+        assert_ne!(red, vanilla);
+        std::fs::write(pack.path().join(shader), red).unwrap();
+        let mut resources = None;
+        let mut game = title_game(&mut resources);
+        game.gui.atlas = HudAtlas::build_over(
+            &ResourceSource::directory(pack.path().to_owned()),
+            &ResourceSource::directory(root),
+        )
+        .unwrap();
+        assert!(game.gui.atlas.gui_shader.is_some());
+        game.debug_entries
+            .set_status("fps", horizon_client::debug_entries::Status::AlwaysOn);
+        let draw = |game: &Game<'_>| {
+            let mut batch = HudBatch::new([1280, 720], game.settings.gui_scale_inputs());
+            game.draw_debug_overlay_under(&mut batch, [1280, 720]);
+            batch
+        };
+        // A paint is kept for 50 ms: wait until the last one is stale, then draw twice within that.
+        let repaint = std::time::Duration::from_millis(50);
+        let (painted, copied) = (0..20)
+            .find_map(|_| {
+                std::thread::sleep(repaint);
+                let start = std::time::Instant::now();
+                let drawn = (draw(&game), draw(&game));
+                (start.elapsed() < repaint).then_some(drawn)
+            })
+            .expect("two draws of the overlay within 50 ms");
+        assert!(
+            painted
+                .blends
+                .iter()
+                .any(|(_, blend)| matches!(blend, Blend::GuiFill(..)))
+        );
+        assert_eq!(copied.blends, painted.blends);
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&copied.vertices),
+            bytemuck::cast_slice::<_, u8>(&painted.vertices)
+        );
+    }
+
+    /// A mod reads and sets an entry's status and the charts, as the F3 keys and screen do.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mod_reads_and_sets_debug_entries_and_charts() {
+        use mod_api::{DebugChart, DebugEntryStatus};
+        let mut resources = None;
+        let mut game = title_game(&mut resources);
+        game.debug_entries = Default::default();
+        assert!(game.set_debug_entry_status("minecraft:fps", DebugEntryStatus::AlwaysOn));
+        assert_eq!(game.debug_entry_status("fps"), DebugEntryStatus::AlwaysOn);
+        assert!(!game.set_debug_entry_status("no_such_entry", DebugEntryStatus::AlwaysOn));
+        assert_eq!(
+            game.debug_entry_status("no_such_entry"),
+            DebugEntryStatus::Never
+        );
+        // A removed mod's entry is still in the profile and reads as `Never`.
+        game.debug_entries.set_status(
+            "gone:stats",
+            horizon_client::debug_entries::Status::AlwaysOn,
+        );
+        assert_eq!(
+            game.debug_entry_status("gone:stats"),
+            DebugEntryStatus::Never
+        );
+        assert_eq!(super::entry_path("minecraft:fps"), Some("fps"));
+        assert_eq!(super::entry_path("minecraft:gone:stats"), None);
+        assert!(!game.debug_chart_visible(DebugChart::Fps));
+        game.set_debug_chart_visible(DebugChart::Fps, true);
+        assert!(game.debug && game.debug_chart_visible(DebugChart::Fps));
+        game.set_debug_chart_visible(DebugChart::Network, true);
+        assert!(game.debug_chart_visible(DebugChart::Network));
+        assert!(!game.debug_chart_visible(DebugChart::Fps));
+        game.set_debug_chart_visible(DebugChart::Network, false);
+        assert!(game.debug && !game.debug_chart_visible(DebugChart::Network));
+        game.set_debug_chart_visible(DebugChart::Profiler, true);
+        game.set_debug_chart_visible(DebugChart::Profiler, true);
+        assert!(game.debug_chart_visible(DebugChart::Profiler));
+    }
+
     #[test]
     #[ignore = "daily"]
     fn title_debug_overlay_draws_without_a_level() {
+        use horizon_client::debug_entries::Status;
         use horizon_client::debug_keys::KeyAction;
+        use mod_api::prelude::ClientViewClientHost;
         let mut resources = None;
         let mut game = title_game(&mut resources);
         assert!(game.player.is_none() && game.renderer.is_none() && game.integrated.is_none());
+        assert!(!ClientViewClientHost::debug_overlay_visible(&game));
         game.debug_key(KeyCode::F3, KeyAction::Press);
         game.debug_key(KeyCode::F3, KeyAction::Release);
         assert!(
             game.debug,
             "the ordinary F3 toggle already reaches the title"
         );
+        assert!(ClientViewClientHost::debug_overlay_visible(&game));
         let mut overlay = HudBatch::new([1280, 720], game.settings.gui_scale_inputs());
         game.draw_debug_overlay_under(&mut overlay, [1280, 720]);
         assert!(
@@ -690,12 +860,22 @@ mod tests {
         assert!(game.title.is_some());
         // Gui treats the title as an open screen even when F1 hides the HUD.
         game.ui.hide_gui = true;
+        assert!(ClientViewClientHost::debug_overlay_visible(&game));
         let mut hidden_hud = HudBatch::new([1280, 720], game.settings.gui_scale_inputs());
         game.draw_debug_overlay_under(&mut hidden_hud, [1280, 720]);
         assert!(!hidden_hud.vertices.is_empty());
+        // With F1 hiding the HUD and no screen open, the debug overlay does not draw.
+        let saved_title = game.title.take();
+        assert!(!ClientViewClientHost::debug_overlay_visible(&game));
+        game.title = saved_title;
+        game.ui.hide_gui = false;
         game.debug_key(KeyCode::F3, KeyAction::Press);
         game.debug_key(KeyCode::F3, KeyAction::Release);
         assert!(!game.debug);
+        assert!(!ClientViewClientHost::debug_overlay_visible(&game));
+        // An always-on debug entry keeps the overlay visible even with F3 off.
+        game.debug_entries.set_status("fps", Status::AlwaysOn);
+        assert!(ClientViewClientHost::debug_overlay_visible(&game));
     }
 
     #[test]
@@ -771,7 +951,7 @@ mod tests {
         game.debug_key(KeyCode::F6, KeyAction::Press);
         let (w, h) = game.gui_size();
         let (xs, y) = footer(w, h);
-        game.cursor = (xs[3] + 1.0, y + 1.0);
+        game.cursor = (xs[3] + 1.0, y + 1.0).into();
         game.debug_options_click();
         assert!(game.title.is_some() && game.debug_options.is_none());
         assert!(

@@ -12,6 +12,9 @@ use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+mod actions;
+mod create_dialog;
+mod dashboard;
 #[path = "glass_server_dialog.rs"]
 mod glass_server_dialog;
 #[path = "glass_servers.rs"]
@@ -47,6 +50,14 @@ const POLL_LIST: Duration = Duration::from_secs(3);
 /// Lines of the server's log kept on the page.
 const CONSOLE_KEEP: usize = 1000;
 
+/// The Settings tab's fields for server.toml's `[launch]`, with their keys.
+const SERVER_LAUNCH: [(Field, &str); 4] = [
+    (Field::ServerBefore, "before"),
+    (Field::ServerWrapper, "wrapper"),
+    (Field::ServerAfter, "after"),
+    (Field::ServerEnv, "env"),
+];
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum Field {
     Name,
@@ -56,6 +67,7 @@ pub(super) enum Field {
     AddPlayer,
     Motd,
     Port,
+    BackupPath,
     Token,
     Email,
     /// The instance dialog's (`instances_page.rs`).
@@ -75,6 +87,11 @@ pub(super) enum Field {
     Wrapper,
     LaunchEnv,
     PostExit,
+    /// A server's own commands around its game (Settings tab).
+    ServerBefore,
+    ServerWrapper,
+    ServerAfter,
+    ServerEnv,
     /// Home's memory row (`launch_page.rs`).
     MemoryLimit,
     DeleteServer,
@@ -118,6 +135,53 @@ const DIFFICULTIES: [(&str, &str); 4] = [
     ("hard", "Hard"),
 ];
 
+/// Snapshot the target and log cursor when the UI schedules a refresh.
+enum ServerPoll {
+    Open { dir: PathBuf, seq: u64, since: u64 },
+    List(Vec<PathBuf>),
+}
+
+impl ServerPoll {
+    fn worker(events: Sender<Event>) -> Sender<Self> {
+        let (tx, rx) = channel::<Self>();
+        std::thread::spawn(move || {
+            for poll in rx {
+                if events.send(poll.run()).is_err() {
+                    break;
+                }
+            }
+        });
+        tx
+    }
+
+    fn run(self) -> Event {
+        match self {
+            Self::Open { dir, seq, since } => {
+                let api = servers::Api::open(&dir);
+                let status = api
+                    .as_ref()
+                    .and_then(|a| a.status())
+                    .unwrap_or_else(Status::stopped);
+                let logs = api.and_then(|a| a.logs(since));
+                Event::Polled {
+                    dir,
+                    seq,
+                    status: Box::new(status),
+                    logs,
+                }
+            }
+            Self::List(dirs) => Event::Statuses(
+                dirs.into_iter()
+                    .map(|dir| {
+                        let status = servers::status(&dir);
+                        (dir, status)
+                    })
+                    .collect(),
+            ),
+        }
+    }
+}
+
 /// What the background work reports.
 pub(super) enum Event {
     Polled {
@@ -156,7 +220,7 @@ pub(super) struct Create {
     new_world: bool,
     copy: Option<PathBuf>,
     worlds: Vec<(String, PathBuf)>,
-    /// The glass dialog's line under each world: its name and "Horizon · mode · size", read
+    /// The glass dialog's line under each world: its name and "KNG Client · mode · size", read
     /// once when the dialog opens.
     details: HashMap<PathBuf, (String, String)>,
     /// The glass dialog's world pictures by folder, made small in the background once it
@@ -178,6 +242,10 @@ pub(super) struct Create {
 /// What the sidebar shows of the Servers page: its list once the page has read it, and whether
 /// a server answers.
 impl Servers {
+    fn setup_busy(&self) -> bool {
+        self.busy.is_some() || self.creating
+    }
+
     pub(super) fn location_busy(&self) -> bool {
         self.busy.is_some()
             || self.creating
@@ -222,14 +290,21 @@ impl Servers {
     }
 }
 
+/// A player's face, and its picture at each size (and window scale) it was drawn at.
+struct Face {
+    pixels: Option<Vec<[u8; 4]>>,
+    images: HashMap<(u32, u32), std::sync::Arc<gpui::RenderImage>>,
+}
+
 pub(super) struct Servers {
     list: Vec<Entry>,
     loaded: bool,
     pub(super) open: Option<PathBuf>,
     tab: Tab,
-    statuses: HashMap<PathBuf, Status>,
+    pub(super) statuses: HashMap<PathBuf, Status>,
     /// Each listed server's game mode from its `server.toml`, read once while it is listed.
     modes: HashMap<PathBuf, Option<String>>,
+    poll_worker: Option<Sender<ServerPoll>>,
     polling: bool,
     polled: Option<Instant>,
     log: VecDeque<String>,
@@ -269,7 +344,7 @@ pub(super) struct Servers {
     /// A field whose value was refused, and why: shown under it until it's edited.
     invalid: Option<(Field, &'static str)>,
     copied: Option<Instant>,
-    faces: HashMap<String, Option<Vec<[u8; 4]>>>,
+    faces: HashMap<String, Face>,
     tx: Sender<Event>,
     rx: Receiver<Event>,
 }
@@ -284,6 +359,7 @@ impl Servers {
             tab: Tab::Overview,
             statuses: HashMap::new(),
             modes: HashMap::new(),
+            poll_worker: None,
             polling: false,
             polled: None,
             log: VecDeque::new(),
@@ -839,7 +915,7 @@ impl Launcher {
             Fix::Prepare => match self.selected().cloned() {
                 Some(tag) if backend::is_prepared(&tag) => {
                     self.server_job("Copying the game files", move |log| {
-                        log(format!("Copying the game files prepared for Horizon {tag}"));
+                        log(format!("Copying the game files prepared for KNG Client {tag}"));
                         servers::set_up(&tag)
                             .map(|_| "The game files are ready. Press Start again.".to_string())
                             .map_err(Problem::plain)
@@ -904,7 +980,7 @@ impl Launcher {
             horizon_launcher::worlds::list(&backend::game_home())
                 .into_iter()
                 .map(|w| {
-                    let line = format!("Horizon · {} · {}", tr(w.mode), bytes(w.size));
+                    let line = format!("KNG Client · {} · {}", tr(w.mode), bytes(w.size));
                     (w.path, (w.name, line))
                 })
                 .collect()
@@ -1523,7 +1599,7 @@ impl Launcher {
             let result = (|| {
                 if servers::program().is_none() {
                     let tag =
-                        tag.ok_or_else(|| Problem::plain("Install a Horizon version first."))?;
+                        tag.ok_or_else(|| Problem::plain("Install a KNG Client version first."))?;
                     servers::set_up(&tag).map_err(Problem::plain)?;
                 }
                 if !dir.join("server.toml").is_file() {
@@ -2446,7 +2522,7 @@ impl Launcher {
             return div().child(centered(
                 if self.older_horizon() {
                     tr(
-                        "This server's Horizon is too old to show its settings here. Update it on \
+                        "This server's KNG Client is too old to show its settings here. Update it on \
                      the Backups tab, then they appear.",
                     )
                 } else {
@@ -2736,7 +2812,7 @@ impl Launcher {
         }
         self.setting_row(
             "Delete server",
-            tr("Remove this server from Horizon and move its worlds, settings and backups to the trash.").into(),
+            tr("Remove this server from KNG Client and move its worlds, settings and backups to the trash.").into(),
             controls.into_any_element(),
         )
         .items_start()
@@ -2808,13 +2884,13 @@ impl Launcher {
         });
         let about = match (&available, &check, &status.update_last) {
             (Some(tag), _, _) => trf(
-                "Update available: Horizon {tag} (this server runs {release}). Updating backs up \
+                "Update available: KNG Client {tag} (this server runs {release}). Updating backs up \
                  the world first, and goes back by itself if the new version doesn't start.",
                 &[("tag", tag), ("release", &release)],
             ),
-            (None, Some(_), _) => trf("Up to date: Horizon {release}.", &[("release", &release)]),
-            (None, None, Some((last, _))) => format!("Horizon {release}. {last}"),
-            (None, None, None) => format!("Horizon {release}."),
+            (None, Some(_), _) => trf("Up to date: KNG Client {release}.", &[("release", &release)]),
+            (None, None, Some((last, _))) => format!("KNG Client {release}. {last}"),
+            (None, None, None) => format!("KNG Client {release}."),
         };
         let control = match available {
             Some(tag) => {
@@ -2824,7 +2900,7 @@ impl Launcher {
                         this.servers.update = None;
                         if let Some(dir) = this.servers.open.clone() {
                             let done = format!(
-                                "Updated to Horizon {tag}. The world was backed up first (Backups)."
+                                "Updated to KNG Client {tag}. The world was backed up first (Backups)."
                             );
                             this.server_job(format!("Updating to {tag}"), move |log| {
                                 servers::run_streamed(&dir, &["update"], log).map(|_| done)
@@ -2868,7 +2944,7 @@ impl Launcher {
             .flex_col()
             .border_t_1()
             .border_color(rule)
-            .child(self.setting_row("This server's Horizon", about, control.into_any_element()));
+            .child(self.setting_row("This server's KNG Client", about, control.into_any_element()));
         if self.servers.setting("updates", "keep").is_some() {
             rows = rows.child(self.setting_row_checked(
                 "Older versions kept",
@@ -3004,7 +3080,7 @@ impl Launcher {
         if self.older_horizon() {
             return tab
                 .child(text(theme::UI).text_color(t.muted).child(tr(
-                    "This server's Horizon is too old to list its backups here: they're in its \
+                    "This server's KNG Client is too old to list its backups here: they're in its \
                      backups folder. Update it below.",
                 )))
                 .child(self.updates_section(status, cx));
@@ -3409,6 +3485,7 @@ fn setting_name(key: &str) -> &str {
         "server.view_distance" => "view distance",
         "server.simulation_distance" => "simulation distance",
         "server.online_mode" => "account checks",
+        "backups.path" => "the backup folder",
         other => other,
     }
 }
@@ -3416,6 +3493,46 @@ fn setting_name(key: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_worker_switches_targets_and_finishes_the_last_request_on_close() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("first");
+        let second = root.path().join("second");
+        let (events, rx) = channel();
+        let worker = ServerPoll::worker(events);
+        let timeout = Duration::from_secs(5);
+        worker.send(ServerPoll::List(vec![first.clone()])).unwrap();
+        let Event::Statuses(all) = rx.recv_timeout(timeout).unwrap() else {
+            panic!("expected server list");
+        };
+        assert_eq!(all, vec![(first, Status::stopped())]);
+
+        worker
+            .send(ServerPoll::Open {
+                dir: second.clone(),
+                seq: 7,
+                since: 42,
+            })
+            .unwrap();
+        drop(worker);
+        let Event::Polled {
+            dir,
+            seq,
+            status,
+            logs,
+        } = rx.recv_timeout(timeout).unwrap()
+        else {
+            panic!("expected open server");
+        };
+        assert_eq!((dir, seq), (second, 7));
+        assert_eq!(*status, Status::stopped());
+        assert_eq!(logs, None);
+        assert!(matches!(
+            rx.recv_timeout(timeout),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
 
     #[cfg(unix)]
     #[test]

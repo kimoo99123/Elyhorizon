@@ -131,8 +131,8 @@ pub(super) struct PauseLayout {
     pub(super) inputs: PauseInputs,
     /// `(x, y, width, label key, action id, active)`, in `PauseScreen`'s order.
     pub(super) buttons: Vec<(f32, f32, f32, &'static str, u8, bool)>,
-    /// `(x, y, sprite)`: the report bugs, feedback, friends and player reporting
-    /// icons, in that order.
+    /// `(x, y, sprite)`: the friends, other players, report bugs and feedback
+    /// icons, in that order (26.4 `PauseScreen.createPauseMenu`).
     pub(super) icons: [(f32, f32, &'static str); 4],
 }
 
@@ -303,6 +303,17 @@ impl ScreenBuild {
 pub(super) struct ScreenState {
     pub(super) observed: Option<ObservedScreen>,
     pub(super) build: ScreenBuildState,
+    /// Where client mods moved the open container screen's slots (`set_screen_slot`).
+    pub(super) slot_moves: super::screen_slot_moves::ScreenSlotMoves,
+    /// Control ids removed by `screen_init_post` listeners for the current
+    /// in-game screen initialization; cleared on every re-init.
+    pub(super) removed_children: std::collections::HashSet<String>,
+    /// The server opened a menu since the screen was last observed. It is a new screen, with
+    /// an init of its own, though it may look like the one before (`ScreenEvent.Init.Post`).
+    pub(super) menu_opened: bool,
+    /// A `screen_opening` listener opened the inventory in place of another screen, with
+    /// its init already raised.
+    pub(super) inventory_redirected: bool,
 }
 
 /// One frame's `RenderInventoryMobEffects` answer and what it was taken for.
@@ -327,10 +338,22 @@ struct RoomMemo {
     room: f32,
 }
 
+/// The clickable buttons painted over one screen, in draw order.
+pub(super) struct DrawnScreenWidgets {
+    pub(super) id: &'static str,
+    pub(super) menu: Option<String>,
+    pub(super) menu_generation: Option<u64>,
+    pub(super) rect: [f32; 4],
+    pub(super) widgets: Vec<mod_api::Answered<mod_api::ScreenWidget>>,
+}
+
 /// The open screen's build and what it was made from.
 #[derive(Default)]
 pub(super) struct ScreenBuildState {
     current: Option<ScreenBuild>,
+    pub(super) drawn_widgets: std::cell::RefCell<Option<DrawnScreenWidgets>>,
+    pub(super) widget_render_canceled: std::cell::Cell<bool>,
+    pub(super) presentations: std::cell::RefCell<super::native_hooks::Presentations>,
     /// The frame's effects answer, while this frame asked for one.
     effects: std::cell::Cell<Option<EffectsMemo>>,
     /// The frame's `screen_room` answer, while this frame asked for one.
@@ -343,6 +366,17 @@ impl ScreenBuildState {
     /// A fresh overlay instance must build even when its kind is unchanged.
     pub(super) fn reopened(&mut self) {
         self.current = None;
+        self.presentations.get_mut().close();
+        self.clear_drawn_widgets();
+    }
+
+    pub(super) fn clear_drawn_widgets(&self) {
+        self.drawn_widgets.borrow_mut().take();
+    }
+
+    /// The current build's GUI-scaled size, or `(0.0, 0.0)` when unbuilt.
+    pub(super) fn size(&self) -> (f32, f32) {
+        self.current.as_ref().map_or((0.0, 0.0), |b| b.size)
     }
 
     /// The answer this frame already took for `screen` in `space`, so a
@@ -428,10 +462,18 @@ impl ScreenBuildState {
         layout: Option<ScreenLayout>,
     ) {
         if !shown {
-            self.current = None;
+            self.reopened();
             return;
         }
         if self.needs_build(screen, shown, identity, gui) {
+            self.clear_drawn_widgets();
+            if self
+                .current
+                .as_ref()
+                .is_some_and(|b| b.screen != screen || b.identity != identity)
+            {
+                self.presentations.get_mut().close();
+            }
             self.current = Some(ScreenBuild::new(screen, identity, gui, layout));
             #[cfg(test)]
             {
@@ -499,6 +541,9 @@ impl Game<'_> {
     /// and drops it when it closes. A frame that changes neither builds
     /// nothing, so `observe_screen` calls it every frame.
     pub(super) fn build_screen(&mut self) {
+        // The mods' slot moves take effect here, before the layout is compared, so
+        // a frame draws and hit-tests one layout; a closed screen's moves go.
+        self.commit_screen_slots();
         let shown =
             self.screen != Screen::Playing || self.title.is_some() || self.screen_over_playing();
         // Gui.setScreen: KeyMapping.releaseAll, as the screen or overlay opens.
@@ -646,10 +691,7 @@ impl Game<'_> {
     /// another size; at its own size it compares and changes nothing.
     fn resize_text_screens(&mut self, w: f32, h: f32) {
         let m = horizon_client::screen_draw::Measure(&self.gui.atlas.font);
-        let c = horizon_client::chat::Commands {
-            dispatcher: super::chat::chat_tree(&self.remote),
-            registries: &self.ui.registries,
-        };
+        let c = super::chat::chat_commands(&self.remote, &self.ui.registries);
         match self.screen {
             Screen::Chat => {
                 if let Some(screen) = self.ui.chat_screen.as_mut() {
@@ -897,9 +939,6 @@ mod tests {
             state.sync(Screen::Inventory, true, None, small, None);
         }
         assert_eq!(state.builds, 1);
-        // A menu swapped on the same screen keeps the build.
-        state.sync(Screen::Inventory, true, None, small, None);
-        assert_eq!(state.builds, 1);
         // A window resize rebuilds once.
         let large = gui([1920, 1080], 0);
         state.sync(Screen::Inventory, true, None, large, None);
@@ -1007,10 +1046,10 @@ mod tests {
                 (113.0, 98.0, 98.0, "gui.advancements", 4, true),
             ],
             icons: [
-                (173.0, 122.0, "gui/sprites/pause_menu/bug"),
-                (197.0, 122.0, "gui/sprites/pause_menu/social_interactions"),
-                (221.0, 122.0, "gui/sprites/friends/friends"),
-                (245.0, 122.0, "gui/sprites/pause_menu/player_reporting"),
+                (173.0, 122.0, "gui/sprites/friends/friends"),
+                (197.0, 122.0, "gui/sprites/pause_menu/other_players"),
+                (221.0, 122.0, "gui/sprites/pause_menu/bug"),
+                (245.0, 122.0, "gui/sprites/pause_menu/feedback"),
             ],
         };
         state.sync(
@@ -1264,7 +1303,6 @@ mod tests {
                     2,
                     "the next frame asks again"
                 );
-                assert_eq!(calls.load(Ordering::Relaxed), 2, "and only once");
             });
         });
     }

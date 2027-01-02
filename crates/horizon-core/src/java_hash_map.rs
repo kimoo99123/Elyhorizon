@@ -49,7 +49,7 @@ struct Node<K, V> {
 }
 
 /// A tree bin node's red-black links.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Links {
     parent: u32,
     left: u32,
@@ -66,7 +66,7 @@ impl Links {
     };
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Bucket {
     /// The first node of the bin's list.
     head: u32,
@@ -209,6 +209,26 @@ impl<K: JavaKey, V> JavaHashMap<K, V> {
             ..Self::default()
         }
     }
+    /// Can an exact snapshot still be shared after a storage edit?
+    /// Equal current traversal alone misses a resize or tree rotation
+    /// that changes the position of the next insert or removal.
+    pub(crate) fn same_layout(&self, other: &Self) -> bool {
+        self.initial_capacity == other.initial_capacity
+            && self.threshold == other.threshold
+            && self.buckets == other.buckets
+            && self.links == other.links
+            && self.nodes.len() == other.nodes.len()
+            && self
+                .nodes
+                .iter()
+                .zip(&other.nodes)
+                .all(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => a.key == b.key && a.next == b.next,
+                    (None, None) => true,
+                    _ => false,
+                })
+    }
+
     pub fn get(&self, key: &K) -> Option<&V> {
         let (_, i) = self.find(key)?;
         Some(&self.node(i).value)
@@ -374,8 +394,8 @@ impl<K: JavaKey, V> JavaHashMap<K, V> {
         };
         (found != NIL).then_some((b, found))
     }
-    /// The node of the key equal to `key` in the subtree at `p`. Trees are ordered by hash
-    /// first, so a different hash rules out one side; nodes with the same hash can be on both.
+    /// `HashMap.TreeNode.find`: for matching hashes use the same comparable order
+    /// as insertion. The identity tie-break cannot locate an equal but distinct key.
     fn tree_find(&self, mut p: u32, hash: i32, key: &K) -> u32 {
         while p != NIL {
             let node = self.node(p);
@@ -384,13 +404,17 @@ impl<K: JavaKey, V> JavaHashMap<K, V> {
                 Ordering::Greater => links.left,
                 Ordering::Less => links.right,
                 Ordering::Equal if node.key == *key => return p,
-                Ordering::Equal => {
-                    let found = self.tree_find(links.right, hash, key);
-                    if found != NIL {
-                        return found;
+                Ordering::Equal => match key.comparable_compare(&node.key) {
+                    Some(Ordering::Less) => links.left,
+                    Some(Ordering::Greater) => links.right,
+                    _ => {
+                        let found = self.tree_find(links.right, hash, key);
+                        if found != NIL {
+                            return found;
+                        }
+                        links.left
                     }
-                    links.left
-                }
+                },
             };
         }
         NIL
@@ -610,6 +634,49 @@ impl<K: JavaKey, V> JavaHashMap<K, V> {
         }
         halves
     }
+}
+
+/// What `entries` of a new map yields after `put`ting `keys`, which must be distinct, in turn,
+/// worked out without building the map. Unless some bin would grow the table early or become a
+/// tree, that is the keys sorted stably by their bucket in the final table: doubling the table
+/// splits each bin into halves that keep their order.
+pub fn put_order<K: JavaKey + Copy>(keys: Vec<K>) -> Vec<K> {
+    let bucket =
+        |key: &K, capacity: usize| spread(key.java_hash()) as u32 as usize & (capacity - 1);
+    let mut capacity = DEFAULT_CAPACITY;
+    let mut counts: Vec<usize> = Vec::new();
+    loop {
+        counts.clear();
+        counts.resize(capacity, 0);
+        // The keys the table held while it had this capacity.
+        for key in &keys[..keys.len().min(threshold_for(capacity).saturating_add(1))] {
+            let count = &mut counts[bucket(key, capacity)];
+            *count += 1;
+            if *count > TREEIFY_LEN {
+                let mut map = JavaHashMap::default();
+                for key in keys {
+                    map.put(key, ());
+                }
+                return map.entries().map(|(&key, _)| key).collect();
+            }
+        }
+        if keys.len() <= threshold_for(capacity) {
+            break;
+        }
+        capacity *= 2;
+    }
+    // Each bucket's count becomes where its first key goes.
+    let mut start = 0;
+    for count in &mut counts {
+        start += mem::replace(count, start);
+    }
+    let mut order = keys.clone();
+    for key in keys {
+        let at = &mut counts[bucket(&key, capacity)];
+        order[*at] = key;
+        *at += 1;
+    }
+    order
 }
 
 /// One tree bin's red-black tree, as in CLRS chapter 13. NIL plays the sentinel `T.nil`: it
@@ -899,6 +966,30 @@ mod tests {
             map.put(collider(id), id);
         }
         map
+    }
+
+    #[test]
+    fn put_order_is_the_map_s_iteration_order() {
+        // Distinct keys with hashes from well spread to crowding one bucket, so that plain
+        // bins, early doublings and tree bins all occur, at sizes around the thresholds.
+        let mut state = 1_u32;
+        let mut random = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state >> 8
+        };
+        for (range, stride) in [(1 << 20, 1), (4096, 1), (97, 1), (64, 64), (7, 16)] {
+            for len in [0, 1, 8, 9, 12, 13, 24, 25, 48, 49, 96, 97, 500, 1600] {
+                let keys: Vec<Key> = (0..len)
+                    .map(|id| key(id, (random() % range) as i32 * stride))
+                    .collect();
+                let mut map = JavaHashMap::default();
+                for &k in &keys {
+                    map.put(k, k.id);
+                }
+                let got: Vec<u32> = put_order(keys).iter().map(|k| k.id).collect();
+                assert_eq!(got, order(&map), "{len} keys, hashes in {range} x {stride}");
+            }
+        }
     }
 
     /// Java: ids 0..=12 with hashes 1, 17, 33, 49, 0, 16, 2, 18, 34, 3, 35, 4, 20, put into

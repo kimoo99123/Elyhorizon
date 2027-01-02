@@ -9,7 +9,7 @@ pub fn main() -> horizon_client::Result<()> {
     let args: Vec<_> = crate::args().collect();
     let root = Path::new(args.get(1).ok_or("missing resources")?);
     let assets = Assets::load(root)?;
-    let facts = BlockFacts::load(root, assets.registry)?;
+    let facts = BlockFacts::load(root, &assets.registry)?;
     let defaults = horizon_world::item_defaults::read(root)?;
     let damage = horizon_client::health::HealthResources::load(root)?;
     let can_hurt = |stack: &horizon_client::items::ItemStack, name: &str| {
@@ -67,6 +67,7 @@ pub fn main() -> horizon_client::Result<()> {
             join: Default::default(),
             section_order: 0,
             health: 5,
+            destroyed: false,
             fire_ticks: 0,
             id: 1,
             stack: horizon_client::item_data::parse_stack(f[1])?.ok_or("empty fixture stack")?,
@@ -76,6 +77,7 @@ pub fn main() -> horizon_client::Result<()> {
             previous: position,
             velocity: Vec3::ZERO,
             on_ground: false,
+            support: Default::default(),
             age: 0,
             pickup_delay: 0,
             bob_offset: 0.0,
@@ -86,6 +88,7 @@ pub fn main() -> horizon_client::Result<()> {
             no_gravity: true,
             vertical_collision: false,
             horizontal_collision: false,
+            size_answer: None,
         };
         output.push_str(f[0]);
         for _ in 0..2 {
@@ -95,7 +98,7 @@ pub fn main() -> horizon_client::Result<()> {
                 item.burning_tick(in_lava, &can_hurt);
             }
             if item.health > 0 {
-                item.environment_tick(&world, &facts, assets.registry, &can_hurt, false);
+                item.environment_tick(&world, &facts, &can_hurt, false);
             }
             output.push_str(&format!(
                 "\t{},{},{}",

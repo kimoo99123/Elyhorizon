@@ -1,0 +1,76 @@
+{
+  "name": "king-client-launcher",
+  "productName": "King Client",
+  "version": "0.6.32",
+  "description": "King Client – Minecraft Launcher & PvP Client",
+  "author": "King Client",
+  "license": "MIT",
+  "private": true,
+  "main": "dist/main/main.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.main.json && tsc -p tsconfig.renderer.json && node scripts/build-renderer.mjs",
+    "test": "npm run build && node --test tests/*.test.cjs",
+    "start": "npm run build && node scripts/start.mjs",
+    "dist": "node scripts/build-native.mjs && tsc -p tsconfig.main.json && tsc -p tsconfig.renderer.json && node scripts/build-renderer.mjs --minify && electron-builder --win --publish never",
+    "thumbnails": "npm run build && node scripts/start.mjs scripts/thumbnails.cjs"
+  },
+  "dependencies": {
+    "adm-zip": "^0.6.1",
+    "three": "^0.186.1",
+    "electron-updater": "^6.6.2"
+  },
+  "devDependencies": {
+    "@types/adm-zip": "^0.5.7",
+    "@types/node": "^24.0.0",
+    "@types/three": "^0.186.0",
+    "electron": "^45.0.0",
+    "electron-builder": "^26.15.3",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.3"
+  },
+  "build": {
+    "appId": "com.kingclient.launcher",
+    "productName": "King Client",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "resources",
+        "to": "resources",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "icon": "assets/icon.ico",
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "shortcutName": "King Client"
+    },
+    "artifactName": "King-Client-Setup-${version}.${ext}",
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "kiadkiad676767-lgtm",
+        "repo": "KingClient",
+        "releaseType": "release"
+      }
+    ]
+  }
+}

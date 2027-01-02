@@ -4,7 +4,7 @@ use super::*;
 impl Launcher {
     pub(crate) fn play_page(&mut self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        // A Java instance plays Mojang's game: no Horizon version, nothing of Horizon's to prepare.
+        // A Java instance plays Mojang's game: no KNG Client version, nothing of KNG Client's to prepare.
         let java = self.selected_instance().and_then(|i| i.java.clone());
         let Some(tag) = self
             .selected()
@@ -23,7 +23,7 @@ impl Launcher {
                     Some(tag.clone()),
                 )),
                 (None, None, Load::Failed(e)) => Some((
-                    tr("Couldn't get the list of Horizon versions.").to_string(),
+                    tr("Couldn't get the list of KNG Client versions.").to_string(),
                     e.clone(),
                     None,
                 )),
@@ -74,8 +74,6 @@ impl Launcher {
                         .max_w(px(560.))
                         .p(px(20.))
                         .rounded(px(16.))
-                        .border_1()
-                        .border_color(t.danger.opacity(0.45))
                         .bg(t.danger.opacity(0.08))
                         .child(
                             div()
@@ -112,8 +110,11 @@ impl Launcher {
                     "Start the game, or run a server for others to join.",
                     &t,
                 ))
+                .child(div().flex().child(self.picker(cx)))
+                .children(self.picker_notice(cx))
                 // A version deleted while the window was open leaves none selected: why, here too.
                 .children(self.prepare_notice(cx))
+                .children(self.held_notice(cx))
                 .child(middle)
                 .children(memory);
         };
@@ -126,7 +127,7 @@ impl Launcher {
         let left = self.download_left();
         let steps = self.preparing.then(|| self.steps(&version, left));
 
-        // Not prepared: an owner can have Horizon download Minecraft from Mojang; without an
+        // Not prepared: an owner can have KNG Client download Minecraft from Mojang; without an
         // owner there is nothing to play, so signing in comes first.
         let first = (!prepared && !self.preparing)
             .then_some(self.owner)
@@ -140,7 +141,7 @@ impl Launcher {
                 &[("version", &version)],
             ),
             Some(true) => trf(
-                "Not prepared. Horizon can download Minecraft {version} from Mojang for your account, or use your own install.",
+                "Not prepared. KNG Client can download Minecraft {version} from Mojang for your account, or use your own install.",
                 &[("version", &version)],
             ),
             Some(false) => trf(
@@ -216,7 +217,7 @@ impl Launcher {
             || {
                 div()
                     .child(if owner {
-                        tr("None needed: Horizon downloads Minecraft from Mojang for your account.")
+                        tr("None needed: KNG Client downloads Minecraft from Mojang for your account.")
                     } else {
                         tr("Not found. Choose the folder where your launcher keeps Minecraft.")
                     })
@@ -334,7 +335,7 @@ impl Launcher {
                 .children(self.glass_build_notice(cx))
         } else {
             let hero = match &java {
-                // Its own game: the Minecraft version and the loader, never Horizon's.
+                // Its own game: the Minecraft version and the loader, never KNG Client's.
                 Some(j) => {
                     let game = match &j.loader {
                         Some(l) => format!("{version} · {} {}", l.kind.name(), l.version),
@@ -409,7 +410,7 @@ impl Launcher {
                                 // after pressing it, not below the fold (arismoko/horizon#666).
                                 .children(steps),
                         )
-                        // Notes and friends are Horizon's.
+                        // Notes and friends are KNG Client's.
                         .children(java.is_none().then(|| self.home_card(&tag, cx))),
                 )
         };
@@ -418,20 +419,8 @@ impl Launcher {
             .flex_col()
             .gap(px(28.))
             .child(banner)
+            .children(self.picker_notice(cx))
             .children((!t.glass).then(|| self.prepare_notice(cx)).flatten());
-        // Home's Stable Update failed, its one retry included: its offer is gone until the list
-        // is read again, so Home says why.
-        let stable_failed = self.install_error.as_ref().filter(|(tag, _)| {
-            self.stable_failed
-                .as_ref()
-                .is_some_and(|failed| failed.tag == *tag)
-        });
-        if let Some((_, e)) = stable_failed {
-            page = page.child(notice(
-                format!("{} {e}", tr("Couldn't download Horizon.")),
-                &t,
-            ));
-        }
         // On the instance, before its tabs: what crashed and the way back into the game.
         if let Some(crash) = self.crash.clone() {
             page = page.child(self.crash_notice(crash, cx));
@@ -445,7 +434,12 @@ impl Launcher {
             page.child(self.home_tabs(rows, cx))
         };
         if !t.glass {
-            page = page.children(self.client_error.clone().map(|error| notice(error, &t)));
+            page = page.children(self.held_notice(cx));
+            page = page.children(
+                self.client_error
+                    .clone()
+                    .map(|error| notice(tr(&error).into(), &t)),
+            );
         }
         page
     }
@@ -465,19 +459,41 @@ impl Launcher {
             pin,
             self.prepare_error.clone(),
             self.prepare_fix.clone(),
-            |pin| backend::version_gone(&self.version_name(pin)),
+            |pin| {
+                let gone = backend::version_gone(&self.version_name(pin));
+                let Load::Ready(list) = &self.releases else {
+                    return gone;
+                };
+                if !self
+                    .selected_instance()
+                    .is_some_and(|i| i.held.on.as_deref() == Some(pin))
+                {
+                    return gone;
+                }
+                match list.iter().find(|r| r.tag == pin) {
+                    Some(r) if r.asset.is_some() => gone,
+                    Some(r) if !r.withdrawn => {
+                        format!("{gone} {}", tr("No build for this platform"))
+                    }
+                    _ => format!("{gone} {}", horizon_launcher::refusals::withdrawn()),
+                }
+            },
         )?;
         let busy = self.preparing || installing.is_some();
         let action = match fix.filter(|_| !busy) {
             Some(PrepareFix::Reinstall(tag)) => self.release_to_install(&tag).map(|release| {
-                button("prepare-reinstall", "Reinstall", Kind::Secondary, &t).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| {
-                        this.prepare_error = None;
-                        this.prepare_fix = None;
-                        this.reinstall(&release);
-                        cx.notify();
-                    },
-                ))
+                button(
+                    "prepare-reinstall",
+                    trf("Install {name}", &[("name", &self.version_name(&tag))]),
+                    Kind::Secondary,
+                    &t,
+                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.prepare_error = None;
+                    this.prepare_fix = None;
+                    this.reinstall(&release);
+                    cx.notify();
+                }))
             }),
             Some(PrepareFix::Mojang(tag)) => Some(
                 button(
@@ -494,7 +510,7 @@ impl Launcher {
             None => None,
         };
         Some(if t.glass {
-            glass_home::play_notice(error).children(action.map(|a| div().child(a)))
+            glass_home::play_notice(error, &t).children(action.map(|a| div().child(a)))
         } else {
             notice(error, &t).children(action.map(|a| a.bg(t.plate)))
         })
@@ -508,7 +524,7 @@ impl Launcher {
     fn api_notice(&self, cx: &mut Context<Self>) -> Option<Div> {
         use backend::api_fallback::{self, Notice};
         let t = self.theme;
-        if self.client.is_some() || self.starting_client.is_some() {
+        if self.game_running() || self.starting_client.is_some() {
             return None;
         }
         let instance = self.selected_instance();
@@ -617,14 +633,14 @@ impl Launcher {
         };
         let line = match &answered {
             Ok(()) if keep => format!(
-                "Horizon launcher: graphics API notice in {}: kept",
+                "KNG Client launcher: graphics API notice in {}: kept",
                 home.display()
             ),
             Ok(()) => format!(
-                "Horizon launcher: graphics API notice in {}: the earlier setting is back",
+                "KNG Client launcher: graphics API notice in {}: the earlier setting is back",
                 home.display()
             ),
-            Err(e) => format!("Horizon launcher: graphics API notice not answered: {e}"),
+            Err(e) => format!("KNG Client launcher: graphics API notice not answered: {e}"),
         };
         eprintln!("{line}");
         crate::console_page::keep_line(&mut self.prepare_log, &mut self.log_revision, line);
@@ -632,12 +648,64 @@ impl Launcher {
         self.api_notice.replace(None);
     }
 
-    /// "Horizon crashed": the report and the logs, and where to report it.
+    /// "KNG Client crashed": the report and the logs, and where to report it.
     pub(crate) fn crash_notice(&self, crash: Crash, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let mut actions = div().flex().flex_wrap().gap(px(8.)).mt(px(8.));
+        let retry = crash
+            .recovery
+            .as_ref()
+            .zip(self.selected_instance())
+            .filter(|(r, i)| r.applies(i));
+        if let Some((retry, instance)) = retry {
+            let action = |id, label, previous| {
+                let retry = retry.clone();
+                button(id, label, Kind::Secondary, &t)
+                    .bg(t.plate)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if !this.retry_start(retry.clone(), previous) {
+                            this.client_error =
+                                Some(horizon_launcher::held_update::changed().into());
+                        }
+                        cx.notify();
+                    }))
+            };
+            let label = if retry.automatic() {
+                tr("Retry without the refused mod")
+            } else {
+                tr("Start without the tried mods")
+            };
+            actions = actions.child(action("crash-retry", label.to_owned(), false));
+            if let Some(old) = retry
+                .previous(instance)
+                .filter(|tag| self.installed.contains(tag))
+            {
+                actions = actions.child(action(
+                    "crash-previous",
+                    trf("Go back to {build}", &[("build", &old)]),
+                    true,
+                ));
+            }
+        }
+        // The game refused its prepared resources: the fix is one press, never a command.
+        if let Some((tag, instance)) = crash.prepare.clone() {
+            actions = actions.child(
+                button("crash-prepare", "Prepare again", Kind::Primary, &t).on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if !this.prepare_again(tag.clone(), instance.clone()) && this.preparing {
+                            this.client_error = Some(
+                                tr("Wait for the preparation under way to finish, then press Prepare again.").into(),
+                            );
+                        }
+                        cx.notify();
+                    }),
+                ),
+            );
+        }
+        let logs = crash.home.join("logs");
         if let Some(report) = crash.report.clone() {
             let open = report.clone();
+            let home = crash.home;
             actions = actions
                 .child(
                     button("crash-open", "Open report", Kind::Secondary, &t)
@@ -677,8 +745,8 @@ impl Launcher {
         actions = actions.child(
             button("crash-logs", "Open logs folder", Kind::Secondary, &t)
                 .bg(t.plate)
-                .on_click(|_, _, cx| {
-                    let dir = backend::logs_dir();
+                .on_click(move |_, _, cx| {
+                    let dir = logs.clone();
                     let _ = std::fs::create_dir_all(&dir);
                     crate::glass_toast::open(cx, &dir);
                 }),
@@ -713,8 +781,11 @@ impl Launcher {
             .child(
                 text(theme::HEADING)
                     .text_color(t.ink)
-                    .child(tr("Horizon crashed")),
+                    .child(tr("KNG Client crashed")),
             );
+        if let Some((retry, _)) = retry.filter(|(r, _)| !r.automatic()) {
+            body = body.child(div().text_color(t.warn).child(retry.summary()));
+        }
         if !crash.summary.is_empty() {
             body = body.child(div().text_color(t.ink_soft).child(crash.summary));
         }

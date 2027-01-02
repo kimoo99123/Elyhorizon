@@ -6,6 +6,59 @@
 use super::arena::Arena;
 use super::flat::TRANSLUCENT_KEYS;
 use crate::mesher::QuadLook;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Monotonic process-wide counter so `LookGroups` generations never collide across reloads.
+static NEXT_LOOK_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_look_generation() -> u64 {
+    NEXT_LOOK_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+struct LookSlot<B, G> {
+    buffer: B,
+    group: G,
+    epoch: u64,
+}
+
+fn refresh_slots<'a, B: PartialEq + Clone + 'a, G>(
+    slots: &mut Vec<Option<LookSlot<B, G>>>,
+    epoch: u64,
+    items: impl Iterator<Item = (u32, &'a B)>,
+    mut make_group: impl FnMut(&B) -> G,
+) -> bool {
+    let mut changed = false;
+    let mut max_key: Option<usize> = None;
+    for (key, buffer) in items {
+        let key = key as usize;
+        max_key = Some(max_key.map_or(key, |m| m.max(key)));
+        if slots.len() <= key {
+            slots.resize_with(key + 1, || None);
+        }
+        match &mut slots[key] {
+            Some(slot) if &slot.buffer == buffer => {
+                slot.epoch = epoch;
+            }
+            slot => {
+                let group = make_group(buffer);
+                *slot = Some(LookSlot {
+                    buffer: buffer.clone(),
+                    group,
+                    epoch,
+                });
+                changed = true;
+            }
+        }
+    }
+    for slot in slots.iter_mut() {
+        if slot.as_ref().is_some_and(|s| s.epoch != epoch) {
+            *slot = None;
+            changed = true;
+        }
+    }
+    slots.truncate(max_key.map_or(0, |m| m + 1));
+    changed
+}
 
 /// The group of a pack's terrain pipelines that holds the looks.
 pub const GROUP: u32 = 2;
@@ -37,21 +90,31 @@ pub fn decide(pack: bool, switch: bool, storage: bool) -> Result<bool, String> {
     if pack && !storage {
         return Err(
             "the device's vertex stage reads no storage buffers, which the terrain's \
-                    `tint`, `shade`, `ao` and `face` need (`shaded_tint` and `emission` don't)"
+                    `tint`, `shade`, `ao`, `face` and `block_center` need (`shaded_tint` and `emission` don't)"
                 .into(),
         );
     }
     Ok((pack || switch) && storage)
 }
 
-/// The looks as the material and shadow wrappers read them: `horizon_look(slot)`, a slot's
-/// two words (`mesher::QuadLook`), zero past the buffer.
+/// Material and shadow wrappers hand `horizon_look` a slot, or for narrow records the
+/// original vertex index. The latter names one of four distances in the first slot of
+/// a pair, pointing at the second slot of a pair (`mesher::narrow::with_looks`).
 pub const LOOK_WGSL: &str = "
 @group(2) @binding(0) var<storage, read> horizon_looks: array<u32>;
-fn horizon_look(slot: u32) -> vec2<u32> {
-    if slot * 2u + 1u >= arrayLength(&horizon_looks) {
-        return vec2<u32>(0u);
+fn horizon_look(address: u32) -> vec2<u32> {
+    var slot = address;
+    let words = arrayLength(&horizon_looks);
+    if address >= horizon_terrain_NARROW_BASE {
+        let q = (address - horizon_terrain_NARROW_BASE) >> 2u;
+        let pair = q >> 2u;
+        let index = 4u * pair + ((q >> 1u) & 1u);
+        if index >= words { return vec2<u32>(0u); }
+        let delta = (horizon_looks[index] >> (16u * (q & 1u))) & 0xffffu;
+        if delta == 0u { return vec2<u32>(0u); }
+        slot = 2u * (pair + delta - 32768u) + 1u;
     }
+    if slot >= words / 2u { return vec2<u32>(0u); }
     return vec2<u32>(horizon_looks[slot * 2u], horizon_looks[slot * 2u + 1u]);
 }
 ";
@@ -106,7 +169,9 @@ pub struct LookGroups {
     layout: wgpu::BindGroupLayout,
     empty: wgpu::Buffer,
     none: wgpu::BindGroup,
-    groups: Vec<Option<(wgpu::Buffer, wgpu::BindGroup)>>,
+    groups: Vec<Option<LookSlot<wgpu::Buffer, wgpu::BindGroup>>>,
+    refresh_epoch: u64,
+    generation: u64,
 }
 
 impl LookGroups {
@@ -123,6 +188,8 @@ impl LookGroups {
             empty,
             none,
             groups: Vec::new(),
+            refresh_epoch: 0,
+            generation: next_look_generation(),
         }
     }
 
@@ -144,30 +211,35 @@ impl LookGroups {
     /// Before each frame's draws: every live page's buffer (a page that grew is another); a
     /// page gone drops its group.
     pub fn refresh(&mut self, device: &wgpu::Device, arena: &Arena, translucent: Option<&Arena>) {
-        let pages = arena.page_buffers().map(|(p, _)| (p, arena.looks(p)));
+        self.refresh_epoch = self.refresh_epoch.wrapping_add(1);
+        let empty = &self.empty;
+        let layout = &self.layout;
+        let pages = arena
+            .page_buffers()
+            .map(|(p, _)| (p, arena.looks(p).unwrap_or(empty)));
         let split = translucent.into_iter().flat_map(|t| {
             t.page_buffers()
-                .map(move |(p, _)| (p + TRANSLUCENT_KEYS, t.looks(p)))
+                .map(move |(p, _)| (p + TRANSLUCENT_KEYS, t.looks(p).unwrap_or(empty)))
         });
-        let mut groups: Vec<Option<(wgpu::Buffer, wgpu::BindGroup)>> = Vec::new();
-        for (key, buffer) in pages.chain(split) {
-            let key = key as usize;
-            if groups.len() <= key {
-                groups.resize_with(key + 1, || None);
-            }
-            let buffer = buffer.unwrap_or(&self.empty);
-            groups[key] = match self.groups.get_mut(key).and_then(Option::take) {
-                Some((b, group)) if &b == buffer => Some((b, group)),
-                _ => Some((buffer.clone(), Self::group(device, &self.layout, buffer))),
-            };
+        if refresh_slots(
+            &mut self.groups,
+            self.refresh_epoch,
+            pages.chain(split),
+            |buffer| Self::group(device, layout, buffer),
+        ) {
+            self.generation = next_look_generation();
         }
-        self.groups = groups;
+    }
+
+    /// Monotonic generation bumped only when a slot is added, replaced, or cleared.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// The group of the page with flat page key `key`.
     pub fn get(&self, key: u32) -> &wgpu::BindGroup {
         match self.groups.get(key as usize) {
-            Some(Some((_, group))) => group,
+            Some(Some(slot)) => &slot.group,
             _ => &self.none,
         }
     }
@@ -179,9 +251,25 @@ impl LookGroups {
     }
 }
 
-/// A section's quad looks of one part (solid, translucent), a slot of its range each
-/// (`per_slot`): as its arena's page holds them (`None`: the page keeps none) and as its mesh
-/// was handed over.
+/// Read a look from a downloaded page at the address passed to `horizon_look`.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn read_look(looks: &[QuadLook], address: usize) -> QuadLook {
+    let Some(vertex) = address.checked_sub(crate::mesher::narrow::NARROW_BASE as usize) else {
+        return looks[address];
+    };
+    let q = vertex / 4;
+    let pair = q / 4;
+    let distances = looks[2 * pair].0;
+    let delta = (distances[q / 2 % 2] >> (16 * (q % 2))) & 0xFFFF;
+    if delta == 0 {
+        return QuadLook::default();
+    }
+    looks[2 * (pair + delta as usize - 32768) + 1]
+}
+
+/// A section's quad looks of one part (solid, translucent), one per slot or, for narrow
+/// records, one per quad: as its arena holds them (`None`: the page keeps none) and as
+/// its mesh was handed over.
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
 pub struct PartLooks {
@@ -224,6 +312,7 @@ impl super::Renderer {
                 s.solid_slots,
                 &mesh.solid_looks,
                 s.packed,
+                s.narrow,
             ),
             (
                 self.translucent_arena.as_ref().unwrap_or(&self.arena),
@@ -231,28 +320,43 @@ impl super::Renderer {
                 translucent,
                 &mesh.translucent_looks,
                 false,
+                false,
             ),
         ];
-        let parts = parts.map(|(arena, (page, start), slots, looks, packed)| PartLooks {
-            held: match slots {
-                0 => Some(Vec::new()),
-                _ => arena.looks(page).map(|buffer| {
-                    let range = start * LOOK_BYTES..(start + slots) * LOOK_BYTES;
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    wgpu::util::DownloadBuffer::read_buffer(
-                        &self.device,
-                        &self.queue,
-                        &buffer.slice(range),
-                        move |r| tx.send(r.unwrap().to_vec()).unwrap(),
-                    );
-                    self.device
-                        .poll(wgpu::PollType::wait_indefinitely())
-                        .unwrap();
-                    bytemuck::pod_collect_to_vec(&rx.recv().unwrap())
-                }),
+        let parts = parts.map(
+            |(arena, (page, start), slots, looks, packed, narrow)| PartLooks {
+                held: match slots {
+                    0 => Some(Vec::new()),
+                    _ => arena.looks(page).map(|buffer| {
+                        let range = start * LOOK_BYTES..(start + slots) * LOOK_BYTES;
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        wgpu::util::DownloadBuffer::read_buffer(
+                            &self.device,
+                            &self.queue,
+                            &buffer.slice(range),
+                            move |r| tx.send(r.unwrap().to_vec()).unwrap(),
+                        );
+                        self.device
+                            .poll(wgpu::PollType::wait_indefinitely())
+                            .unwrap();
+                        let held = bytemuck::pod_collect_to_vec(&rx.recv().unwrap());
+                        if narrow {
+                            let base = crate::mesher::narrow::NARROW_BASE as usize;
+                            (0..looks.len())
+                                .map(|q| read_look(&held, base + 4 * q))
+                                .collect()
+                        } else {
+                            held
+                        }
+                    }),
+                },
+                handed: if narrow {
+                    looks.clone()
+                } else {
+                    per_slot(looks, packed, slots)
+                },
             },
-            handed: per_slot(looks, packed, slots),
-        });
+        );
         Some((parts, split))
     }
 }
@@ -312,7 +416,11 @@ mod tests {
         let layout = packed::place(&records, &quads);
         assert!(!layout.is_empty());
         let looks: Vec<QuadLook> = (0..quads.len() as u32)
-            .map(|q| QuadLook([0x0400_0000 | q, 0x8040_2010 + q]))
+            .map(|q| {
+                // Exercise both owner selectors and unavailable records across page growth.
+                let owner = (q % 3) << 30;
+                QuadLook([owner | 0x0400_0000 | q, 0x8040_2010 + q])
+            })
             .collect();
         // Record r stands for quad r, which is what puts quad r's look at slot r.
         for (r, quad) in quads.iter().enumerate() {
@@ -386,5 +494,71 @@ mod tests {
         for slot in 0..wide.0 {
             assert_eq!(entry(start + slot), none, "a range taken again {slot}");
         }
+    }
+
+    #[test]
+    fn refresh_slots_updates_in_place_and_tracks_changes() {
+        let mut slots: Vec<Option<LookSlot<u32, u32>>> = Vec::new();
+        let mut built = 0usize;
+        let b0 = 10u32;
+        let b1 = 20u32;
+        let b1_grown = 21u32;
+        let bt = 30u32;
+
+        // Warm up with solid pages 0, 1 and translucent page TRANSLUCENT_KEYS + 0.
+        let initial = [(0u32, &b0), (1u32, &b1), (TRANSLUCENT_KEYS, &bt)];
+        assert!(refresh_slots(&mut slots, 1, initial.into_iter(), |&b| {
+            built += 1;
+            b * 10
+        }));
+        assert_eq!(built, 3);
+        let cap = slots.capacity();
+        let ptr = slots.as_ptr();
+
+        // Steady state: identical buffers must not reallocate, rebuild groups, or report change.
+        for epoch in 2..=6 {
+            assert!(!refresh_slots(
+                &mut slots,
+                epoch,
+                initial.into_iter(),
+                |&b| {
+                    built += 1;
+                    b * 10
+                }
+            ));
+            assert_eq!(built, 3);
+            assert_eq!(slots.capacity(), cap);
+            assert_eq!(slots.as_ptr(), ptr);
+        }
+
+        // Single buffer replacement rebuilds only that slot without reallocating `slots`.
+        let grown = [(0u32, &b0), (1u32, &b1_grown), (TRANSLUCENT_KEYS, &bt)];
+        assert!(refresh_slots(&mut slots, 7, grown.into_iter(), |&b| {
+            built += 1;
+            b * 10
+        }));
+        assert_eq!(built, 4);
+        assert_eq!(slots[1].as_ref().map(|s| s.group), Some(210));
+        assert_eq!(slots.capacity(), cap);
+        assert_eq!(slots.as_ptr(), ptr);
+
+        // Retiring the translucent page clears its slot and reports a change without reallocating.
+        let trimmed = [(0u32, &b0), (1u32, &b1_grown)];
+        assert!(refresh_slots(&mut slots, 8, trimmed.into_iter(), |&b| {
+            built += 1;
+            b * 10
+        }));
+        assert_eq!(built, 4);
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots.capacity(), cap);
+        assert_eq!(slots.as_ptr(), ptr);
+
+        // Steady state after retirement reports no change.
+        assert!(!refresh_slots(&mut slots, 9, trimmed.into_iter(), |&b| {
+            built += 1;
+            b * 10
+        }));
+        assert_eq!(slots.capacity(), cap);
+        assert_eq!(slots.as_ptr(), ptr);
     }
 }

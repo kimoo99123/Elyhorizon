@@ -1,115 +1,262 @@
-//! Applying account or unsigned-developer sessions to GUI Play.
+//! Applying account or unsigned-developer sessions to GUI Play, on the start's thread: what the
+//! window knew when Play was pressed ([`Plan`]) and the owner gate's answer make the game's
+//! command, and the window hears back once, when the game can start.
 use super::*;
+use horizon_launcher::backend::PlayFound;
 
-impl Launcher {
-    pub(super) fn handle_game_session(
-        &mut self,
-        session: std::result::Result<Option<account::GameSession>, account::NoOwner>,
-    ) {
-        self.load_auth_statuses(false);
-        if let Some(tag) = self.starting_client.take() {
-            let instance_id = self.starting_instance.take();
-            let mut cmd = backend::client_command(&tag);
-            let pass = match session {
-                Ok(pass) => pass,
-                Err(refused) => {
-                    // A keyring that didn't answer isn't a missing owner (#12179).
-                    if refused.keyring.is_none() {
-                        self.owner = Some(false);
-                        self.owner_screen_open = true;
-                    }
-                    self.client_error = Some(refused.in_window());
-                    self.starting_pack = None;
-                    self.joining = None;
-                    self.quick_play = None;
-                    return;
-                }
-            };
-            if let Some(account::GameSession { file, offline, env }) = pass {
-                self.owner = Some(true);
-                if let Some(file) = file {
-                    cmd.arg("--session-file").arg(file);
-                }
-                cmd.envs(env);
-                // Still play, offline, and say why.
-                if let Some(e) = offline {
-                    self.client_error = Some(format!("Playing offline: {e}"));
-                } else if let Some(e) = account::take_unsaved() {
-                    self.client_error = Some(e);
-                }
-            } else {
-                if let Err(error) = horizon_launcher::developer_offline::require_capability(&tag) {
-                    self.client_error = Some(error);
-                    self.starting_pack = None;
-                    self.joining = None;
-                    self.quick_play = None;
-                    return;
-                }
-                horizon_launcher::developer_offline::mark(&mut cmd);
-                self.client_error = Some(tr(horizon_launcher::developer_offline::NOTICE).into());
+/// What Play takes from the window when it is pressed.
+pub(crate) struct Plan {
+    pub(crate) tag: String,
+    pub(crate) instance_id: Option<String>,
+    /// A pack's Play button plays that pack; Play plays the selected instance.
+    pub(crate) pack: Option<std::path::PathBuf>,
+    pub(crate) joining: Option<String>,
+    pub(crate) quick_play: Option<(&'static str, String)>,
+}
+
+/// What turns the game's command into the instance's, on the start's thread.
+pub(crate) type Profile = Box<dyn FnOnce(&mut std::process::Command) -> Result<(), String> + Send>;
+
+/// The game's command past the gate, before the instance's profile is applied to it.
+pub(crate) struct Ready {
+    pub(crate) cmd: std::process::Command,
+    pub(crate) launch: horizon_launcher::launch::Launch,
+    pub(crate) profile: Profile,
+    pub(crate) run: Option<String>,
+}
+
+/// The game's command for `plan` with the owner gate's `session`; what the window shows and
+/// keeps goes in `found`. An error is what the window says instead of starting.
+pub(crate) fn command(
+    plan: Plan,
+    session: std::result::Result<Option<account::GameSession>, account::NoOwner>,
+    found: &mut PlayFound,
+) -> Result<Ready, String> {
+    let Plan {
+        tag,
+        instance_id,
+        pack,
+        joining,
+        quick_play,
+    } = plan;
+    let mut cmd = backend::client_command(&tag);
+    let pass = match session {
+        Ok(pass) => pass,
+        Err(refused) => {
+            // A keyring that didn't answer isn't a missing owner (#12179).
+            if refused.keyring.is_none() {
+                found.owner = Some(false);
             }
-            self.accounts = Accounts::load();
-            // A pack's Play button plays that pack; Play plays the selected instance.
-            let pack = self.starting_pack.take();
-            let instance = match (&pack, instance_id.as_deref()) {
-                (Some(work), _) => instances::pack_for_launch(work),
-                (None, Some(id)) => instances::for_launch_id(id),
-                (None, None) => Err(tr(
-                    "This instance no longer exists. Choose another instance to play.",
-                )
-                .into()),
-            }
-            .and_then(|instance| {
-                if instance.resolve_version(None)? != tag {
-                    return Err(tr("The instance's version changed. Press Play again.").into());
-                }
-                Ok(instance)
-            });
-            let instance = match instance {
-                Ok(instance) => instance,
-                Err(e) => {
-                    self.client_error = Some(e);
-                    self.joining = None;
-                    self.quick_play = None;
-                    account::discard_unread_sessions();
-                    return;
-                }
-            };
-            let run = Some(instance.id.clone());
-            // What follows the profile's own arguments, in the same order: the player's extra
-            // arguments come last, to add to the launcher's or override them.
-            let mut after = std::process::Command::new("");
-            if let Some(code) = self.joining.take() {
-                if let Err(e) = backend::join_friend(&mut after, &code) {
-                    self.client_error = Some(e);
-                }
-            }
-            if let Some((flag, value)) = self.quick_play.take() {
-                after.arg(flag).arg(value);
-            }
-            backend::append_game_args(&mut after);
-            let after: Vec<_> = after.get_args().map(ToOwned::to_owned).collect();
-            // Last, around every argument: the instance's pre-launch command,
-            // wrapper and variables.
-            self.client_vars = instance.vars(cmd.get_program());
-            let vars = self.client_vars.clone();
-            let launch = instance.launch.clone();
-            // The profile on the launch's thread: a pack's carried mods are read whole for it.
-            let profile = move |cmd: &mut std::process::Command| {
-                match &pack {
-                    Some(work) => horizon_launcher::modpacks::apply_profile(cmd, work)?,
-                    None => instances::apply(cmd, &instance)?,
-                }
-                cmd.args(after);
-                cmd.envs(vars.iter().map(|(k, v)| (k, v)));
-                Ok(())
-            };
-            self.client_build = Some(tag.clone());
-            self.starting_client = Some(tag);
-            // The jar phase keeps the row of the started instance on Starting.
-            self.starting_instance = run.clone();
-            let stop = self.pre_launch_stop_for(&launch);
-            jar_launch::client(cmd, profile, launch, stop, run, self.tx.clone());
+            return Err(refused.in_window());
         }
+    };
+    let may_use_king_account = pass.as_ref().map_or(true, |session| session.file.is_none());
+    if let Some(account::GameSession {
+        file,
+        offline,
+        env,
+        recheck,
+    }) = pass
+    {
+        found.owner = Some(true);
+        found.recheck = recheck;
+        if let Some(file) = file {
+            cmd.arg("--session-file").arg(file);
+        }
+        cmd.envs(env);
+        // Still play, offline, and say why.
+        found.notice = offline.map(|e| format!("Playing offline: {e}"));
+    } else {
+        horizon_launcher::developer_offline::require_capability(&tag)?;
+        horizon_launcher::developer_offline::mark(&mut cmd);
+        found.notice = Some(tr(horizon_launcher::developer_offline::NOTICE).into());
+    }
+    let instance = match (&pack, instance_id.as_deref()) {
+        (Some(work), _) => instances::pack_for_launch(work),
+        (None, Some(id)) => instances::for_launch_id(id),
+        (None, None) => {
+            Err(tr("This instance no longer exists. Choose another instance to play.").into())
+        }
+    }
+    .and_then(|instance| {
+        if instance.resolve_version(None)? != tag {
+            return Err(tr("The instance's version changed. Press Play again.").into());
+        }
+        Ok(instance)
+    });
+    let instance = match instance {
+        Ok(instance) => instance,
+        Err(e) => {
+            account::discard_unread_sessions();
+            return Err(e);
+        }
+    };
+    let run = Some(instance.id.clone());
+    // What follows the profile's own arguments, in the same order: the player's extra
+    // arguments come last, to add to the launcher's or override them.
+    let mut after = std::process::Command::new("");
+    if let Some(code) = joining {
+        if let Err(e) = backend::join_friend(&mut after, &code) {
+            found.notice = Some(e);
+        }
+    }
+    if let Some((flag, value)) = quick_play {
+        after.arg(flag).arg(value);
+    }
+    let extra_args = backend::game_args();
+    append_king_account_name(
+        &mut after,
+        &instance.home,
+        may_use_king_account,
+        &extra_args,
+    );
+    let after: Vec<_> = after.get_args().map(ToOwned::to_owned).collect();
+    // Last, around every argument: the instance's pre-launch command, wrapper and variables.
+    found.vars = instance.vars(cmd.get_program());
+    let vars = found.vars.clone();
+    let launch = instance.launch.clone();
+    // A pack's carried mods are read whole for its profile.
+    let profile = move |cmd: &mut std::process::Command| {
+        instances::apply(cmd, &instance)?;
+        cmd.args(after);
+        cmd.envs(vars.iter().map(|(k, v)| (k, v)));
+        Ok(())
+    };
+    Ok(Ready {
+        cmd,
+        launch,
+        profile: Box::new(profile),
+        run,
+    })
+}
+
+fn has_explicit_player_name(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| arg == "--name" || arg.starts_with("--name="))
+}
+
+fn append_king_account_name(
+    cmd: &mut std::process::Command,
+    home: &std::path::Path,
+    may_use_king_account: bool,
+    extra_args: &[String],
+) {
+    if may_use_king_account && !has_explicit_player_name(extra_args) {
+        if let Some(name) = read_king_account(home) {
+            cmd.arg("--name").arg(name);
+        }
+    }
+    cmd.args(extra_args);
+}
+
+fn read_king_account(home: &std::path::Path) -> Option<String> {
+    let path = home.join("king_account.txt");
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!("King Client: could not read {}: {error}", path.display());
+            return None;
+        }
+    };
+    let name = contents.trim();
+    if !(3..=16).contains(&name.len())
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        eprintln!(
+            "King Client: {} contains an invalid offline player name.",
+            path.display()
+        );
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A refused sign-in makes no command, so the caller never prepares one: preparation is
+    /// what announces the game starting, and on refusal the failed sign-in stays the last step
+    /// in both the log and the window.
+    #[test]
+    fn a_refused_session_never_prepares_a_command() {
+        let mut found = PlayFound::default();
+        let plan = Plan {
+            tag: "nightly-2026-11-19".into(),
+            instance_id: None,
+            pack: None,
+            joining: None,
+            quick_play: None,
+        };
+        let ready = command(plan, Err(Default::default()), &mut found);
+        assert!(ready.is_err(), "a refused session must not start the game");
+        assert_eq!(found.owner, Some(false));
+    }
+
+    #[test]
+    fn king_account_file_is_trimmed_and_invalid_names_are_ignored() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("king_account.txt");
+        std::fs::write(&path, "  King_Player\n").unwrap();
+        assert_eq!(
+            read_king_account(home.path()).as_deref(),
+            Some("King_Player")
+        );
+
+        std::fs::write(&path, "two words\n").unwrap();
+        assert_eq!(read_king_account(home.path()), None);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(read_king_account(home.path()), None);
+    }
+
+    #[test]
+    fn explicit_player_name_argument_takes_precedence() {
+        assert!(has_explicit_player_name(&[
+            "--name".into(),
+            "Chosen".into(),
+        ]));
+        assert!(has_explicit_player_name(&["--name=Chosen".into()]));
+        assert!(!has_explicit_player_name(&[
+            "--world".into(),
+            "Test".into()
+        ]));
+    }
+
+    #[test]
+    fn account_name_is_only_added_without_a_session_or_explicit_name() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("king_account.txt"), "King_Player\n").unwrap();
+
+        let mut offline = std::process::Command::new("");
+        append_king_account_name(&mut offline, home.path(), true, &[]);
+        assert_eq!(
+            offline
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["--name", "King_Player"]
+        );
+
+        let mut authenticated = std::process::Command::new("");
+        append_king_account_name(&mut authenticated, home.path(), false, &[]);
+        assert!(authenticated.get_args().next().is_none());
+
+        let mut explicit = std::process::Command::new("");
+        append_king_account_name(
+            &mut explicit,
+            home.path(),
+            true,
+            &["--name".into(), "Chosen".into()],
+        );
+        assert_eq!(
+            explicit
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["--name", "Chosen"]
+        );
     }
 }

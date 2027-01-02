@@ -1,0 +1,62 @@
+[
+  {
+    "id": "king-launcher",
+    "date": "2026-12-31",
+    "tag": "update",
+    "image": "client",
+    "title": {
+      "en": "King Client 0.6.31"
+    },
+    "text": {
+      "en": "First-time setup now shows live download progress and recovers from stalled connections. Sign in with Microsoft for authenticated play; game files are prepared only after you press Launch."
+    }
+  },
+  {
+    "id": "cosmetics",
+    "date": "2026-12-29",
+    "tag": "feature",
+    "image": "capes",
+    "title": {
+      "en": "Cosmetics and custom capes"
+    },
+    "text": {
+      "en": "Preview capes, hats, wings, auras and emotes in 3D. Microsoft sign-in supplies your game identity for in-game cosmetics, while offline profiles keep their skins and choices on this PC."
+    }
+  },
+  {
+    "id": "mods",
+    "date": "2026-12-28",
+    "tag": "feature",
+    "image": "hud",
+    "title": {
+      "en": "Mods, resource packs and shaders"
+    },
+    "text": {
+      "en": "Search Modrinth, install mods with dependencies, and manage resource packs and shaders for every version."
+    }
+  },
+  {
+    "id": "versions",
+    "date": "2026-12-27",
+    "tag": "update",
+    "image": "versions",
+    "title": {
+      "en": "Play many Minecraft versions"
+    },
+    "text": {
+      "en": "The native King Client runs Minecraft 26.3. The launcher downloads and prepares game files when you press Launch."
+    }
+  },
+  {
+    "id": "settings",
+    "date": "2026-12-26",
+    "tag": "launcher",
+    "image": "cosmetics",
+    "title": {
+      "en": "Settings and auto updates"
+    },
+    "text": {
+      "en": "Set memory, game window size and launcher behavior. The launcher checks for new versions from the official repository."
+    }
+  }
+]

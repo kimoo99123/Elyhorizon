@@ -10,7 +10,10 @@ against vanilla's 24.
 ## The model
 
 **`chunk::LevelShape`** is one level's shape: `min_y`, `height`, `logical_height`, `sky_light`, checked as the
-dimension type codec checks them (`LevelShape::new`). **`LevelShapes`** holds a world's three.
+dimension type codec checks them (`LevelShape::new`). **`LevelShapes`** holds the three built-in levels
+and the world's extra levels in login order. As runtime levels open and close, the server keeps only
+the 64 most recently published nonempty lists of extra levels and any older lists still in use by readers.
+This is separate from the [cap on open levels](modding/src/how-to/world/runtime-levels.md#the-cap).
 
 - **Where it comes from.** A local world's shapes are its dimension types, its enabled data packs' over
   vanilla's, through the level stems that name them (`worldgen::overrides::WorldgenOverrides::level_height`,
@@ -54,7 +57,7 @@ of a vanilla server does.
 ## Checks
 
 - Unit tests: a 131-section chunk stores, lights, relights, saves, loads, encodes and random-ticks its whole
-  height; `tests/tall_column.rs` streams, lights and meshes a 131-section level to its top and remeshes after an
+  height; `crates/horizon-client/tests/tall_column.rs` streams, lights and meshes a 131-section level to its top and remeshes after an
   edit at y 1800.
 - `HORIZON_PARITY_DATAPACKS=tools/fixtures/tall_datapacks python3 tools/test_datapack_worldgen_parity.py`
   generates the fixture's 2096-high Overworld (`horizon_tall_test`, Horizon's own MIT pack, terrain from about

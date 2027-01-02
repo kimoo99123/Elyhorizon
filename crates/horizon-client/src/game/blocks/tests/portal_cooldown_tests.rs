@@ -61,6 +61,9 @@ fn portal_contact_and_waiting_handoff_match_vanilla_counters() {
         .default_state("minecraft:nether_portal")
         .unwrap();
     game.world.set(entry.x, entry.y, entry.z, portal).unwrap();
+    // Open the world's epoch before loading: a lone traveller (the arrow)
+    // leaves through its entity handle, which needs one.
+    game.native_lifecycle_open_started();
     let kinds = [
         "minecraft:oak_boat",
         "minecraft:minecart",
@@ -91,9 +94,9 @@ fn portal_contact_and_waiting_handoff_match_vanilla_counters() {
         .update(Some(crate::ticket_levels::Sources::default()));
     game.handle_vehicle_portals();
     game.handle_entity_portals();
-    game.handle_portals(false, true);
+    game.handle_portals(PortalPass::AfterMove);
     for id in &ids {
-        assert_eq!(game.portals.entities.get(id).unwrap().cooldown, 5);
+        assert_eq!(game.portals.level.entities.get(id).unwrap().cooldown, 5);
     }
     game.tickets.update(Some(crate::ticket_levels::Sources {
         forced: vec![(0, 0)],
@@ -116,6 +119,7 @@ fn portal_contact_and_waiting_handoff_match_vanilla_counters() {
             ids.iter()
                 .map(|id| {
                     game.portals
+                        .level
                         .entities
                         .get(id)
                         .map_or(0, |state| state.cooldown)
@@ -132,7 +136,10 @@ fn portal_contact_and_waiting_handoff_match_vanilla_counters() {
         .unwrap();
     game.world.set(entry.x, entry.y, entry.z, end).unwrap();
     for id in &ids {
-        game.portals.entities.insert(*id, PortalState::default());
+        game.portals
+            .level
+            .entities
+            .insert(*id, PortalState::default());
     }
     game.find_entity_portals();
     game.handle_vehicle_portals();
@@ -155,7 +162,11 @@ fn portal_contact_and_waiting_handoff_match_vanilla_counters() {
         game.load_listed(kind, None, None, restored.tag).unwrap();
         let id = game.next_entity;
         assert_eq!(
-            game.portals.entities.get(&id).map_or(0, |s| s.cooldown),
+            game.portals
+                .level
+                .entities
+                .get(&id)
+                .map_or(0, |s| s.cooldown),
             counter
         );
         handoff.push(counter);

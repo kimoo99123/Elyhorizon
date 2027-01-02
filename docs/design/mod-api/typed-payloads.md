@@ -1,9 +1,9 @@
 # Registered payloads and the typed-payload design
 
-The registered **raw** transport implements [arismoko/horizon#2882](https://github.com/arismoko/horizon/issues/2882).
-Typed registration and token binding over it are [below](#typed-registration-and-tokens-arismokohorizon813-step-4b-1);
-configuration snapshots remain work for [arismoko/horizon#813](https://github.com/arismoko/horizon/issues/813).
-The transport contract is detailed in [Registered raw custom payload transport](../raw-custom-payload-transport.md).
+The registered **raw** transport is implemented and documented in
+[Registered raw custom payload transport](../raw-custom-payload-transport.md).
+Typed registration and token binding over it are [below](#typed-registration-and-tokens);
+configuration snapshots remain open work.
 
 ## Register raw payloads once
 
@@ -124,7 +124,16 @@ physical/provider credit before acceptance. Root commit publishes staged sends;
 rollback publishes none. Replies enter a subsequent receiving turn, including
 integrated play. Play delivery shares the connection's ordinary gameplay inbox, so
 movement/actions before a raw message are applied before its MAIN handler, and
-later inputs wait until that handler's root transaction finishes.
+later inputs wait until that handler's root transaction finishes. A client play
+MAIN payload releases the network reader once its event joins that inbox; the
+inbox budget bounds how many can wait there, and they run in order. Server play
+hands over up to 64 of a player's MAIN payloads at once, of 256 KiB together (a single
+larger one goes alone), since players share the LAN host inbox; the rest wait on their
+connection, and so do the player's own packets received after them. That is also the most
+of one player's MAIN payloads a tick runs. A NETWORK handler runs when its payload is
+received, without waiting for the MAIN handlers before it. Configuration payloads keep the
+receiving turn until their handlers finish: the configuration batch has no ordered
+per-connection inbox.
 
 Work and prepared sends bind to a physical connection and protocol incarnation.
 Reconfiguration invalidates old queued work; returning to Play cannot revive an old
@@ -218,7 +227,7 @@ impl Hooks for MyMod {
 
 ## Stage 2: the value codec
 
-`crates/horizon-mod-vocab/src/content/payload_codec.rs` holds the pure codec half of stage 2, exported from `mod_api`, and `#[derive(PayloadCodec)]` writes a type's codec from its fields. It is the part that touches neither registration nor delivery, so it stands apart from the raw transport of [arismoko/horizon#2882](https://github.com/arismoko/horizon/issues/2882). The typed handler adapter decodes a received body with it, and the token sends encode one.
+`crates/horizon-mod-vocab/src/content/payload_codec.rs` holds the pure codec half of stage 2, exported from `mod_api`, and `#[derive(PayloadCodec)]` writes a type's codec from its fields. It is the part that touches neither registration nor delivery, so it stands apart from the raw transport. The typed handler adapter decodes a received body with it, and the token sends encode one.
 
 | Item | Contract |
 | --- | --- |
@@ -227,7 +236,7 @@ impl Hooks for MyMod {
 | `decode_payload::<T>(body)` | The whole body as one `T`; a byte left over is `Trailing { bytes }` |
 | `encode_payload(&value, limit)` | The body, or `PayloadEncodeError`; the byte limit is the caller's (the transport's frame bound), checked before the buffer grows |
 | `PAYLOAD_MAX_DEPTH` | 64. Each list, each present option and each `nested` level counts one; level 65 is `TooDeep` |
-| `PAYLOAD_MAX_STRING_BYTES`, `PAYLOAD_MAX_LIST_ENTRIES` | 4096 each, the defaults of `String` and `Vec<T>`. A schema with another bound calls `str_within(limit)`, `bytes(limit)` or `list(limit, read)` itself, so these are not a transport ceiling |
+| `PAYLOAD_MAX_STRING_BYTES`, `PAYLOAD_MAX_LIST_ENTRIES` | 4096 each: `PAYLOAD_MAX_STRING_BYTES` is the default of `String`, while `Vec<T>` bounds its count by the bytes remaining in the body and `PAYLOAD_DECODE_BUDGET` (`PAYLOAD_MAX_LIST_ENTRIES` stays available for explicit `list(limit, read)` bounds). A schema with another bound calls `str_within(limit)`, `bytes(limit)` or `list(limit, read)` itself, so these are not a transport ceiling |
 | `PAYLOAD_DECODE_BUDGET` | 8,388,608 bytes of allocation for one value. A list is charged `count * size_of::<T>()` before it is reserved, an owned string its length, so a small body cannot ask for a large allocation |
 | `#[derive(PayloadCodec)]` | The generated codec, in `crates/horizon-mod-api-macros/src/payload.rs`. A struct is its fields in declaration order with nothing between them. An enum is a VarInt tag, the variant's position from 0 whatever its discriminant, then that variant's fields; a tag no variant has is `InvalidDiscriminant`. Each field goes through its own `PayloadCodec`, so the bounds above hold inside a derived type, and it adds no nesting level of its own. An enum with no variants, a union and a field without a codec do not compile |
 | `PayloadDecodeError` | `UnexpectedEnd`, `VarIntTooLong`, `NegativeLength`, `LengthOverLimit`, `Utf8`, `TooDeep`, `InvalidDiscriminant`, `NonFinite`, `BudgetExhausted`, `Trailing`, `InvalidValue`; has a Wire form |
@@ -235,12 +244,12 @@ impl Hooks for MyMod {
 
 A length is read as a signed VarInt and checked for sign and bound before anything is reserved or copied; strings and byte arrays are borrowed from the body. A boolean other than 0 or 1 is refused (vanilla reads any non-zero byte as true). `finite_f32` and `finite_f64` are how a schema declares a finite float. No decode path indexes, and none panics on any input.
 
-Two things this stage does not do. The bounded field kinds of [arismoko/horizon#811](https://github.com/arismoko/horizon/issues/811) (`DatapackFieldKind`) are not merged with this reader: they describe JSON entries the game decodes, are named for datapacks, and their issue is in flight; a shared name for the two belongs to whoever lands second. And the budget counts what the reader's own primitives allocate, not what a hand-written codec allocates beside them; native code has to obey the contract, as the section above says.
+Two things this stage does not do. The bounded field kinds of [mod-datapack-registries.md](mod-datapack-registries.md) (`DatapackFieldKind`) are not merged with this reader: they describe JSON entries the game decodes and are named for datapacks; a shared name for the two can be unified separately. And the budget counts what the reader's own primitives allocate, not what a hand-written codec allocates beside them; native code has to obey the contract, as the section above says.
 
 
 Strings use a 4096 UTF-8 byte default, not a character count. A schema may pass 3N bytes to `str_within` for a vanilla N-character limit. Each box, list and present option consumes one of 64 nesting levels; boxes charge their inner allocation size before decoding.
 
-## Typed registration and tokens (arismoko/horizon#813 step 4b-1)
+## Typed registration and tokens
 
 A typed payload is an ordinary raw declaration whose body is exactly `encode_payload(&value)`.
 There is no second route and no envelope: the typed layer is registration, a token and two sends.
@@ -285,7 +294,7 @@ fn register(r: &mut dyn Registrar) {
 | Wasm | The same declarations, adapter and tokens: the guest decodes and runs its handler; the token crosses the Wire ABI as data and the host checks it as it does a native one |
 | Cost | Registration and reading a token as a type walk the schema. A declared payload with no traffic makes no codec call; a send or reply checks its token with two `u64` compares and one table lookup, with no schema walk and no allocation before it encodes |
 
-## Remaining typed work in arismoko/horizon#813
+## Remaining typed work
 
 The earlier accepted design is amended by the raw transport's actual codec and
 framing contracts above: its generic registered-body ceilings, typed application
@@ -294,10 +303,10 @@ layer above keeps registration and helpers outside object-safe Host dispatch, de
 to the same raw transport and binds its token to the checked declaration, type,
 protocol, direction and load.
 
-Share schema/value codec primitives with arismoko/horizon#811. Wire is an ABI representation, not
+Share schema/value codec primitives with [mod-datapack-registries.md](mod-datapack-registries.md). Wire is an ABI representation, not
 permission to serialize Rust pointers, memory layouts, or `Any`. A typed value needs
 `PayloadCodec` only: it never crosses Wire, only its encoded body and its token do
-(the contract amendment on arismoko/horizon#813). Structured
+(the contract amendment in [raw-custom-payload-transport.md](../raw-custom-payload-transport.md)). Structured
 codecs must check signed lengths, overflow, remaining bytes, cumulative allocation,
 depth, discriminants, and registry references before allocating; require complete
 consumption. Per-schema bounds must not silently reinstate a lower generic transport
@@ -326,14 +335,26 @@ an un-negotiated one, or one in the wrong direction or protocol, is a session re
 | Recipients | Placed players whose play epoch has the channel negotiated, then the holder's trackers as before |
 | Send | Prepared against the connection's current epoch, published at root commit after the player's held packets; rollback publishes none, a stale epoch publishes nothing |
 | Format | Unchanged, byte for byte (holder, replace, changes) |
-| Size | The connection's frame limits (arismoko/horizon#3087); the former 1,048,576-byte body cap is removed |
+| Size | The connection's frame limits; the former 1,048,576-byte body cap is removed |
 | Refusals | Past the frame limits or unencodable: the typed `PayloadSendError` logged once per connection epoch, message not sent, player stays joined. `Backpressure` closes the connection, as a full queue did before |
 | Removed | The `brand == "horizon"` gate and the direct write to the connection |
 
-Attachment sync keeps its message format. arismoko/horizon#796 stage 2 (tracked Part state) adds, on
+Head rotation sync is a second engine declaration under the same contract:
+`horizon:head_rotation_sync`, play, to-client, version `1`, optional. It carries the exact
+`f32` head yaw of tracked entities where the vanilla rotation packets carry a byte, and
+is sent only to a peer that offered it.
+
+`horizon:exhaustion_sync`, play, to-client, version `1`, optional. It carries the local
+player's exhaustion as an `f32` quantized to 0.05, which vanilla's health packet omits.
+A Horizon server always offers it. A client offers it only when a loaded mod asked with
+`Registrar::ask_player_exhaustion`, so a client-only HUD mod can receive the value from a
+server that does not have that mod. It is sent only to that player's client when the peer
+offered it, and only when the quantized value changes.
+
+Attachment sync keeps its message format. Tracked Part state adds, on
 top of this route, scoped incarnation, schema and committed revision, authorised tracking
 snapshots, stale-update rejection, revision-gap handling and visibility-loss cleanup,
-with arismoko/horizon#796's world/dimension, residency join, full-before-delta ordering, bounded assembly
+with world/dimension, residency join, full-before-delta ordering, bounded assembly
 and rollback proofs.
 
 Acceptance for those future layers must exercise native and wasm over the real
